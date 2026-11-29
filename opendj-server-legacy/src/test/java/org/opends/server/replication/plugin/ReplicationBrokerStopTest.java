@@ -1133,6 +1133,165 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
     }
   }
 
+  @Test(timeOut = 120_000)
+  public void plannedSwitchReachesASlowerReplacement() throws Exception
+  {
+    TestCaseUtils.initializeTestBackend(true);
+    final WithholdingReplicationServer former = new WithholdingReplicationServer(LARGE_WINDOW, 4);
+    final WithholdingReplicationServer replacement = new WithholdingReplicationServer(LARGE_WINDOW);
+    try
+    {
+      setConnectionTimeout(5_000);
+      replacement.differentGroup = true;
+      replacement.start();
+      final LDAPReplicationDomain domain = startDomain(former, 100000, replacement.getAddress());
+      assertEquals(domain.getRsServerId(), former.serverId);
+      newTimer().repeatUntilSuccess(() -> assertNotNull(former.session.get()));
+
+      // The lower RS ID wins the balanced election once its discovery reply arrives.
+      replacement.beforeStartReply = () -> {
+        Thread.sleep(1_800);
+        return null;
+      };
+      replacement.differentGroup = false;
+      former.advertiseRebalance(replacement, domain);
+      newTimer().repeatUntilSuccess(() -> assertEquals(former.count(StopMsg.class), 1));
+      former.closeTheSession();
+
+      newTimer().repeatUntilSuccess(() ->
+          assertTrue(domain.getRsServerId() == replacement.serverId || former.sessionsStarted() > 1));
+      assertEquals(domain.getRsServerId(), replacement.serverId, "the switch reconnected to the former RS");
+      newTimer().repeatUntilSuccess(() -> assertNotNull(replacement.session.get()));
+      final ReplicationBroker broker = brokerOf(domain);
+      final Session session = broker.getSession();
+
+      final int sendWindow = broker.getCurrentSendWindow();
+      replacement.advertiseLoad(former, domain, former.serverId);
+      // This credit is processed after the topology and both monitor messages.
+      replacement.giveCredit(1);
+      newTimer().repeatUntilSuccess(() -> assertEquals(broker.getCurrentSendWindow(), sendWindow + 1));
+      assertSame(broker.getSession(), session);
+      assertFalse(session.isClosingForSwitch(), "monitoring started another switch from the replacement RS");
+      assertEquals(former.sessionsStarted(), 1);
+      assertEquals(replaceDescription("after the planned switch"), ResultCode.SUCCESS);
+      replacement.waitForUpdates(1);
+    }
+    finally
+    {
+      try
+      {
+        replacement.shutdown();
+      }
+      finally
+      {
+        try
+        {
+          cleanUp(former);
+        }
+        finally
+        {
+          setConnectionTimeout(SHORT_CONNECTION_TIMEOUT_MS);
+        }
+      }
+    }
+  }
+
+  @Test(timeOut = 120_000)
+  public void failoverContinuesAfterTheFastDiscoveryResponderDisappears() throws Exception
+  {
+    TestCaseUtils.initializeTestBackend(true);
+    final WithholdingReplicationServer former = new WithholdingReplicationServer(LARGE_WINDOW);
+    final WithholdingReplicationServer first = new WithholdingReplicationServer(LARGE_WINDOW, 4);
+    final WithholdingReplicationServer second = new WithholdingReplicationServer(LARGE_WINDOW, 6);
+    final boolean firstSortsFirst = first.getAddress().compareTo(second.getAddress()) < 0;
+    final WithholdingReplicationServer silent = firstSortsFirst ? first : second;
+    final WithholdingReplicationServer survivor = firstSortsFirst ? second : first;
+    final CountDownLatch releaseSilent = new CountDownLatch(1);
+    final CountDownLatch survivorSessionStart = new CountDownLatch(1);
+    final CountDownLatch releaseSurvivor = new CountDownLatch(1);
+    final AtomicInteger silentStarts = new AtomicInteger();
+    final AtomicInteger survivorStarts = new AtomicInteger();
+    Thread writer = null;
+    try
+    {
+      setConnectionTimeout(5_000);
+      silent.differentGroup = true;
+      survivor.differentGroup = true;
+      silent.start();
+      survivor.start();
+      final LDAPReplicationDomain domain = startDomain(former, 100000, silent.getAddress(), survivor.getAddress());
+      assertEquals(domain.getRsServerId(), former.serverId);
+      newTimer().repeatUntilSuccess(() -> assertNotNull(former.session.get()));
+
+      silent.beforeStartReply = () -> {
+        silentStarts.incrementAndGet();
+        releaseSilent.await();
+        return null;
+      };
+      survivor.beforeStartReply = () -> {
+        if (survivorStarts.incrementAndGet() == 1)
+        {
+          Thread.sleep(1_800);
+        }
+        else
+        {
+          survivorSessionStart.countDown();
+          releaseSurvivor.await();
+        }
+        return null;
+      };
+      silent.differentGroup = false;
+      survivor.differentGroup = false;
+      former.beforeStartReply = () -> {
+        former.listenSocket.close();
+        return null;
+      };
+      former.dropTheSession();
+
+      await(survivorSessionStart);
+      assertFalse(domain.hasConnectionError(), "the broker declared isolation before using the survivor");
+      assertEquals(silentStarts.get(), 1, "the broker retried a silent probe before connecting to the survivor");
+      final AtomicReference<ResultCode> result = new AtomicReference<>();
+      final Thread localWrite = startThread("write during continued discovery",
+          () -> result.set(replaceDescription("after the elected RS disappeared")));
+      writer = localWrite;
+      newTimer().repeatUntilSuccess(() -> assertTrue(isIn(localWrite, ReplicationBroker.class, "publish"),
+          "the write should wait for the surviving RS instead of being rejected"));
+      releaseSurvivor.countDown();
+      newTimer().repeatUntilSuccess(() -> assertEquals(domain.getRsServerId(), survivor.serverId));
+      localWrite.join(10_000);
+      assertEquals(result.get(), ResultCode.SUCCESS);
+      survivor.waitForUpdates(1);
+    }
+    finally
+    {
+      releaseSilent.countDown();
+      releaseSurvivor.countDown();
+      try
+      {
+        silent.shutdown();
+      }
+      finally
+      {
+        try
+        {
+          survivor.shutdown();
+        }
+        finally
+        {
+          try
+          {
+            cleanUp(former, writer);
+          }
+          finally
+          {
+            setConnectionTimeout(SHORT_CONNECTION_TIMEOUT_MS);
+          }
+        }
+      }
+    }
+  }
+
   @DataProvider
   public Object[][] discoveryTimeouts()
   {
@@ -2412,15 +2571,21 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
 
     void advertiseRebalance(WithholdingReplicationServer nextRS, LDAPReplicationDomain domain) throws IOException
     {
+      advertiseLoad(nextRS, domain, serverId);
+    }
+
+    void advertiseLoad(WithholdingReplicationServer peer, LDAPReplicationDomain domain, int otherDsRsId)
+        throws IOException
+    {
       final long generationId = domain.getGenerationID();
       final byte groupId = domain.getGroupId();
-      final DSInfo otherDS = new DSInfo(OTHER_DS_ID, "", serverId, generationId, ServerStatus.NORMAL_STATUS,
+      final DSInfo otherDS = new DSInfo(OTHER_DS_ID, "", otherDsRsId, generationId, ServerStatus.NORMAL_STATUS,
           false, AssuredMode.SAFE_DATA_MODE, (byte) 0, groupId, Collections.emptyList(), Collections.emptyList(),
           Collections.emptyList(), ProtocolVersion.getCurrentVersion());
       final Session current = session.get();
       current.publish(new TopologyMsg(Collections.singletonList(otherDS), Arrays.asList(
           new RSInfo(serverId, getAddress(), generationId, groupId, 1),
-          new RSInfo(nextRS.serverId, nextRS.getAddress(), generationId, groupId, 1))));
+          new RSInfo(peer.serverId, peer.getAddress(), generationId, groupId, 1))));
       final MonitorMsg monitor = new MonitorMsg(serverId, DS_ID);
       monitor.setReplServerDbState(state.duplicate());
       assertTrue(current.publish(monitor, null));

@@ -113,10 +113,13 @@
       which the domain closes the session without waiting any longer.
 
       Replication server discovery shares this timeout across candidate probes.
-      Once a compatible server in the preferred group replies, discovery waits
-      up to one more second for other candidates. A value of 0 gives discovery
-      a five-second limit and allows the selected connection, its SSL
-      negotiation, and a stopping replication domain to wait without a limit.
+      A planned switch can use the full discovery window while the domain
+      is running. For other connections, discovery waits up to one more
+      second after a compatible server in the preferred group replies. If
+      the elected connection fails during failover, discovery can resume
+      within the original limit. A value of 0 gives discovery a five-second
+      limit and allows the selected connection, its SSL negotiation, and a
+      stopping replication domain to wait without a limit.
     </adm:description>
     <adm:default-behavior>
       <adm:defined>
