@@ -39,8 +39,13 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorCompletionService;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -92,6 +97,14 @@ import static org.opends.server.util.StaticUtils.*;
 /** The broker for Multi-master Replication. */
 public class ReplicationBroker
 {
+  private static final int MAX_DISCOVERY_PROBES = 4;
+  /** Give a fast probe time to finish before opening more handshakes on the other RSs. */
+  private static final long DISCOVERY_PROBE_DELAY_NANOS = TimeUnit.MILLISECONDS.toNanos(250);
+  /** Bound discovery rounds even when the full session handshake has no configured timeout. */
+  private static final int DEFAULT_DISCOVERY_TIMEOUT_MILLIS = 5_000;
+  /** Allow other candidates to reply once a compatible RS in the preferred group is available. */
+  private static final long DISCOVERY_REPLY_GRACE_NANOS = TimeUnit.SECONDS.toNanos(1);
+
   /**
    * Immutable class containing information about whether the broker is
    * connected to an RS and data associated to this connected RS.
@@ -277,6 +290,9 @@ public class ReplicationBroker
   private int halfRcvWindow = rcvWindow / 2;
   private int timeout;
   private final ReplSessionSecurity replSessionSecurity;
+  private final ThreadPoolExecutor discoveryExecutor;
+  @GuardedBy("connectPhaseLock")
+  private int nextDiscoveryProbe;
   /**
    * The RS this DS is currently connected to.
    * <p>
@@ -396,6 +412,14 @@ public class ReplicationBroker
     this.state = state;
     this.config = config;
     this.replSessionSecurity = replSessionSecurity;
+    this.discoveryExecutor = new ThreadPoolExecutor(MAX_DISCOVERY_PROBES, MAX_DISCOVERY_PROBES, 30, TimeUnit.SECONDS,
+        new LinkedBlockingQueue<>(), task -> {
+          final DirectoryThread thread = new DirectoryThread(task,
+              "Replica DS(" + getServerId() + ") discovering replication servers for " + getBaseDN());
+          thread.setDaemon(true);
+          return thread;
+        });
+    this.discoveryExecutor.allowCoreThreadTimeOut(true);
     this.rcvWindow = getMaxRcvWindow();
     this.halfRcvWindow = rcvWindow / 2;
     this.shutdown = true;
@@ -832,23 +856,167 @@ public class ReplicationBroker
     }
   }
 
+  private static final class DiscoveryProbe
+  {
+    private final String url;
+    private final Socket socket = new Socket();
+    private final long deadline;
+    private volatile boolean started;
+    private volatile boolean awaitingStartReply;
+    private volatile boolean cancelled;
+    private ConnectedRS result;
+    private LocalizableMessage failure;
+    private boolean collected;
+
+    private DiscoveryProbe(String url, long deadline)
+    {
+      this.url = url;
+      this.deadline = deadline;
+    }
+
+    private int remainingTimeoutMillis() throws SocketTimeoutException
+    {
+      final long remaining = deadline - System.nanoTime();
+      if (remaining <= 0)
+      {
+        throw new SocketTimeoutException("Replication server discovery deadline expired");
+      }
+      return (int) Math.max(1, TimeUnit.NANOSECONDS.toMillis(remaining));
+    }
+  }
+
   /**
-   * Collects replies for server selection and remembers an RS that did not answer its start message.
-   * Prefer a different RS from the one whose session just ended.
+   * Collect RS discovery replies without letting each candidate consume a full connection
+   * timeout in turn. Keep a short window to compare candidates once the preferred group answers.
    */
   private String collectReplicationServersInfo(Map<Integer, ReplicationServerInfo> rsInfos, String previousRS)
   {
-    String timedOutRS = null;
-    for (String serverUrl : getReplicationServerUrls())
+    final Set<String> urls = getReplicationServerUrls();
+    if (urls.isEmpty())
     {
-      final ConnectedRS probe = performPhaseOneHandshake(serverUrl, false, false);
-      if (probe.rsInfo != null)
+      return null;
+    }
+    final int connectionTimeout = MultimasterReplication.getConnectionTimeoutMS();
+    final int discoveryTimeout = connectionTimeout == 0 ? DEFAULT_DISCOVERY_TIMEOUT_MILLIS : connectionTimeout;
+    final long discoveryDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(discoveryTimeout);
+    long deadline = discoveryDeadline;
+    final ExecutorCompletionService<DiscoveryProbe> completions = new ExecutorCompletionService<>(discoveryExecutor);
+    final List<DiscoveryProbe> probes = new ArrayList<>(urls.size());
+    for (String url : urls)
+    {
+      probes.add(new DiscoveryProbe(url, discoveryDeadline));
+    }
+
+    final int firstProbe = nextDiscoveryProbe % probes.size();
+    int submitted = 0;
+    try
+    {
+      long nextProbeAt = System.nanoTime();
+      int inFlight = 0;
+      while (inFlight > 0 || submitted < probes.size())
       {
-        rsInfos.put(probe.getServerId(), probe.rsInfo);
+        final long now = System.nanoTime();
+        final long remaining = Math.max(0, deadline - now);
+        final boolean canSubmit = submitted < probes.size() && inFlight < MAX_DISCOVERY_PROBES;
+        final long untilNextProbe = Math.max(0, nextProbeAt - now);
+        if (canSubmit && untilNextProbe == 0 && remaining > 0)
+        {
+          final DiscoveryProbe probe = probes.get((firstProbe + submitted) % probes.size());
+          completions.submit(() -> {
+            if (!probe.cancelled && probe.deadline - System.nanoTime() > 0)
+            {
+              probe.started = true;
+              probe.result = performPhaseOneHandshake(probe.url, false, false, probe.socket, probe);
+            }
+            return probe;
+          });
+          submitted++;
+          inFlight++;
+          nextProbeAt = now + DISCOVERY_PROBE_DELAY_NANOS;
+          continue;
+        }
+
+        final long wait = canSubmit ? Math.min(remaining, untilNextProbe) : remaining;
+        final Future<DiscoveryProbe> next = completions.poll(wait, TimeUnit.NANOSECONDS);
+        if (next == null)
+        {
+          if (deadline - System.nanoTime() <= 0)
+          {
+            break;
+          }
+          continue;
+        }
+        final DiscoveryProbe probe = next.get();
+        inFlight--;
+        nextProbeAt = System.nanoTime();
+        if (probe.result == null)
+        {
+          continue;
+        }
+        probe.collected = true;
+        final ReplicationServerInfo info = probe.result.rsInfo;
+        if (hasCompatibleGeneration(info) && info.getGroupId() == getGroupId())
+        {
+          final long graceDeadline = System.nanoTime() + DISCOVERY_REPLY_GRACE_NANOS;
+          if (graceDeadline - deadline < 0)
+          {
+            deadline = graceDeadline;
+          }
+        }
       }
-      else if (probe == ConnectedRS.START_REPLY_TIMED_OUT && (timedOutRS == null || timedOutRS.equals(previousRS)))
+    }
+    catch (InterruptedException e)
+    {
+      Thread.currentThread().interrupt();
+    }
+    catch (ExecutionException e)
+    {
+      logger.traceException(e);
+    }
+    finally
+    {
+      // Discovery runs under connectPhaseLock, so this queue contains only this batch.
+      // Closing the sockets also unblocks TLS and protocol reads in the running probes.
+      discoveryExecutor.getQueue().clear();
+      for (DiscoveryProbe probe : probes)
       {
-        timedOutRS = serverUrl;
+        probe.cancelled = true;
+        close(probe.socket);
+      }
+      // If the current probes consumed the budget, give untried candidates the next turn.
+      nextDiscoveryProbe = submitted < probes.size() ? (firstProbe + submitted) % probes.size() : 0;
+    }
+
+    String timedOutRS = null;
+    final boolean discoveryTimedOut = deadline == discoveryDeadline && System.nanoTime() - deadline >= 0;
+    // Retain the configured order even if replies arrive out of order.
+    for (DiscoveryProbe probe : probes)
+    {
+      if (probe.collected)
+      {
+        if (probe.result.rsInfo != null)
+        {
+          final ReplicationServerInfo info = probe.result.rsInfo;
+          rsInfos.put(info.getServerId(), info);
+        }
+        if (probe.failure != null)
+        {
+          logPhaseOneHandshakeFailure(probe.failure, false, false);
+        }
+      }
+      else if (probe.started && discoveryTimedOut)
+      {
+        logPhaseOneHandshakeFailure(WARN_TIMEOUT_CONNECTING_TO_RS.get(getServerId(), probe.url, getBaseDN()),
+            false, false);
+      }
+
+      // With no session timeout, retry a silent server through discovery so other candidates
+      // still get a turn. A server which replied can be elected with the full session timeout.
+      if (connectionTimeout != 0
+          && (probe.collected ? probe.result == ConnectedRS.START_REPLY_TIMED_OUT : probe.awaitingStartReply)
+          && (timedOutRS == null || timedOutRS.equals(previousRS)))
+      {
+        timedOutRS = probe.url;
       }
     }
     return timedOutRS;
@@ -911,6 +1079,10 @@ public class ReplicationBroker
       // Get info from every available replication servers
       final Map<Integer, ReplicationServerInfo> rsInfos = new ConcurrentSkipListMap<>();
       final String timedOutRS = collectReplicationServersInfo(rsInfos, previousRS);
+      if (Thread.currentThread().isInterrupted())
+      {
+        return;
+      }
       computeNewTopology(toRSInfos(rsInfos));
 
       final boolean hasReplies = !rsInfos.isEmpty();
@@ -1309,6 +1481,12 @@ public class ReplicationBroker
   private ConnectedRS performPhaseOneHandshake(String serverURL, boolean keepSession, boolean retryStartTimeout,
       Socket socket)
   {
+    return performPhaseOneHandshake(serverURL, keepSession, retryStartTimeout, socket, null);
+  }
+
+  private ConnectedRS performPhaseOneHandshake(String serverURL, boolean keepSession, boolean retryStartTimeout,
+      Socket socket, DiscoveryProbe probe)
+  {
     Session newSession = null;
     boolean hasConnected = false;
     ConnectedRS failure = ConnectedRS.noConnectedRS();
@@ -1327,8 +1505,9 @@ public class ReplicationBroker
         InetSocketAddress local = new InetSocketAddress(config.getSourceAddress(), 0);
         socket.bind(local);
       }
-      int timeoutMS = MultimasterReplication.getConnectionTimeoutMS();
-      socket.connect(HostPort.valueOf(serverURL).toInetSocketAddress(), timeoutMS);
+      final int timeoutMS = MultimasterReplication.getConnectionTimeoutMS();
+      socket.connect(HostPort.valueOf(serverURL).toInetSocketAddress(),
+          probe != null ? probe.remainingTimeoutMillis() : timeoutMS);
       if (isSelfConnection(socket))
       {
         // While the RS is down, the kernel may pick the RS port as the local
@@ -1338,7 +1517,8 @@ public class ReplicationBroker
         throw new ConnectException("Connection to " + serverURL
             + " is a TCP self-connect, no replication server is listening");
       }
-      newSession = replSessionSecurity.createClientSession(socket, timeoutMS, "DS", getServerId(), getBaseDN());
+      newSession = replSessionSecurity.createClientSession(socket,
+          probe != null ? probe.remainingTimeoutMillis() : timeoutMS, "DS", getServerId(), getBaseDN());
       boolean isSslEncryption = replSessionSecurity.isSslEncryption();
 
       // Send our ServerStartMsg.
@@ -1353,8 +1533,17 @@ public class ReplicationBroker
       // Read the ReplServerStartMsg or ReplServerStartDSMsg that should
       // come back.
       waitingForStartReply = true;
+      if (probe != null)
+      {
+        probe.awaitingStartReply = true;
+        newSession.setSoTimeout(probe.remainingTimeoutMillis());
+      }
       ReplicationMsg msg = newSession.receive();
       waitingForStartReply = false;
+      if (probe != null)
+      {
+        probe.awaitingStartReply = false;
+      }
       if (logger.isTraceEnabled())
       {
         debugInfo("RB HANDSHAKE SENT:\n" + serverStartMsg + "\nAND RECEIVED:\n"
@@ -1370,7 +1559,7 @@ public class ReplicationBroker
       if (!getBaseDN().equals(repDN))
       {
         errorMessage = ERR_DS_DN_DOES_NOT_MATCH.get(repDN, getBaseDN());
-        return setConnectedRS(ConnectedRS.noConnectedRS());
+        return keepSession ? setConnectedRS(ConnectedRS.noConnectedRS()) : ConnectedRS.noConnectedRS();
       }
 
       /*
@@ -1434,52 +1623,38 @@ public class ReplicationBroker
 
       if (!hasConnected && errorMessage != null)
       {
-        if (!connectionError)
+        if (probe != null)
         {
-          /*
-           * Report the cause for every replication server contacted, and not only for the
-           * elected one: none is ever elected when none of them answers, and this is then
-           * the only place naming why -- a refused connection, a rejected certificate, a
-           * wrong port -- next to the "unable to connect to any replication servers"
-           * summary which names none of them.
-           *
-           * connectionError is what bounds the volume, and it bounds it to one line per
-           * replication server and per attempt to connect this broker makes. It is set
-           * when an attempt reaches no replication server at all, and stays set until a
-           * session is established, so the 500 ms loop which retries a total outage
-           * reports its first pass only.
-           *
-           * It is not set while this broker is connected, so the unreachable servers of a
-           * topology which still serves this broker are reported again on each
-           * reconnection -- one line each, so a reconnection costs as many lines as there
-           * are servers it could not reach, where it used to cost none. That is the volume
-           * this reporting is worth: a broker reconnects when its session is lost, not on
-           * a schedule, and a server which cannot be reached over several reconnections is
-           * a server whose configuration or certificate needs looking at.
-           *
-           * An unsuccessful attempt to establish the elected session is an error.
-           * A discovery probe or a start reply timeout scheduled for retry is a warning.
-           * ERR_DS_DN_DOES_NOT_MATCH is the one message which reaches the second branch
-           * under an ERR_ name -- it is set without setting hasConnected -- and it is a
-           * permanent misconfiguration rather than a transient. It still goes out as an
-           * error for the server this broker is electing, which is the one it cannot work
-           * without, and where it is only contacted the broker has another server to work
-           * with. Before this, that path logged nothing above trace either way.
-           */
-          if (keepSession && !(startReplyTimedOut && retryStartTimeout))
-          {
-            logger.error(errorMessage);
-          }
-          else
-          {
-            logger.warn(errorMessage);
-          }
+          probe.failure = errorMessage;
         }
-        logger.trace(errorMessage);
+        else
+        {
+          logPhaseOneHandshakeFailure(errorMessage, keepSession, startReplyTimedOut && retryStartTimeout);
+        }
       }
     }
-    setConnectedRS(ConnectedRS.noConnectedRS());
+    if (keepSession)
+    {
+      setConnectedRS(ConnectedRS.noConnectedRS());
+    }
     return startReplyTimedOut ? ConnectedRS.START_REPLY_TIMED_OUT : failure;
+  }
+
+  /** Reports failure details until the broker has declared isolation. */
+  private void logPhaseOneHandshakeFailure(LocalizableMessage message, boolean keepSession, boolean retrying)
+  {
+    if (!connectionError)
+    {
+      if (keepSession && !retrying)
+      {
+        logger.error(message);
+      }
+      else
+      {
+        logger.warn(message);
+      }
+    }
+    logger.trace(message);
   }
 
   /**

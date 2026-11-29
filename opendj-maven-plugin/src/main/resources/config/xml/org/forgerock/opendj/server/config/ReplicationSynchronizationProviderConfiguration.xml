@@ -110,9 +110,13 @@
       replication server which gives no credit, lowering it shortens the time
       before those changes are given up. A replication server which does not
       read what the domain has already written to it gets as long again, after
-      which the domain closes the session without waiting any longer. A value
-      of 0 sets no limit: a connection, an SSL negotiation and a stopping
-      replication domain then wait for as long as it takes.
+      which the domain closes the session without waiting any longer.
+
+      Replication server discovery shares this timeout across candidate probes.
+      Once a compatible server in the preferred group replies, discovery waits
+      up to one more second for other candidates. A value of 0 gives discovery
+      a five-second limit and allows the selected connection, its SSL
+      negotiation, and a stopping replication domain to wait without a limit.
     </adm:description>
     <adm:default-behavior>
       <adm:defined>
