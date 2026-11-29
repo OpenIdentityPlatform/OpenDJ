@@ -56,6 +56,10 @@ wait_for() {
   shift 2
   local deadline=$((SECONDS + seconds))
   until "$@"; do
+    if [ "$?" -eq 200 ]; then
+      printf 'Terminal failure while waiting for %s\n' "$description" >&2
+      return 1
+    fi
     if (( SECONDS >= deadline )); then
       printf 'Timed out waiting for %s\n' "$description" >&2
       return 1
@@ -119,6 +123,18 @@ has_dn() {
 join_ready() {
   ldap "$1" ldapsearch --baseDN 'cn=Docker Join,cn=config' --searchScope base \
     '(objectClass=*)' description 2>/dev/null | grep -Fqx 'description: ready combined'
+}
+
+# A retained volume can become Ready while the background rejoin still has work to do.
+bootstrap_ended() {
+  k exec "$1" -- sh -c '
+    failed=${BOOTSTRAP_FAILED:-/opt/opendj/.bootstrap-failed}
+    if [ -f "$failed" ]; then
+      cat "$failed"
+      exit 200
+    fi
+    test -f "${BOOTSTRAP_FINISHED:-/opt/opendj/.bootstrap-finished}"
+  ' 2>/dev/null
 }
 
 replicates() {
@@ -216,6 +232,7 @@ test_topology() {
   has_dn "$server-0" "ou=first-join,$base_dn"
   add "$server-0" while-alone
   grow 1 2
+  wait_for 180 'peer 1 to complete its rejoin' bootstrap_ended "$server-1"
   wait_for 180 'peer 1 to catch up after scale-out from one replica' \
     has_dn "$server-1" "ou=while-alone,$base_dn"
   replicates "$server-1" "$server-0" last-peer-returned
@@ -263,6 +280,7 @@ test_topology() {
   replicates "$server-1" "$server-0" while-third-away
   grow 2 3
   [ "$(uid pvc "data-$server-2")" = "$third_claim_uid" ]
+  wait_for 180 'peer 2 to complete its rejoin' bootstrap_ended "$server-2"
   wait_for 180 'the retained third replica to receive updates missed while down' \
     has_dn "$server-2" "ou=while-third-away,$base_dn"
   replicates "$server-0" "$server-2" after-regrowth
