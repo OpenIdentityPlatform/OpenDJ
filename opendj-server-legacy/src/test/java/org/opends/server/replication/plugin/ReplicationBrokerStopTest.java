@@ -1386,15 +1386,20 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
     }
   }
 
-  @Test(timeOut = 120_000)
-  public void failoverTriesAnotherDiscoveryResponderWhenTheFormerRsRefusesConnection() throws Exception
+  @DataProvider
+  public Object[][] discoveryResponderStartReplyTimeouts()
+  {
+    return new Object[][] { { 0 }, { 1 } };
+  }
+
+  @Test(dataProvider = "discoveryResponderStartReplyTimeouts", timeOut = 120_000)
+  public void failoverTriesAnotherDiscoveryResponderWhenTheFormerRsRefusesConnection(int timedOutReplies)
+      throws Exception
   {
     TestCaseUtils.initializeTestBackend(true);
     final WithholdingReplicationServer former = new WithholdingReplicationServer(LARGE_WINDOW);
     final WithholdingReplicationServer survivor = new WithholdingReplicationServer(LARGE_WINDOW, 4);
-    final AtomicInteger survivorStarts = new AtomicInteger();
-    final CountDownLatch survivorRetry = new CountDownLatch(1);
-    final CountDownLatch finishRetry = new CountDownLatch(1);
+    final DelayedFailoverHandshake handshake = new DelayedFailoverHandshake(1, timedOutReplies);
     try
     {
       survivor.differentGroup = true;
@@ -1416,19 +1421,13 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
         former.listenSocket.close();
         return null;
       };
-      survivor.beforeStartReply = () -> {
-        if (survivorStarts.incrementAndGet() == 2)
-        {
-          survivorRetry.countDown();
-          await(finishRetry);
-        }
-        return null;
-      };
+      survivor.delayedFailoverHandshake = handshake;
       former.closeTheSession();
 
-      await(survivorRetry);
-      assertFalse(domain.hasConnectionError(), "the broker declared isolation before trying the discovery responder");
-      finishRetry.countDown();
+      await(handshake.nextStartReceived);
+      assertFalse(domain.hasConnectionError(),
+          "the broker declared isolation before connecting to the discovery responder");
+      handshake.sendNextReply.countDown();
       newTimer().repeatUntilSuccess(() -> {
         assertEquals(domain.getRsServerId(), survivor.serverId);
         assertFalse(domain.hasConnectionError());
@@ -1436,11 +1435,12 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
       assertEquals(replaceDescription("after failover to the discovery responder"), ResultCode.SUCCESS);
       survivor.waitForUpdates(2);
       assertEquals(survivor.receivedUpdateCSNs(), List.of(beforeFailover, domain.getServerState().getCSN(DS_ID)));
-      assertEquals(survivorStarts.get(), 2, "the survivor must receive one discovery probe and one session start");
+      assertEquals(handshake.starts.get(), 2 + timedOutReplies,
+          "the survivor must receive one discovery probe and the expected session starts");
     }
     finally
     {
-      finishRetry.countDown();
+      handshake.sendNextReply.countDown();
       try
       {
         survivor.shutdown();

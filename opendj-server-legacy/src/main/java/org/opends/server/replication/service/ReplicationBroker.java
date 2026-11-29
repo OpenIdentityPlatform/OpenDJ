@@ -1333,7 +1333,12 @@ public class ReplicationBroker
 
   private ConnectedRS connectToDiscoveryResponder(ReplicationServerInfo responder)
   {
-    final ConnectedRS replacement = performPhaseOneHandshake(responder.getServerURL(), true, false);
+    final String url = responder.getServerURL();
+    ConnectedRS replacement = performPhaseOneHandshake(url, true, true);
+    if (replacement == ConnectedRS.START_REPLY_TIMED_OUT && stopping == null && !permanentlyStopped)
+    {
+      replacement = performPhaseOneHandshake(url, true, false);
+    }
     // The generation may have changed since discovery.
     if (replacement.rsInfo != null && !hasCompatibleGeneration(replacement.rsInfo))
     {
