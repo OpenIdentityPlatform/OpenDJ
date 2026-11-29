@@ -14,8 +14,16 @@ information: "Portions copyright [year] [name of copyright owner]".
 Copyright 2026 3A Systems, LLC.
 ////
 
+:table-caption!:
+
+ifndef::env-site[]
 [#chap-proxy-backend]
+endif::[]
 == Configure an LDAP Proxy Backend
+
+ifdef::env-site[]
+anchor:chap-proxy-backend[]
+endif::[]
 
 An LDAP proxy backend exposes a base DN on OpenDJ and forwards LDAP operations to remote directory servers. Configure a service discovery mechanism to select the remote servers, then reference that mechanism from the proxy backend. Servers in the same primary and secondary groups must contain equivalent replicas of the data; this configuration does not merge different datasets.
 
