@@ -15,6 +15,7 @@
  */
 package org.opends.server.replication.server;
 
+import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.forgerock.opendj.ldap.ModificationType.REPLACE;
 import static org.opends.messages.ReplicationMessages.*;
@@ -39,6 +40,9 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
 
 import org.forgerock.opendj.ldap.DN;
 import org.forgerock.opendj.ldap.ResultCode;
@@ -102,6 +106,82 @@ public class ReplicationServerConnectFailureTest extends ReplicationTestCase
   private static final int RS_ID = 8241;
   private static final int PEER_RS_ID = 8242;
   private static final String TRACE_TLS_FAILURES = "org.opends.server.replication.traceTlsFailures";
+
+  @DataProvider
+  public Object[][] abortedFirstFrames()
+  {
+    return new Object[][] {
+        { "", false, 0 },
+        { "", true, 0 },
+        { "0", false, 1 },
+        { "00000001", false, 1 }
+    };
+  }
+
+  @Test(dataProvider = "abortedFirstFrames")
+  public void logsAnAbortedFirstFrameOnlyAfterReceivingBytes(String frame, boolean reset, int expectedErrors)
+      throws Exception
+  {
+    TestCaseUtils.startServer();
+    final int port = TestCaseUtils.findFreePort();
+    final DN baseDN = DN.valueOf(TEST_ROOT_DN_STRING);
+    final ReplicationServer rs = new ReplicationServer(new ReplServerFakeConfiguration(
+        port, "replicationServerFirstFrameDb", 0, RS_ID, 0, 100, null));
+    final ReplicationBroker broker = new ReplicationBroker(
+        new DummyReplicationDomain(0), new ServerState(), newFakeCfg(baseDN, 8243, port),
+        getReplSessionSecurity());
+    try
+    {
+      final List<String> records = errorLogRecordsOf(() -> {
+        abortFirstFrame(port, frame, reset);
+        // This succeeds only after the listener has disposed of the previous connection.
+        connect(broker, 0);
+        return null;
+      });
+      assertThat(countRecordsOf(records, "category=SYNC severity=ERROR msgID=86 "))
+          .as("listener errors after receiving %s first-frame bytes, reset=%s", frame.length(), reset)
+          .isEqualTo(expectedErrors);
+    }
+    finally
+    {
+      try
+      {
+        stop(broker);
+      }
+      finally
+      {
+        remove(rs);
+      }
+    }
+  }
+
+  private static void abortFirstFrame(int port, String frame, boolean reset) throws Exception
+  {
+    final SSLSocketFactory factory = getServerContext().getCryptoManager()
+        .getSslContext("Replication Client", null).getSocketFactory();
+    try (Socket socket = new Socket())
+    {
+      socket.connect(new InetSocketAddress("127.0.0.1", port), SOCKET_TIMEOUT_MS);
+      try (SSLSocket tls = (SSLSocket) factory.createSocket(socket, "127.0.0.1", port, false))
+      {
+        tls.setSoTimeout(SOCKET_TIMEOUT_MS);
+        // In a full TLS 1.2 handshake the server sends the last handshake message.
+        tls.setEnabledProtocols(new String[] { "TLSv1.2" });
+        tls.startHandshake();
+        tls.getOutputStream().write(frame.getBytes(US_ASCII));
+        tls.getOutputStream().flush();
+        if (reset)
+        {
+          socket.setSoLinger(true, 0);
+          socket.close();
+        }
+        else
+        {
+          tls.shutdownOutput();
+        }
+      }
+    }
+  }
 
   @DataProvider
   public Object[][] generationDuringPeerStart()
