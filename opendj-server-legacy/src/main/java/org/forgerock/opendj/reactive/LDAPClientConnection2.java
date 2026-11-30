@@ -1356,10 +1356,10 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
         try {
             addOperationInProgress(queueingStrategy, bind);
         } catch (DirectoryException de) {
+            setUnauthenticated();
+            setSASLAuthStateInfo(null);
             if (discardedSearches && de.getResultCode() != ResultCode.PROTOCOL_ERROR) {
                 // The Bind did not reach a worker to cancel the operations whose responses were discarded.
-                setUnauthenticated();
-                setSASLAuthStateInfo(null);
                 cancelAllOperationsExcept(CANCEL_OPERATIONS_FOR_BIND, bind.getMessageID());
             }
             rejectBind(bind, out, de);

@@ -18,6 +18,8 @@ package org.forgerock.opendj.reactive;
 import static org.forgerock.opendj.ldap.spi.LdapMessages.newRequestEnvelope;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
@@ -47,6 +49,7 @@ import org.forgerock.opendj.ldap.spi.LdapMessages.LdapRequestEnvelope;
 import org.opends.server.DirectoryServerTestCase;
 import org.opends.server.TestCaseUtils;
 import org.opends.server.core.DirectoryServer;
+import org.opends.server.core.PersistentSearch;
 import org.opends.server.core.QueueingStrategy;
 import org.opends.server.core.SearchOperation;
 import org.opends.server.protocols.ldap.BindRequestProtocolOp;
@@ -54,9 +57,11 @@ import org.opends.server.protocols.ldap.LDAPFilter;
 import org.opends.server.protocols.ldap.LDAPMessage;
 import org.opends.server.protocols.ldap.ProtocolOp;
 import org.opends.server.protocols.ldap.SearchRequestProtocolOp;
+import org.opends.server.types.AuthenticationInfo;
 import org.opends.server.types.DirectoryException;
 import org.opends.server.types.DisconnectReason;
 import org.opends.server.types.Operation;
+import org.opends.server.workflowelement.localbackend.LocalBackendSearchOperation;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
@@ -214,6 +219,67 @@ public class LDAPBindResponseOrderTest extends DirectoryServerTestCase {
             finishResponse.join();
             super.onNext(response);
             responseHandedOff = true;
+        }
+    }
+
+    @Test
+    public void queueRejectedBindWithoutSearchClearsAuthorizationAndSaslState() throws Exception {
+        connection.setAuthenticationInfo(new AuthenticationInfo(
+                TestCaseUtils.makeEntry("dn: cn=bound-user", "objectClass: top", "cn: bound-user"), false));
+        connection.setSASLAuthStateInfo(new Object());
+        assertTrue(connection.getAuthenticationInfo().isAuthenticated());
+
+        final TestSubscriber<Response> bindResponses = new TestSubscriber<>();
+        final AtomicReference<AuthenticationInfo> authenticationAtResponse = new AtomicReference<>();
+        final AtomicReference<Object> saslStateAtResponse = new AtomicReference<>();
+        connection.handle(operation -> {
+            throw new DirectoryException(ResultCode.BUSY, ResultCode.BUSY.getName());
+        }, bindRequest()).onNext(response -> {
+            authenticationAtResponse.set(connection.getAuthenticationInfo());
+            saslStateAtResponse.set(connection.getSASLAuthStateInfo());
+        }).subscribe(bindResponses);
+
+        bindResponses.assertValue(response -> response instanceof BindResult
+                && ((BindResult) response).getResultCode() == ResultCode.BUSY).assertComplete().assertNoErrors();
+        assertFalse(authenticationAtResponse.get().isAuthenticated());
+        assertNull(authenticationAtResponse.get().getAuthorizationDN());
+        assertNull(saslStateAtResponse.get());
+        final TestSubscriber<Response> searchResponses = new TestSubscriber<>();
+        try {
+            assertNotNull(submitSearch(1, searchResponses));
+            assertFalse(connection.getAuthenticationInfo().isAuthenticated());
+        } finally {
+            searchResponses.cancel();
+        }
+    }
+
+    @Test
+    public void latePersistentSearchCancellationKeepsReplacementWithReusedMessageId() throws Exception {
+        final TestSubscriber<Response> originalResponses = new TestSubscriber<>();
+        final TestSubscriber<Response> replacementResponses = new TestSubscriber<>();
+        final SearchOperation original = submitSearch(1, originalResponses);
+        original.operationCompleted();
+        final SearchOperation replacement = submitSearch(1, replacementResponses);
+
+        // Backend registrations can wrap the same logical operation independently.
+        final PersistentSearch oldSearch = new PersistentSearch(
+                new LocalBackendSearchOperation(original), Collections.emptySet(), true, false);
+        final PersistentSearch sibling = new PersistentSearch(
+                new LocalBackendSearchOperation(original), Collections.emptySet(), true, false);
+        final PersistentSearch replacementSearch = new PersistentSearch(
+                new LocalBackendSearchOperation(replacement), Collections.emptySet(), true, false);
+        replacementSearch.enable();
+        oldSearch.enable();
+        sibling.enable();
+        try {
+            oldSearch.cancel();
+
+            assertEquals(connection.getPersistentSearches(), Collections.singletonList(replacementSearch));
+        } finally {
+            connection.getPersistentSearches().forEach(PersistentSearch::cancel);
+            originalResponses.cancel();
+            replacementResponses.cancel();
+            replacement.operationCompleted();
         }
     }
 
