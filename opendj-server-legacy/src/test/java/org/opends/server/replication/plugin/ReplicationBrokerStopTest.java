@@ -1506,6 +1506,68 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
   }
 
   @Test(timeOut = 120_000)
+  public void queuedStopSkipsTheFallbackAfterContinuedDiscovery() throws Exception
+  {
+    TestCaseUtils.initializeTestBackend(true);
+    final WithholdingReplicationServer former = new WithholdingReplicationServer(LARGE_WINDOW);
+    final WithholdingReplicationServer responder = new WithholdingReplicationServer(LARGE_WINDOW, 4);
+    final DelayedFailoverHandshake handshake = new DelayedFailoverHandshake(0, 0);
+    Thread stopping = null;
+    try
+    {
+      setConnectionTimeout(LONG_CONNECTION_TIMEOUT_MS);
+      responder.differentGroup = true;
+      responder.start();
+      final LDAPReplicationDomain domain = startDomain(former, 100000, responder.getAddress());
+      final ReplicationBroker broker = brokerOf(domain);
+      assertEquals(domain.getRsServerId(), former.serverId);
+      newTimer().repeatUntilSuccess(() -> assertNotNull(former.session.get()));
+
+      responder.differentGroup = false;
+      responder.delayedFailoverHandshake = handshake;
+      former.beforeStartReply = () -> {
+        former.listenSocket.close();
+        return null;
+      };
+      former.dropTheSession();
+
+      await(handshake.nextStartReceived);
+      newTimer().repeatUntilSuccess(() -> assertTrue(Thread.getAllStackTraces().keySet().stream()
+          .anyMatch(thread -> waitsIn(thread, ReplicationBroker.class, "retryElectedConnection")),
+          "the broker must be waiting for the responder in continued discovery"));
+      final Thread stop = startThread("stop during continued discovery", broker::stop);
+      stopping = stop;
+      newTimer().repeatUntilSuccess(() -> assertTrue(
+          stop.getState() == Thread.State.BLOCKED && isIn(stop, ReplicationBroker.class, "stop"),
+          "stop must be waiting for the reconnect to release its lock"));
+
+      handshake.sendNextReply.countDown();
+      stop.join(stopBoundMS());
+      assertFalse(stop.isAlive(), "stop did not finish after the discovery reply");
+      assertEquals(handshake.starts.get(), 1, "the responder must receive only the discovery probe");
+    }
+    finally
+    {
+      handshake.sendNextReply.countDown();
+      try
+      {
+        responder.shutdown();
+      }
+      finally
+      {
+        try
+        {
+          cleanUp(former, stopping);
+        }
+        finally
+        {
+          setConnectionTimeout(SHORT_CONNECTION_TIMEOUT_MS);
+        }
+      }
+    }
+  }
+
+  @Test(timeOut = 120_000)
   public void reconnectClosesTheSessionWhenTopologyTimesOut() throws Exception
   {
     TestCaseUtils.initializeTestBackend(true);
