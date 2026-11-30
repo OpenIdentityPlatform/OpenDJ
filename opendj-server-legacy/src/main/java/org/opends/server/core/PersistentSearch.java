@@ -178,10 +178,12 @@ public final class PersistentSearch
       // Cancel any other persistent searches which are associated
       // with this one. For example, a persistent search may be
       // distributed across multiple proxies.
+      final long operationID = searchOperation.getOperationID();
       for (PersistentSearch psearch : searchOperation.getClientConnection()
           .getPersistentSearches())
       {
-        if (psearch.getMessageID() == getMessageID())
+        // A later operation on this connection can reuse the LDAP message ID.
+        if (psearch.searchOperation.getOperationID() == operationID)
         {
           cancel(psearch);
         }

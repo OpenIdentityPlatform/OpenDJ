@@ -250,6 +250,9 @@ public class LocalBackendSearchOperation
         }
         backend.registerPersistentSearch(persistentSearch);
         persistentSearch.enable();
+
+        // A Bind can cancel the Search while it is being registered with the backend.
+        checkIfCanceled(false);
       }
 
 

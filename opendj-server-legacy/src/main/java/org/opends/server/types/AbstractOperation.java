@@ -13,7 +13,7 @@
  *
  * Copyright 2006-2010 Sun Microsystems, Inc.
  * Portions Copyright 2011-2016 ForgeRock AS.
- * Portions Copyright 2023-2025 3A Systems, LLC.
+ * Portions Copyright 2023-2026 3A Systems, LLC.
  */
 package org.opends.server.types;
 
@@ -493,7 +493,7 @@ public abstract class AbstractOperation
   {
     // Notify the client connection that this operation is complete
     // and that it no longer needs to be retained.
-    clientConnection.removeOperationInProgress(messageID);
+    clientConnection.removeOperationInProgress(this);
     completed=true;
   }
 

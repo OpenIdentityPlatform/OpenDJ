@@ -13,9 +13,11 @@
  *
  * Copyright 2006-2008 Sun Microsystems, Inc.
  * Portions Copyright 2013 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.core;
 
+import org.forgerock.opendj.ldap.ResultCode;
 import org.opends.server.types.DirectoryException;
 import org.opends.server.types.Operation;
 
@@ -35,5 +37,12 @@ public class WorkQueueStrategy implements QueueingStrategy {
   @Override
   public void enqueueRequest(Operation operation) throws DirectoryException {
     DirectoryServer.enqueueRequest(operation);
+  }
+
+  @Override
+  public void enqueueDeferredRequest(Operation operation) throws DirectoryException {
+    if (!DirectoryServer.tryEnqueueRequest(operation)) {
+      throw new DirectoryException(ResultCode.BUSY, ResultCode.BUSY.getName());
+    }
   }
 }
