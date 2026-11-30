@@ -1453,6 +1453,59 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
   }
 
   @Test(timeOut = 120_000)
+  public void queuedStopSkipsTheDiscoveryResponderRetry() throws Exception
+  {
+    TestCaseUtils.initializeTestBackend(true);
+    setConnectionTimeout(LONG_CONNECTION_TIMEOUT_MS);
+    final WithholdingReplicationServer former = new WithholdingReplicationServer(LARGE_WINDOW);
+    final WithholdingReplicationServer responder = new WithholdingReplicationServer(LARGE_WINDOW, 4);
+    final DelayedFailoverHandshake handshake = new DelayedFailoverHandshake(1, 1);
+    Thread stopping = null;
+    try
+    {
+      responder.differentGroup = true;
+      responder.start();
+      final LDAPReplicationDomain domain = startDomain(former, 100000, responder.getAddress());
+      final ReplicationBroker broker = brokerOf(domain);
+      assertEquals(domain.getRsServerId(), former.serverId);
+      assertEquals(replaceDescription("elect the former replication server at failover"), ResultCode.SUCCESS);
+      former.waitForUpdates(1);
+
+      responder.differentGroup = false;
+      former.beforeStartReply = () -> {
+        former.listenSocket.close();
+        return null;
+      };
+      responder.delayedFailoverHandshake = handshake;
+      handshake.sendNextReply.countDown();
+      former.closeTheSession();
+
+      newTimer().repeatUntilSuccess(() -> assertEquals(handshake.starts.get(), 2,
+          "the responder must be withholding its first session start reply"));
+      final Thread stop = startThread("stop during the responder's start handshake", broker::stop);
+      stopping = stop;
+      newTimer().repeatUntilSuccess(() -> assertTrue(
+          stop.getState() == Thread.State.BLOCKED && isIn(stop, ReplicationBroker.class, "stop"),
+          "stop must be waiting for the reconnect to release its lock"));
+      stop.join(stopBoundMS());
+      assertFalse(stop.isAlive(), "stop did not finish after the first start reply timed out");
+      assertEquals(handshake.starts.get(), 2, "the broker retried the responder with a stop queued");
+    }
+    finally
+    {
+      try
+      {
+        responder.shutdown();
+      }
+      finally
+      {
+        cleanUp(former, stopping);
+        setConnectionTimeout(SHORT_CONNECTION_TIMEOUT_MS);
+      }
+    }
+  }
+
+  @Test(timeOut = 120_000)
   public void reconnectClosesTheSessionWhenTopologyTimesOut() throws Exception
   {
     TestCaseUtils.initializeTestBackend(true);
