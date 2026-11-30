@@ -178,6 +178,8 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
     TestCaseUtils.initializeTestBackend(true);
     setConnectionTimeout(LONG_CONNECTION_TIMEOUT_MS);
     final WithholdingReplicationServer rs = new WithholdingReplicationServer();
+    final DSRSShutdownSync shutdownSync = shutdownSync();
+    CSN previousAnnouncement = null;
     Thread disabling = null;
     try
     {
@@ -186,9 +188,21 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
       // The only credit of the window goes to a change of our own.
       assertEquals(replaceDescription("first"), ResultCode.SUCCESS);
       rs.waitForUpdates(1);
+      final CSN firstChange = rs.receivedUpdateCSNs().get(0);
+      // The previous domain used the same clock tick and had a higher sequence number.
+      previousAnnouncement = new CSN(firstChange.getTime(), firstChange.getSeqnum() + 2, DS_ID);
+      final CompletableFuture<CSN> announcementAtFirstProbe = new CompletableFuture<>();
+      rs.onFirstWindowProbe = () -> {
+        announcementAtFirstProbe.complete(offlineAnnouncementOfTheReplica());
+        return null;
+      };
+      shutdownSync.replicaOfflineMsgSent(baseDN, previousAnnouncement);
 
       final long beforeTheDisable = System.nanoTime();
       disabling = startThread("disable", domain::disable);
+      final CSN stopAnnouncement = announcementAtFirstProbe.get(10, SECONDS);
+      assertNotNull(stopAnnouncement, "the stop must announce going offline before waiting for credit");
+      assertFalse(previousAnnouncement.equals(stopAnnouncement), "the stop must announce its own CSN");
       disabling.join(stopBoundMS());
       final long disableMS = NANOSECONDS.toMillis(System.nanoTime() - beforeTheDisable);
       assertFalse(disabling.isAlive(),
@@ -199,17 +213,24 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
       assertEquals(rs.count(ReplicaOfflineMsg.class), 0, "the replica offline message was written with no credit");
       assertEquals(rs.count(StopMsg.class), 1, "the session was closed as a failed one, not ended in order");
 
-      /* The grace period of the announcement has run out by now, so whether the shutdown of a
-       * collocated replication server would wait for it says nothing: what is left announced does.
-       * An announcement older than the change is one of an earlier stop of the replica. */
-      final CSN announced = offlineAnnouncementOfTheReplica();
-      assertTrue(announced == null || !announced.isNewerThan(rs.receivedUpdateCSNs().get(0)),
-          "the replica offline message given up is still announced: " + announced);
+      final CSN remainingAnnouncement = offlineAnnouncementOfTheReplica();
+      assertTrue(remainingAnnouncement == null || previousAnnouncement.equals(remainingAnnouncement),
+          "expected the stop to withdraw " + stopAnnouncement + ", but found " + remainingAnnouncement);
     }
     finally
     {
-      cleanUp(rs, disabling);
-      setConnectionTimeout(SHORT_CONNECTION_TIMEOUT_MS);
+      try
+      {
+        cleanUp(rs, disabling);
+      }
+      finally
+      {
+        if (previousAnnouncement != null)
+        {
+          shutdownSync.replicaOfflineMsgNotSent(baseDN, previousAnnouncement);
+        }
+        setConnectionTimeout(SHORT_CONNECTION_TIMEOUT_MS);
+      }
     }
   }
 
@@ -2492,17 +2513,22 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
     return false;
   }
 
+  private static DSRSShutdownSync shutdownSync() throws Exception
+  {
+    final Field shutdownSync = MultimasterReplication.class.getDeclaredField("dsrsShutdownSync");
+    shutdownSync.setAccessible(true);
+    return (DSRSShutdownSync) shutdownSync.get(null);
+  }
+
   /**
    * Returns the CSN of the announcement that the replica of the domain went offline which the
    * shutdown of a collocated replication server would wait for the forward of, if there is one.
    */
   private CSN offlineAnnouncementOfTheReplica() throws Exception
   {
-    final Field shutdownSync = MultimasterReplication.class.getDeclaredField("dsrsShutdownSync");
-    shutdownSync.setAccessible(true);
     final Field announcements = DSRSShutdownSync.class.getDeclaredField("replicaOfflineMsgs");
     announcements.setAccessible(true);
-    final Map<?, ?> byDomain = (Map<?, ?>) announcements.get(shutdownSync.get(null));
+    final Map<?, ?> byDomain = (Map<?, ?>) announcements.get(shutdownSync());
     final Map<?, ?> byReplica = (Map<?, ?>) byDomain.get(baseDN);
     final Object announcement = byReplica != null ? byReplica.get(DS_ID) : null;
     if (announcement == null)
@@ -2650,6 +2676,7 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
     /** Whether this server is away: it then sends no heartbeat, and answers no connection either. */
     private volatile boolean away;
     private volatile Callable<Void> beforeStartReply;
+    private volatile Callable<Void> onFirstWindowProbe;
     /** If set, read from the next session after StartSessionMsg instead of sending its topology. */
     private final AtomicReference<CompletableFuture<ReplicationMsg>> readInsteadOfSendingTopology =
         new AtomicReference<>();
@@ -2808,6 +2835,15 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
           else if (msg instanceof ReplicaOfflineMsg)
           {
             lastOffline = (ReplicaOfflineMsg) msg;
+          }
+          else if (msg instanceof WindowProbeMsg)
+          {
+            final Callable<Void> onProbe = onFirstWindowProbe;
+            if (onProbe != null)
+            {
+              onFirstWindowProbe = null;
+              onProbe.call();
+            }
           }
         }
       }
