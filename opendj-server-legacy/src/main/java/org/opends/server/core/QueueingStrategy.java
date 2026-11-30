@@ -13,6 +13,7 @@
  *
  * Copyright 2006-2008 Sun Microsystems, Inc.
  * Portions Copyright 2013-2015 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.core;
 
@@ -33,4 +34,14 @@ public interface QueueingStrategy {
    */
   void enqueueRequest(Operation operation) throws DirectoryException;
 
+  /**
+   * Submits a request after its response-ordering dependencies have finished.
+   *
+   * @param operation Operation to put in the queue.
+   * @throws DirectoryException If the request cannot be submitted.
+   */
+  default void enqueueDeferredRequest(Operation operation) throws DirectoryException
+  {
+    enqueueRequest(operation);
+  }
 }

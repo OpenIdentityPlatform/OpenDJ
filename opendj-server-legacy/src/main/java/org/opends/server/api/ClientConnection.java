@@ -644,6 +644,16 @@ public abstract class ClientConnection
    */
   public abstract boolean removeOperationInProgress(int messageID);
 
+  /**
+   * Removes a completed operation from this connection.
+   *
+   * @param operation The operation to remove.
+   * @return Whether the operation was removed.
+   */
+  public boolean removeOperationInProgress(Operation operation)
+  {
+    return removeOperationInProgress(operation.getMessageID());
+  }
 
 
   /**
