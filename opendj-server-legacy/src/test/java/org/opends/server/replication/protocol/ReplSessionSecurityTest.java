@@ -16,15 +16,52 @@
 package org.opends.server.replication.protocol;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.opends.server.replication.protocol.ReplSessionSecurity.HANDSHAKE_FAILURE_WARN_INTERVAL_NANOS;
 
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+
+import javax.net.ssl.SSLException;
+
 import org.opends.server.DirectoryServerTestCase;
+import org.opends.server.TestCaseUtils;
 import org.testng.annotations.Test;
 
 /** Tests for {@link ReplSessionSecurity}. */
 @SuppressWarnings("javadoc")
 public class ReplSessionSecurityTest extends DirectoryServerTestCase
 {
+  @Test
+  public void serverSessionCanPropagateTheTlsFailureToItsCaller() throws Exception
+  {
+    TestCaseUtils.startServer();
+    final ReplSessionSecurity security = new ReplSessionSecurity();
+    try (ServerSocket listener = TestCaseUtils.bindFreePort())
+    {
+      for (boolean propagate : new boolean[] { false, true })
+      {
+        try (Socket peer = new Socket(InetAddress.getLoopbackAddress(), listener.getLocalPort());
+             Socket accepted = listener.accept())
+        {
+          peer.getOutputStream().write("plain text".getBytes(StandardCharsets.US_ASCII));
+          if (propagate)
+          {
+            assertThatThrownBy(() -> security.createServerSessionOrThrow(accepted, 5000))
+                .isInstanceOf(SSLException.class);
+          }
+          else
+          {
+            assertThat(security.createServerSession(accepted, 5000)).isNull();
+          }
+          assertThat(accepted.isClosed()).isTrue();
+        }
+      }
+    }
+  }
+
   /**
    * Any connection which is not a replication peer fails the handshake on the replication
    * port, and a data server which cannot present its certificate reconnects every 500 ms,
