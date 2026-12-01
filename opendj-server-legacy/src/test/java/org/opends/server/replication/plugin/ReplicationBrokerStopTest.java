@@ -18,6 +18,7 @@ package org.opends.server.replication.plugin;
 import static java.util.concurrent.TimeUnit.*;
 
 import static org.forgerock.opendj.ldap.ModificationType.*;
+import static org.opends.messages.ReplicationMessages.WARN_HEARTBEAT_FAILURE;
 import static org.opends.messages.ReplicationMessages.WARN_REPLICATION_SERVER_BADLY_DISCONNECTED;
 import static org.opends.messages.ReplicationMessages.WARN_TIMEOUT_CONNECTING_TO_RS;
 import static org.opends.server.TestCaseUtils.*;
@@ -51,6 +52,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 import org.forgerock.opendj.ldap.DN;
 import org.forgerock.opendj.ldap.ResultCode;
@@ -141,10 +143,7 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
   private static final int LARGE_MESSAGE_SIZE = 256 * 1024;
   /** How many of those messages a case writes at most before it reports that no write blocks. */
   private static final int MAX_LARGE_MESSAGES = 400;
-  /**
-   * The heartbeat interval of the case of a replication server which is gone: long enough for its
-   * writes to fill the socket buffers before the heartbeat monitor gives up on the session.
-   */
+  /** Heartbeat interval negotiated by the domain in the lost-server test. */
   private static final long HEARTBEAT_INTERVAL_MS = 4000;
   /** A value which makes a change of the description one of those messages. */
   private static final String LARGE_VALUE = "x".repeat(LARGE_MESSAGE_SIZE);
@@ -724,7 +723,7 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
       final LDAPReplicationDomain domain = startDomain(rs);
       TestCaseUtils.ERROR_TEXT_WRITER.clear();
       rs.stopReading();
-      writer = startLargeChanges(keepWriting, changes, failed);
+      writer = startLargeChanges(keepWriting::get, changes, failed);
       waitForAWriteToBlock(writer, changes);
       keepWriting.set(false);
 
@@ -1059,34 +1058,48 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
   {
     TestCaseUtils.initializeTestBackend(true);
     final WithholdingReplicationServer rs = new WithholdingReplicationServer(LARGE_WINDOW);
-    final AtomicBoolean keepWriting = new AtomicBoolean(true);
     final AtomicInteger changes = new AtomicInteger();
     final AtomicReference<ResultCode> failed = new AtomicReference<>();
     Thread writer = null;
     try
     {
       final LDAPReplicationDomain domain = startDomain(rs, HEARTBEAT_INTERVAL_MS);
+      final ReplicationBroker broker = brokerOf(domain);
+      final Session original = broker.getSession();
+      // Give the replication server a CSN from which it can request recovery on reconnect.
+      assertEquals(replaceDescription("before the heartbeat timeout"), ResultCode.SUCCESS);
+      rs.waitForUpdates(1);
       TestCaseUtils.ERROR_TEXT_WRITER.clear();
-      rs.goAway();
-      final long away = System.nanoTime();
-      writer = startLargeChanges(keepWriting, changes, failed);
+      rs.stopReading();
+      // A stalled write may still fit in the TCP buffers later. Keep writing until this session closes.
+      writer = startLargeChanges(() -> !original.closeInitiated(), changes, failed);
       waitForAWriteToBlock(writer, changes);
-      keepWriting.set(false);
-      final long blocked = System.nanoTime();
 
-      // The monitor gives up two or three intervals after the last heartbeat.
+      // Receipt of this credit gives the heartbeat timeout a known lower bound.
+      final long beforeCredit = System.nanoTime();
+      rs.giveCredit(LARGE_WINDOW);
+      newTimer().repeatUntilSuccess(() -> assertTrue(broker.getCurrentSendWindow() > LARGE_WINDOW,
+          "the directory server did not receive the credit on the original session"));
+      rs.goAway();
       writer.join(4 * HEARTBEAT_INTERVAL_MS + 10000);
-      final long released = System.nanoTime();
       assertFalse(writer.isAlive(), "the write still blocks once the heartbeats of the replication server stopped");
-      assertTrue(NANOSECONDS.toMillis(released - away) >= 2 * HEARTBEAT_INTERVAL_MS, "the write of change "
-          + changes.get() + ", blocked " + NANOSECONDS.toMillis(blocked - away) + " ms after the replication server went away, ended "
-          + NANOSECONDS.toMillis(released - away) + " ms after it: before the heartbeat monitor could give the session up");
+      assertTrue(original.closeInitiated(), "the writer exhausted its changes while the original session was open");
+      final long elapsedMS = NANOSECONDS.toMillis(System.nanoTime() - beforeCredit);
+      assertTrue(elapsedMS >= 2 * HEARTBEAT_INTERVAL_MS, "the write ended after " + elapsedMS
+          + " ms, before two heartbeat intervals elapsed since the last confirmed message");
       assertNull(failed.get(), "a local change failed");
+      final String timeout = WARN_HEARTBEAT_FAILURE.get(DS_ID, rs.serverId,
+          original.getReadableRemoteAddress(), baseDN.toString()).toString();
+      newTimer().repeatUntilSuccess(() -> assertTrue(TestCaseUtils.ERROR_TEXT_WRITER.getMessages().stream()
+          .anyMatch(record -> record.contains(timeout)), "missing heartbeat timeout: " + timeout));
 
-      rs.resumeReading();
-      waitForConnection(domain);
+      // Discard any bytes queued on the old socket. Only the reconnected session can deliver the change.
       final CSN last = domain.getServerState().getCSN(DS_ID);
       assertNotNull(last, "the domain has no change of its own in its state");
+      assertFalse(rs.receivedUpdateCSNs().contains(last), "the old session already delivered the blocked change");
+      rs.dropTheSession();
+      rs.resumeReading();
+      waitForConnection(domain);
       newTimer().repeatUntilSuccess(() -> assertTrue(rs.receivedUpdateCSNs().contains(last),
           "the change cut short, " + last + ", did not reach the replication server: it has "
           + rs.receivedUpdateCSNs()));
@@ -2188,6 +2201,8 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
       final LDAPReplicationDomain domain = startDomain(oldRS, 100000, nextRS.getAddress());
       assertEquals(domain.getRsServerId(), oldRS.serverId);
       nextRS.differentGroup = false;
+      // Allow TLS to finish before exercising the broker's shorter start-reply timeout.
+      nextRS.tlsHandshakeTimeoutMS = 8_000;
       nextRS.delayedFailoverHandshake = handshake;
       if (formerRs == FormerRsDuringFailover.OFFLINE)
       {
@@ -2256,6 +2271,15 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
         assertEquals(replaceDescription("after isolation"), ResultCode.SUCCESS);
         nextRS.waitForUpdates(1);
       }
+    }
+    catch (AssertionError e)
+    {
+      final IOException tlsFailure = nextRS.firstTlsHandshakeFailure.get();
+      if (tlsFailure != null)
+      {
+        e.addSuppressed(tlsFailure);
+      }
+      throw e;
     }
     finally
     {
@@ -2435,11 +2459,11 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
    * Starts a thread which makes changes of {@link #LARGE_MESSAGE_SIZE} until it is told to stop,
    * counting them, and keeping the first result which is no success.
    */
-  private Thread startLargeChanges(final AtomicBoolean keepWriting, final AtomicInteger changes,
+  private Thread startLargeChanges(final BooleanSupplier keepWriting, final AtomicInteger changes,
       final AtomicReference<ResultCode> failed)
   {
     return startThread("writer", () -> {
-      while (keepWriting.get() && changes.get() < MAX_LARGE_MESSAGES)
+      while (keepWriting.getAsBoolean() && changes.get() < MAX_LARGE_MESSAGES)
       {
         final ResultCode result = replaceDescription(changes.get() + LARGE_VALUE);
         if (result != ResultCode.SUCCESS)
@@ -2673,6 +2697,9 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
     private final AtomicReference<CompletableFuture<ReplicationMsg>> readInsteadOfSendingTopology =
         new AtomicReference<>();
     private volatile DelayedFailoverHandshake delayedFailoverHandshake;
+    /** A positive timeout applies only to TLS negotiation on this server. */
+    private volatile int tlsHandshakeTimeoutMS;
+    private final AtomicReference<IOException> firstTlsHandshakeFailure = new AtomicReference<>();
 
     WithholdingReplicationServer() throws IOException
     {
@@ -2759,12 +2786,20 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
     private void serve(Socket socket)
     {
       Session s = null;
+      int tlsTimeoutMS = 0;
       try
       {
         // A server which is away answers no connection: the connection waits for it to come back.
         waitToBeBack();
-        s = new ReplSessionSecurity().createServerSession(socket, MultimasterReplication.getConnectionTimeoutMS());
+        final int readTimeoutMS = MultimasterReplication.getConnectionTimeoutMS();
+        tlsTimeoutMS = tlsHandshakeTimeoutMS;
+        s = new ReplSessionSecurity().createServerSessionOrThrow(socket,
+            tlsTimeoutMS > 0 ? tlsTimeoutMS : readTimeoutMS);
         sessions.add(s);
+        if (tlsTimeoutMS > 0)
+        {
+          s.setSoTimeout(readTimeoutMS);
+        }
         final ServerStartMsg start = (ServerStartMsg) s.receive();
         final Callable<Void> hook = beforeStartReply;
         if (hook != null)
@@ -2845,7 +2880,12 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
       }
       catch (Exception e)
       {
-        // The domain closed the session, or the test closed this server.
+        if (s == null && tlsTimeoutMS > 0)
+        {
+          firstTlsHandshakeFailure.compareAndSet(null, new IOException("TLS handshake on replication server "
+              + getAddress() + " with peer " + socket.getRemoteSocketAddress(), e));
+        }
+        // An established session may end when the domain or the test closes it.
       }
       finally
       {
