@@ -303,10 +303,17 @@ scale_writer_connected() { # <writer> <expected endpoint>
   endpoint=$(scale_monitor_search "$1" connected-to "$MONITOR_DOMAIN") && [ "$endpoint" = "$2" ]
 }
 
-# Take the log boundaries as late as possible. Docker reads a log position from
-# each node, so recheck the route once these reads finish, just before the stop.
-scale_open_routed_window() { # <departing> <down|up> <writer> <endpoint>
+# End this wait when the checkpoint is ready or the writer changes route.
+# Clearing SCALE_OBSERVER tells the caller to prepare a new checkpoint before stopping.
+scale_routed_checkpoint() { # <departing> <down|up> <writer> <endpoint>
   local departing=$1 key= node
+  if ! scale_writer_connected "$3" "$4"; then
+    SCALE_OBSERVER=
+    return 0
+  fi
+  scale_caught_up "$SCALE_OBSERVER" "$departing" || return 1
+  # Docker reads a log position from each node. Recheck the route after these
+  # reads finish, just before the stop.
   if [ "$departing" = "$REMOVED" ]; then
     dns_window_open "$departing" || return 200
     window_open "dns:$departing" 180 || return 200
@@ -322,12 +329,12 @@ scale_open_routed_window() { # <departing> <down|up> <writer> <endpoint>
     rm -f "$OUT/logs/$node.window$key" || return 200
     if [ "$departing" = "$REMOVED" ]; then rm -f "$OUT/logs/$node.dns-window" || return 200; fi
   done
-  return 1
+  return 0
 }
 
 # A combined DS may send changes through a remote RS. Keep a writer whose serving
 # RS survives this stop and compare that RS against the departing changelog.
-scale_routed_checkpoint() { # <departing> <down|up> <surviving node=endpoint>...
+scale_prepare_routed_writer() { # <departing> <down|up> <surviving node=endpoint>...
   local departing=$1 direction=$2 writer observer= pair endpoint probe="checkpoint-$2"
   local -a candidates=("$SCALE_WRITER")
   shift 2
@@ -347,27 +354,23 @@ scale_routed_checkpoint() { # <departing> <down|up> <surviving node=endpoint>...
       "$departing" "$*" >"$OUT/scale-checkpoint/check.txt"
     return 1
   fi
-  if [ "$writer" != "$SCALE_WRITER" ] || [ "$observer" != "$SCALE_OBSERVER" ]; then
-    scale_checkpoint_init "$observer" "$departing" || return 200
-    printf 'writer=%s observer=%s endpoint=%s departing=%s\n' "$writer" "$observer" "$endpoint" "$departing" \
-      >>"$SCALE_CHECKPOINT_DIR/history.txt" || return 200
-    if [ -n "$SCALE_WRITER" ]; then probe="$probe-$SCALE_CHECKPOINT_NUMBER"; fi
-    if [ "$writer" != "$SCALE_WRITER" ]; then
-      scale_hold_writers "$writer" "$departing" "$direction" || return 200
-    fi
-    scale_wait "$writer has active load clients" rolling_clients_running "$writer" || return 200
-    scale_wait "$writer accepts a checkpoint write" scale_probe "$writer" "$departing" "$probe" || return 200
-    SCALE_WRITER=$writer
-    SCALE_OBSERVER=
-    scale_writer_connected "$writer" "$endpoint" || return 1
-    SCALE_OBSERVER=$observer
+  scale_checkpoint_init "$observer" "$departing" || return 200
+  printf 'writer=%s observer=%s endpoint=%s departing=%s\n' "$writer" "$observer" "$endpoint" "$departing" \
+    >>"$SCALE_CHECKPOINT_DIR/history.txt" || return 200
+  if [ -n "$SCALE_WRITER" ]; then probe="$probe-$SCALE_CHECKPOINT_NUMBER"; fi
+  if [ "$writer" != "$SCALE_WRITER" ]; then
+    scale_hold_writers "$writer" "$departing" "$direction" || return 200
   fi
-  scale_caught_up "$observer" "$departing" || return 1
-  scale_open_routed_window "$departing" "$direction" "$writer" "$endpoint"
+  scale_wait "$writer has active load clients" rolling_clients_running "$writer" || return 200
+  scale_wait "$writer accepts a checkpoint write" scale_probe "$writer" "$departing" "$probe" || return 200
+  SCALE_WRITER=$writer
+  scale_writer_connected "$writer" "$endpoint" || return 1
+  SCALE_OBSERVER=$observer
+  SCALE_ENDPOINT=$endpoint
 }
 
 scale_combined_checkpoint() { # <departing> <down|up>
-  local departing=$1 direction=$2 node address SCALE_OBSERVER=
+  local departing=$1 direction=$2 node address SCALE_OBSERVER= SCALE_ENDPOINT=
   local -a survivors=()
   SCALE_WRITER=
   mkdir -p "$OUT/scale-checkpoint" "$OUT/scale-progress" || return 1
@@ -378,8 +381,13 @@ scale_combined_checkpoint() { # <departing> <down|up>
     case $address in ''|*[!0-9.]*) return 1 ;; esac
     survivors+=("$node=$address:8989")
   done
-  scale_wait "a surviving writer's RS reaches the checkpoint of $departing" \
-    scale_routed_checkpoint "$departing" "$direction" "${survivors[@]}"
+  while :; do
+    scale_wait "a writer confirms a write through a surviving RS" \
+      scale_prepare_routed_writer "$departing" "$direction" "${survivors[@]}" || return 1
+    scale_wait "$SCALE_OBSERVER reaches the checkpoint of $departing" \
+      scale_routed_checkpoint "$departing" "$direction" "$SCALE_WRITER" "$SCALE_ENDPOINT" || return 1
+    [ -z "$SCALE_OBSERVER" ] || return 0
+  done
 }
 
 # A restart removes the old container and with it its bootstrap timings. Keep the

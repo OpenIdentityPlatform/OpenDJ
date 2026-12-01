@@ -93,7 +93,7 @@ run_case() (
   record_rejoined_id() { REJOINED_WITH_NEW_ID=$new_id; record "identity $1"; }
   scale_backlog() { record "fill $REMOVED"; }
   wait_until() {
-    if [ "$3" = scale_routed_checkpoint ]; then "${@:3}"; return $?; fi
+    case $3 in scale_prepare_routed_writer|scale_routed_checkpoint) "${@:3}"; return $? ;; esac
     record "wait ${*:3}"
     [ "${FAIL_CHECKPOINT:-0}" != 1 ] || [ "${3:-}" != scale_caught_up ] || return 1
     [ "${FAIL_RETURN_HISTORY:-0}" != 1 ] || [ "${3:-} ${4:-} ${5:-}" != 'scale_caught_up r2 r0' ] || return 1
@@ -553,6 +553,49 @@ run_case() (
     if (FAIL_PROBE=1; scale_probe_batch d2 up d0 d1 r0); then echo 'failed batch accepted' >&2; exit 1; fi
   fi
 )
+check_checkpoint_budget() ( # <load end> <caught up at> <expected result> <expected time> [route change at]
+  local caught_up_at=$2 switch_at=${5:-} result=0
+  OUT="$OUT/budget-$1-$2-$switch_at"
+  mkdir -p "$OUT"
+  TOPOLOGY=combined SCALE_VOLUME=kept
+  . "$HERE/lib.sh"
+  . "$HERE/disturb-scale.sh"
+  # Use the real wait loop with a deterministic clock. Writer preparation takes 80 s.
+  unset SECONDS
+  SECONDS=0 ROLLING_END=$1 DISTURB_TIMEOUT=900
+  sleep() { SECONDS=$((SECONDS + $1)); }
+  rolling_request_pause() { :; }
+  rolling_pause() { [ "$1" != "$REMOVED" ] || sleep 80; }
+  rolling_clients_running() { :; }
+  scale_probe() { :; }
+  docker() {
+    local node=${*: -1}
+    [ "$1" = inspect ] && echo "172.18.0.1${node##*-c}"
+  }
+  scale_monitor_search() {
+    if [ -n "$switch_at" ] && [ "$SECONDS" -ge "$switch_at" ]; then
+      echo '172.18.0.11:8989'
+    else
+      echo '172.18.0.10:8989'
+    fi
+  }
+  scale_caught_up() { [ "$SECONDS" -ge "$caught_up_at" ]; }
+  dns_window_open() { :; }
+  window_open() { :; }
+  scale_combined_checkpoint "$REMOVED" down >"$OUT/result" 2>&1 || result=$?
+  if [ "$result" != "$3" ] || [ "$SECONDS" != "$4" ]; then
+    cat "$OUT/result" >&2
+    echo "checkpoint with load end $1 and catch-up at $2 returned $result at $SECONDS, expected $3 at $4" >&2
+    exit 1
+  fi
+)
+check_checkpoint_budget 2580 940 0 940
+check_checkpoint_budget 880 940 1 880
+check_checkpoint_budget 2580 1000 1 980
+# Switching RS at 900 starts a fresh checkpoint, still bounded by the same load end.
+check_checkpoint_budget 2580 1700 0 1700 900
+check_checkpoint_budget 1500 1700 1 1500 900
+
 for topology in rs534 combined; do
   for mode in kept empty; do run_case "$topology" "$mode"; done
 done
