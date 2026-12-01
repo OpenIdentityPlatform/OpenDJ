@@ -1489,10 +1489,7 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
       former.waitForUpdates(1);
 
       responder.differentGroup = false;
-      former.beforeStartReply = () -> {
-        former.listenSocket.close();
-        return null;
-      };
+      former.closeListenerAfterNextAccept = true;
       responder.delayedFailoverHandshake = handshake;
       handshake.sendNextReply.countDown();
       former.closeTheSession();
@@ -1542,10 +1539,7 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
 
       responder.differentGroup = false;
       responder.delayedFailoverHandshake = handshake;
-      former.beforeStartReply = () -> {
-        former.listenSocket.close();
-        return null;
-      };
+      former.closeListenerAfterNextAccept = true;
       former.dropTheSession();
 
       await(handshake.nextStartReceived);
