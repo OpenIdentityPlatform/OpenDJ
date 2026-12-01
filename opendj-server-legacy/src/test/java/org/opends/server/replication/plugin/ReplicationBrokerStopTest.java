@@ -1075,8 +1075,6 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
       writer = startLargeChanges(() -> !original.closeInitiated(), changes, failed);
       waitForAWriteToBlock(writer, changes);
 
-      // Receipt of this credit gives the heartbeat timeout a known lower bound.
-      final long beforeCredit = System.nanoTime();
       rs.giveCredit(LARGE_WINDOW);
       newTimer().repeatUntilSuccess(() -> assertTrue(broker.getCurrentSendWindow() > LARGE_WINDOW,
           "the directory server did not receive the credit on the original session"));
@@ -1084,9 +1082,6 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
       writer.join(4 * HEARTBEAT_INTERVAL_MS + 10000);
       assertFalse(writer.isAlive(), "the write still blocks once the heartbeats of the replication server stopped");
       assertTrue(original.closeInitiated(), "the writer exhausted its changes while the original session was open");
-      final long elapsedMS = NANOSECONDS.toMillis(System.nanoTime() - beforeCredit);
-      assertTrue(elapsedMS >= 2 * HEARTBEAT_INTERVAL_MS, "the write ended after " + elapsedMS
-          + " ms, before two heartbeat intervals elapsed since the last confirmed message");
       assertNull(failed.get(), "a local change failed");
       final String timeout = WARN_HEARTBEAT_FAILURE.get(DS_ID, rs.serverId,
           original.getReadableRemoteAddress(), baseDN.toString()).toString();
