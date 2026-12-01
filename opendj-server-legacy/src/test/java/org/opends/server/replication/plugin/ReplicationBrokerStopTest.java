@@ -1437,11 +1437,7 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
       final CSN beforeFailover = former.receivedUpdateCSNs().get(1);
 
       survivor.differentGroup = false;
-      former.beforeStartReply = () -> {
-        // The accepted socket can answer discovery after the listener stops accepting connections.
-        former.listenSocket.close();
-        return null;
-      };
+      former.closeListenerAfterNextAccept = true;
       survivor.delayedFailoverHandshake = handshake;
       former.closeTheSession();
 
@@ -2675,6 +2671,8 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
     private boolean reading = true;
     /** Whether this server is away: it then sends no heartbeat, and answers no connection either. */
     private volatile boolean away;
+    /** Accept the discovery socket, then refuse the session connection. */
+    private volatile boolean closeListenerAfterNextAccept;
     private volatile Callable<Void> beforeStartReply;
     private volatile Callable<Void> onFirstWindowProbe;
     /** If set, read from the next session after StartSessionMsg instead of sending its topology. */
@@ -2743,6 +2741,10 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
         try
         {
           socket = listenSocket.accept();
+          if (closeListenerAfterNextAccept)
+          {
+            listenSocket.close();
+          }
         }
         catch (IOException e)
         {
