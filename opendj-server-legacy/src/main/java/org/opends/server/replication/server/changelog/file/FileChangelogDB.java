@@ -199,19 +199,6 @@ public class FileChangelogDB implements ChangelogDB, ReplicationDomainDB
       final Pair<FileReplicaDB, Boolean> result = getExistingOrNewReplicaDB(domainMap, serverId, baseDN, server);
       if (result != null)
       {
-        final Boolean dbWasCreated = result.getSecond();
-        if (dbWasCreated)
-        { // new replicaDB => update all cursors with it
-          final List<DomainDBCursor> cursors = registeredDomainCursors.get(baseDN);
-          if (cursors != null && !cursors.isEmpty())
-          {
-            for (DomainDBCursor cursor : cursors)
-            {
-              cursor.addReplicaDB(serverId, null);
-            }
-          }
-        }
-
         return result;
       }
     }
@@ -305,7 +292,17 @@ public class FileChangelogDB implements ChangelogDB, ReplicationDomainDB
         }
 
         final FileReplicaDB newDB = newReplicaDB(serverId, baseDN, server, cryptoSuite, replicationEnv);
-        domainMap.put(serverId, newDB);
+        final List<DomainDBCursor> cursors = domainCursors(baseDN);
+        synchronized (cursors)
+        {
+          // A reader must either discover this replica in its initial scan or receive the
+          // creation announcement. Doing both can open two cursors over the same log.
+          domainMap.put(serverId, newDB);
+          for (DomainDBCursor cursor : cursors)
+          {
+            cursor.addReplicaDB(serverId, null);
+          }
+        }
         return Pair.of(newDB, true);
       }
       finally
@@ -823,21 +820,23 @@ public class FileChangelogDB implements ChangelogDB, ReplicationDomainDB
   public DBCursor<UpdateMsg> getCursorFrom(final DN baseDN, final ServerState startState, CursorOptions options)
       throws ChangelogException
   {
-    final DomainDBCursor cursor = newDomainDBCursor(baseDN, options);
-    for (int serverId : getDomainMap(baseDN).keySet())
+    final DomainDBCursor cursor = new DomainDBCursor(baseDN, this, options);
+    final List<DomainDBCursor> cursors = domainCursors(baseDN);
+    synchronized (cursors)
     {
-      // get the last already sent CSN from that server to get a cursor
-      final CSN lastCSN = startState != null ? startState.getCSN(serverId) : null;
-      cursor.addReplicaDB(serverId, lastCSN);
+      for (int serverId : getDomainMap(baseDN).keySet())
+      {
+        final CSN lastCSN = startState != null ? startState.getCSN(serverId) : null;
+        cursor.addReplicaDB(serverId, lastCSN);
+      }
+      cursors.add(cursor);
     }
     return cursor;
   }
 
-  private DomainDBCursor newDomainDBCursor(final DN baseDN, final CursorOptions options)
+  private List<DomainDBCursor> domainCursors(final DN baseDN)
   {
-    final DomainDBCursor cursor = new DomainDBCursor(baseDN, this, options);
-    putCursor(registeredDomainCursors, baseDN, cursor);
-    return cursor;
+    return registeredDomainCursors.computeIfAbsent(baseDN, dn -> new CopyOnWriteArrayList<>());
   }
 
   private CSN getOfflineCSN(DN baseDN, int serverId, CSN startAfterCSN)
