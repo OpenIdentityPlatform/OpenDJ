@@ -35,6 +35,7 @@ run_case() (
   ALL_NODES="$DS_NODES${RS_ONLY:+ $RS_ONLY}"
   PEERS=$(echo "$ALL_NODES" | tr ' ' ',')
   TOPOLOGY=$topology SCALE_VOLUME=$mode DISTURB_TIMEOUT=900 ROLLING_END=$((SECONDS + 900))
+  NETWORK=fixture MONITOR_DOMAIN='cn=dc_example_dc_com,cn=Replication,cn=monitor'
   BASE_DN=dc=example,dc=com ROOT_PASSWORD=password
   . "$HERE/disturb-scale.sh"
   record() { printf '%s\n' "$*" >>"$OUT/calls"; }
@@ -72,7 +73,14 @@ run_case() (
   }
   start_server() { record "start $1 $2 $PEERS"; [ "$#" -le 2 ] || record "start-options $1 ${*:3}"; }
   admin_search() { echo 'scale checkpoint must not start an admin-search JVM' >&2; return 1; }
-  scale_monitor_search() { record "search $1"; echo 'baseline'; }
+  scale_monitor_search() {
+    if [ "$2" = connected-to ]; then
+      printf '%s:8989\n' "$(docker inspect "$1")"
+    else
+      record "search $1"; echo 'baseline'
+    fi
+  }
+  scale_caught_up() { record "wait scale_caught_up $*"; [ "${FAIL_CHECKPOINT:-0}" != 1 ]; }
   window_open() { record "window $*"; }; window_close() { :; }
   window_open_key() { record "key-open $1"; shift; record "window $*"; }
   window_close_key() { record "window-close $1"; }
@@ -85,6 +93,7 @@ run_case() (
   record_rejoined_id() { REJOINED_WITH_NEW_ID=$new_id; record "identity $1"; }
   scale_backlog() { record "fill $REMOVED"; }
   wait_until() {
+    if [ "$3" = scale_routed_checkpoint ]; then "${@:3}"; return $?; fi
     record "wait ${*:3}"
     [ "${FAIL_CHECKPOINT:-0}" != 1 ] || [ "${3:-}" != scale_caught_up ] || return 1
     [ "${FAIL_RETURN_HISTORY:-0}" != 1 ] || [ "${3:-} ${4:-} ${5:-}" != 'scale_caught_up r2 r0' ] || return 1
@@ -102,6 +111,84 @@ run_case() (
   date() { echo 400; }
   sleep() { record "sleep $*"; }
   fail() { echo "$*" >&2; return 1; }
+  # d0 writes through the departing RS. d1 starts on d0, switches to d3
+  # while log windows open, then switches to the departing RS during catch-up.
+  if [ "$topology-$mode-$new_id" = combined-kept-0 ]; then (
+    scale_monitor_search() {
+      [ "$2" = connected-to ] && [ "$3" = "$MONITOR_DOMAIN" ] || return 1
+      case $1 in
+        d0) echo 172.18.0.11:8989 ;;
+        d1)
+          if [ -e "$OUT/blip" ]; then
+            rm "$OUT/blip"; touch "$OUT/blipped"; echo 172.18.0.12:8989
+          elif [ -e "$OUT/switched" ]; then echo 172.18.0.11:8989
+          elif [ -e "$OUT/opened" ]; then echo 172.18.0.12:8989
+          else echo 172.18.0.9:8989; fi ;;
+        d3) echo 172.18.0.10:8989 ;;
+        *) return 1 ;;
+      esac
+    }
+    rolling_clients_running() { record "active $1"; }
+    scale_probe() {
+      record "write $*"
+      [ "${FAIL_MOVED_WRITE:-0}" = 0 ] || [ ! -e "$OUT/opened" ]
+    }
+    scale_caught_up() {
+      record "checkpoint $*"
+      if [ "$1" = d3 ]; then touch "$OUT/switched"; fi
+    }
+    window_open_key() {
+      local node
+      for node in $ALL_NODES; do
+        [ ! -e "$OUT/logs/$node.window-$1" ] || return 1
+        touch "$OUT/logs/$node.window-$1"
+      done
+      if [ "${ROUTE_BLIP:-0}" = 1 ] && [ ! -e "$OUT/blipped" ]; then
+        touch "$OUT/blip"
+      else
+        touch "$OUT/opened"
+      fi
+    }
+    wait_until() {
+      shift 2
+      local try rc
+      for try in 1 2 3 4; do
+        "$@" && return 0; rc=$?
+        [ "$rc" != 200 ] || return 1
+      done
+      return 1
+    }
+    started_since() { :; }; bootstrap_ended() { :; }
+    if (FAIL_MOVED_WRITE=1; scale_roll d2 "$FULL_PEERS"); then
+      echo 'accepted an unconfirmed write after the same DS changed serving RS' >&2; exit 1
+    fi
+    if grep -q '^docker stop ' "$OUT/calls"; then echo 'stopped after a failed route probe' >&2; exit 1; fi
+    rm -f "$OUT/opened" "$OUT/switched"
+    : >"$OUT/calls"
+    ROUTE_BLIP=1 scale_roll d2 "$FULL_PEERS" || { echo 'could not roll d2 with a surviving route' >&2; exit 1; }
+    awk '
+      /^active d1$/ && !first { first=NR }
+      /^checkpoint d0 d2$/ { observed=NR }
+      /^write d1 d2 checkpoint-up/ { probes++; confirmed=NR }
+      /^checkpoint d3 d2$/ { moved=NR }
+      /^active d3$/ && !replacement { replacement=NR }
+      /^resume d0$/ && !stopped { exit 1 }
+      /^request-pause d1$/ { held=NR }
+      /^checkpoint d1 d2$/ { checked=NR }
+      /^docker stop -t 120 d2$/ { stopped=NR }
+      /^write d3 d2 up$/ { written=NR }
+      END { if (!(probes == 3 && first && first < observed && observed < confirmed && confirmed < moved &&
+                  moved < replacement && replacement < held && held < checked && checked < stopped &&
+                  stopped < written)) exit 1 }
+    ' "$OUT/calls" || { echo 'checkpoint did not follow the active writer to a surviving RS' >&2; exit 1; }
+    : >"$OUT/calls"
+    # d3 is absent on scale-in. d0 and d1 both use d2, leaving no safe route.
+    if scale_roll d2 "$SHORT_PEERS"; then echo 'accepted only departing routes' >&2; exit 1; fi
+    if grep -Eq '^(request-pause|docker stop|checkpoint) ' "$OUT/calls"; then
+      echo 'changed the topology before finding a surviving route' >&2; exit 1
+    fi
+  ); fi
+  : >"$OUT/calls"
   # No server is stopped if the surviving RS has not reached the departing RS's checkpoint.
   if (FAIL_CHECKPOINT=1; disturb) >/dev/null 2>&1; then
     echo 'failed checkpoint was accepted' >&2; exit 1
@@ -446,6 +533,7 @@ run_case() (
   [ ! -e "$OUT/logs/$target.offline" ]
   # A failed observer query identifies the node and status in the checkpoint diagnostic.
   (
+    . "$HERE/disturb-scale.sh"
     scale_monitor_search() { [ "$1" != observer ] || return 124; echo baseline; }
     scale_checkpoint_init observer departing
     if scale_caught_up observer departing; then echo 'failed checkpoint query accepted' >&2; exit 1; fi

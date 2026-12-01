@@ -57,15 +57,16 @@ def member_entry(dn, attributes):
 
 
 class MonitorTest(unittest.TestCase):
-    def exchange(self, responses, timeout=3):
+    def exchange(self, responses, timeout=3, search=monitor.search, args=()):
         client, server = socket.socketpair()
         errors = []
+        self.requests = []
         def respond():
             try:
-                monitor.read_frame(server, time.monotonic() + 3)
+                self.requests.append(monitor.read_frame(server, time.monotonic() + 3))
                 server.sendall(responses[0])
                 if len(responses) > 1:
-                    monitor.read_frame(server, time.monotonic() + 3)
+                    self.requests.append(monitor.read_frame(server, time.monotonic() + 3))
                     for data in responses[1:]:
                         for i in range(0, len(data), 3):
                             server.sendall(data[i:i + 3])
@@ -78,7 +79,7 @@ class MonitorTest(unittest.TestCase):
         thread = threading.Thread(target=respond)
         thread.start()
         try:
-            return monitor.search(client, b'password', time.monotonic() + timeout)
+            return search(client, b'password', time.monotonic() + timeout, *args)
         finally:
             client.close()
             thread.join(4)
@@ -91,6 +92,26 @@ class MonitorTest(unittest.TestCase):
         self.assertIn('replicationServer-database:: NDI=', text)
         self.assertIn('dn:: ', text)
         self.assertTrue(text.endswith('\n\n'))
+
+    def test_connected_to_reads_only_the_workload_domain(self):
+        domain = 'cn=dc_example_dc_com,cn=Replication,cn=monitor'
+        def route(entries, code=0):
+            responses = [msg(1, 0x61, ldap_result(0))]
+            responses.extend(msg(2, 0x64, member_entry(b'cn=DS,' + domain.encode(),
+                             {b'connected-to': values})) for values in entries)
+            responses.append(msg(2, 0x65, ldap_result(code)))
+            return self.exchange(responses, search=monitor.connected_to, args=(domain,))
+
+        endpoint = b'172.18.0.10:8989'
+        self.assertEqual(route([[endpoint]]), endpoint.decode())
+        query = list(monitor.fields(self.requests[1]))[1][1]
+        fields = list(monitor.fields(query))
+        self.assertEqual(fields[:2], [(0x04, domain.encode()), (0x0a, bytes([1]))])
+        self.assertEqual(fields[-2:], [(0x87, b'connected-to'), (0x30, wrap(0x04, b'connected-to'))])
+        for entries, code in [([], 0), ([[endpoint], [endpoint]], 0), ([[endpoint, endpoint]], 0),
+                              ([[b'']], 0), ([[endpoint]], 3)]:
+            with self.subTest(entries=entries, code=code), self.assertRaises(monitor.LdapError):
+                route(entries, code)
 
     def test_rejects_bind_failure(self):
         with self.assertRaises(monitor.LdapError):
