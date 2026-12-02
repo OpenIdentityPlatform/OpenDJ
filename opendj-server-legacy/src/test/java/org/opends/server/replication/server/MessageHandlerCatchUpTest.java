@@ -59,8 +59,8 @@ import org.testng.annotations.Test;
  * did. Served from the queue then, the consumer would be given the changes of that replica which
  * the queue still holds, and its state would move past the ones in between for good.
  * <p>
- * Each test drives a handler which no domain feeds, from a single thread, as the writer of a
- * session does. A change "arrives" the way {@code ReplicationServerDomain.put()} hands it over to
+ * Each test drives a handler from a single consumer, as the writer of a session does.
+ * For an unregistered handler, a change "arrives" the way {@code ReplicationServerDomain.put()} hands it over to
  * a registered handler: written to the changelog, then given to the queue. A change written to the
  * changelog only stands for one which reached the domain before the handler was registered.
  * Replica {@link #A} stands for a directory server connected to the replication server, replica
@@ -183,6 +183,89 @@ public class MessageHandlerCatchUpTest extends ReplicationTestCase
     finally
     {
       removeQuietly(replicationServer);
+    }
+  }
+
+  @Test
+  public void catchingUpPeerReceivesTheRestOfABatchWhenOnlyItsHeadIsQueued() throws Exception
+  {
+    final DN baseDN = DN.valueOf(TEST_ROOT_DN_STRING);
+    final ReplicationServer server = newReplicationServer("messageHandlerPeerBatchDb");
+    try
+    {
+      final long t = TimeThread.getTime() - 60000;
+      final ReplicationServerDomain domain = server.getReplicationServerDomain(baseDN, true);
+      domain.initGenerationID(1);
+      final ReplicationServerHandler target = newPeer(server, baseDN, 1);
+      final ReplicationServerHandler source = newPeer(server, baseDN, 1);
+
+      // The first direct change predates the batch and starts the live queue.
+      final DeleteMsg first = newDeleteMsg(baseDN, "first", new CSN(t, 1, C));
+      arrive(server, target, first);
+      assertThat(csnsOf(nextMessages(target, 1))).containsExactly(first.getCSN());
+      final DeleteMsg overlap = newDeleteMsg(baseDN, "overlap", new CSN(t + 1, 2, C));
+      arrive(server, target, overlap);
+
+      final List<UpdateMsg> expected = new ArrayList<>();
+      expected.add(overlap);
+      // Fill the rest of the 100-record changelog batch with changes absent from the live queue.
+      for (int i = 1; i <= 99; i++)
+      {
+        final CSN csn = new CSN(t + i + 1, (i + 1) / 2, i % 2 == 0 ? A : B);
+        final DeleteMsg change = newDeleteMsg(baseDN, "peer-" + i, csn);
+        domain.put(change, source);
+        expected.add(change);
+      }
+      final DeleteMsg live = newDeleteMsg(baseDN, "live", new CSN(t + 101, 3, C));
+      arrive(server, target, live);
+      expected.add(live);
+
+      assertThat(csnsOf(nextMessages(target, expected.size()))).containsExactlyElementsOf(csnsOf(expected));
+    }
+    finally
+    {
+      removeQuietly(server);
+    }
+  }
+
+  @Test
+  public void catchUpSendsAFilteredDirectChangeBeforeTheNextChangeOfItsReplica() throws Exception
+  {
+    final DN baseDN = DN.valueOf(TEST_ROOT_DN_STRING);
+    final ReplicationServer server = newReplicationServer("messageHandlerFilteredDirectDb");
+    final ReplicationServerDomain domain = server.getReplicationServerDomain(baseDN, true);
+    final ReplicationServerHandler target = newPeer(server, baseDN, 1);
+    try
+    {
+      domain.initGenerationID(1);
+      domain.register(target);
+      final DataServerHandler source = new DataServerHandler(null, LARGE_QUEUE_SIZE, server, WINDOW_SIZE);
+      source.serverId = A;
+      source.setBaseDNAndDomain(baseDN, false);
+      source.setInitialServerState(new ServerState());
+      source.setGenerationId(1);
+
+      final long t = TimeThread.getTime() - 60000;
+      final DeleteMsg first = newDeleteMsg(baseDN, "first", new CSN(t, 1, A));
+      final DeleteMsg overlap = newDeleteMsg(baseDN, "overlap", new CSN(t, 2, A));
+      final DeleteMsg filtered = newDeleteMsg(baseDN, "filtered", new CSN(t, 3, A));
+      final DeleteMsg newer = newDeleteMsg(baseDN, "newer", new CSN(t, 4, A));
+      domain.put(first, source);
+      assertThat(csnsOf(nextMessages(target, 1))).containsExactly(first.getCSN());
+      domain.put(overlap, source);
+      // The domain persists the change but withholds it from the peer while its generation differs.
+      target.setGenerationId(-1);
+      domain.put(filtered, source);
+      target.setGenerationId(1);
+      domain.put(newer, source);
+
+      assertThat(csnsOf(nextMessages(target, 3)))
+          .containsExactly(overlap.getCSN(), filtered.getCSN(), newer.getCSN());
+    }
+    finally
+    {
+      domain.stopServer(target, false);
+      removeQuietly(server);
     }
   }
 
@@ -854,6 +937,15 @@ public class MessageHandlerCatchUpTest extends ReplicationTestCase
     }
   }
 
+  private ReplicationServerHandler newPeer(ReplicationServer server, DN baseDN, long generationId) throws Exception
+  {
+    final ReplicationServerHandler peer = new ReplicationServerHandler(null, LARGE_QUEUE_SIZE, server, WINDOW_SIZE);
+    peer.setBaseDNAndDomain(baseDN, false);
+    peer.setInitialServerState(new ServerState());
+    peer.setGenerationId(generationId);
+    return peer;
+  }
+
   private MessageHandler newHandler(ReplicationServer replicationServer, DN baseDN, int queueSize,
       ServerState consumerState) throws Exception
   {
@@ -924,8 +1016,11 @@ public class MessageHandlerCatchUpTest extends ReplicationTestCase
 
   private ReplicationServer newReplicationServer(String dbDirName) throws Exception
   {
-    return new ReplicationServer(new ReplServerFakeConfiguration(
-        TestCaseUtils.findFreePort(), dbDirName, 0, RS_ID, 0, WINDOW_SIZE, new TreeSet<String>()));
+    final ReplServerFakeConfiguration config = new ReplServerFakeConfiguration(
+        TestCaseUtils.findFreePort(), dbDirName, 0, RS_ID, 0, WINDOW_SIZE, new TreeSet<String>());
+    // These handlers have no socket on which to receive a monitor message.
+    config.setMonitoringPeriod(0);
+    return new ReplicationServer(config);
   }
 
   private void removeQuietly(ReplicationServer replicationServer)

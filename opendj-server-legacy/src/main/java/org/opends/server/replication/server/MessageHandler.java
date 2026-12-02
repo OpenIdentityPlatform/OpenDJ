@@ -459,10 +459,13 @@ class MessageHandler extends MonitorProvider<MonitorProviderCfg>
                }
               }
 
+              // Peer updates and generation filtering can leave holes after the first queued change.
+              // Preserve the prefetched batch until the live queue can supply its remaining records.
               final ServerState inTheChangelog = replicationServerDomain.getLatestServerState();
               if (msgQueue.contains(msg)
                   && consumerHasWhatTheQueueLacks(inTheChangelog)
-                  && !msgQueue.holdsAChangeBefore(msg, csn -> consumerLacksFromTheChangelog(csn, inTheChangelog)))
+                  && !msgQueue.holdsAChangeBefore(msg, csn -> consumerLacksFromTheChangelog(csn, inTheChangelog))
+                  && msgQueue.containsAll(lateQueue))
               {
                 /* we finally catch up with the regular queue */
                 following = true;
