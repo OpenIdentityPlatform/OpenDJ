@@ -19,6 +19,8 @@ package org.opends.server.replication.server;
 
 import static org.opends.messages.ReplicationMessages.*;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.TreeMap;
 import java.util.function.Predicate;
 
@@ -176,6 +178,20 @@ public class MsgQueue
     synchronized (lock)
     {
       return map.containsKey(msg.getCSN());
+    }
+  }
+
+  /** Whether this queue holds every CSN in the catch-up batch. */
+  boolean containsAll(MsgQueue batch)
+  {
+    final List<CSN> csns;
+    synchronized (batch.lock)
+    {
+      csns = new ArrayList<>(batch.map.keySet());
+    }
+    synchronized (lock)
+    {
+      return map.keySet().containsAll(csns);
     }
   }
 
