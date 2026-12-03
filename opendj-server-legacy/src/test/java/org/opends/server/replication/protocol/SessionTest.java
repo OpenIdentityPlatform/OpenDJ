@@ -98,6 +98,26 @@ public class SessionTest extends ReplicationTestCase
   }
 
   @Test
+  public void anInterruptedPublisherKeepsSendingQueuedMessagesInOrder() throws Exception
+  {
+    try (SessionPair pair = connectSessionPair())
+    {
+      pair.publisher.start();
+      pair.publisher.waitForStartup();
+
+      // Interrupt the publisher between its blocked write and its next take from the queue.
+      pair.publisher.publish(newBlockingMsg(), pair.publisher::interrupt);
+      pair.awaitBytesReachedThePeer();
+      pair.publisher.publish(new HeartbeatMsg());
+
+      assertThat(pair.peer.receive()).isInstanceOf(EntryMsg.class);
+      pair.publisher.publish(new WindowProbeMsg());
+      assertThat(pair.peer.receive()).isInstanceOf(HeartbeatMsg.class);
+      assertThat(pair.peer.receive()).isInstanceOf(WindowProbeMsg.class);
+    }
+  }
+
+  @Test
   public void plannedSwitchKeepsReadingUntilThePeerReplies() throws Exception
   {
     try (SessionPair pair = connectSessionPair())
