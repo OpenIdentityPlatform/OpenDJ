@@ -164,9 +164,13 @@ scale_fence() { # <surviving RS>
 # incomplete interval is retried until the load deadline, never accepted as a complete fill.
 scale_coverage() { # <surviving RS>
   local node=$1 dir="$OUT/scale-checkpoint"
+  local -a evidence=()
+  if [ "${CSN_TRACE:-0}" = 1 ]; then
+    evidence+=(--writer-trace "${DS_NODES%% *}" "$OUT/csn-trace-expected.txt")
+  fi
   docker cp "$node:/opt/opendj/data/changelogDb" - \
     | python3 -I "$HERE/scale-deadline.py" "$ROLLING_END_MS" python3 -I "$HERE/scale-coverage.py" \
-      "$BASE_DN" "$dir/first.ldif" "$dir/writer.ldif" >"$dir/coverage-$node.txt" 2>&1
+      "$BASE_DN" "$dir/first.ldif" "$dir/writer.ldif" "${evidence[@]}" >"$dir/coverage-$node.txt" 2>&1
 }
 
 run_fill() { # <writer> <uid> <first> <last> <log>

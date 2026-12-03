@@ -24,6 +24,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Base64;
 import java.util.Locale;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.CRC32;
 
 import org.forgerock.i18n.LocalizableMessage;
@@ -44,6 +45,8 @@ final class CsnAllocationTrace
   private final Path path;
   private final OutputStream output;
   private final CRC32 checksum = new CRC32();
+  private final boolean live = Boolean.getBoolean("org.opends.server.replication.csnTraceLive");
+  private long lastFlushNanos = live ? System.nanoTime() : 0;
   private long count;
   private boolean finished;
   private boolean failed;
@@ -142,9 +145,13 @@ final class CsnAllocationTrace
       output.write(line);
       checksum.update(line);
       count++;
-      if (count % 4096 == 0)
+      // The CI stall observer reads this opt-in trace while writes are still running.
+      // At low rates the normal 64 KiB buffer can otherwise hide minutes of progress.
+      long now = live ? System.nanoTime() : 0;
+      if (count % 4096 == 0 || live && now - lastFlushNanos >= TimeUnit.SECONDS.toNanos(1))
       {
         output.flush();
+        lastFlushNanos = now;
       }
       return csn;
     }

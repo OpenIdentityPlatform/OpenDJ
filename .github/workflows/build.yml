@@ -1193,8 +1193,8 @@ jobs:
     # a red row turns the Build run red, and deploy.yml then skips the snapshot deploy and the
     # publishing of the docs of a push to master
     runs-on: 'ubuntu-latest'
-    # Scale has a 45-minute load ceiling plus setup, final checks and artifact upload.
-    timeout-minutes: ${{ startsWith(matrix.disturbance, 'scale-') && 75 || 360 }}
+    # Each scale run has a 45-minute load ceiling. The paired run reuses the runner and image.
+    timeout-minutes: ${{ matrix.topology == 'combined' && matrix.disturbance == 'scale-kept' && 150 || startsWith(matrix.disturbance, 'scale-') && 75 || 360 }}
     permissions:
       contents: read
     strategy:
@@ -1254,6 +1254,7 @@ jobs:
           .github/scripts/replication/selftest-wait.sh
           python3 .github/scripts/replication/selftest-changelog-checkpoint.py
           python3 .github/scripts/replication/selftest-changelog-gaps.py
+          python3 .github/scripts/replication/selftest-csn-stall.py
           python3 .github/scripts/replication/selftest-csn-trace.py
           bash .github/scripts/replication/selftest-csn-trace-harness.sh
           python3 .github/scripts/replication/selftest-scale-monitor.py
@@ -1269,10 +1270,19 @@ jobs:
       - name: Load the image
         shell: bash
         run: docker load -i "$RUNNER_TEMP/image/image.tar"
+      - name: Install jcmd for the cv-c0 thread dumps
+        if: matrix.topology == 'combined' && matrix.disturbance == 'scale-kept'
+        id: stall-jdk
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
       - name: Convergence run (${{ matrix.topology }}, ${{ matrix.disturbance }})
+        id: convergence
         timeout-minutes: ${{ startsWith(matrix.disturbance, 'scale-') && 70 || 360 }}
         shell: bash
-        env:
+        env: &convergence-settings
+          STALL_JDK: ${{ steps.stall-jdk.outputs.path }}
           TOPOLOGY: ${{ matrix.topology }}
           DISTURBANCE: ${{ matrix.disturbance }}
           CSN_TRACE: "${{ (startsWith(matrix.disturbance, 'scale-') || matrix.disturbance == 'empty-rs') && '1' || '0' }}"
@@ -1286,8 +1296,12 @@ jobs:
           # Its slowest mean drain rate projects 735 s to zero, plus over 65 s of stable zero samples.
           QUIESCE_TIMEOUT: "${{ matrix.topology == 'combined' && matrix.disturbance == 'scale-kept' && '900' || matrix.topology == 'combined' && matrix.disturbance == 'scale-empty' && '600' || startsWith(matrix.disturbance, 'scale-') && '300' || '4500' }}"
           SAMPLE_DATA: "10000"
-          OUT: ${{ runner.temp }}/replication-out
-        run: .github/scripts/replication/run.sh "localhost:5000/${GITHUB_REPOSITORY,,}:${{ needs.build-docker.outputs.release_version }}"
+          IMAGE_TAG: ${{ needs.build-docker.outputs.release_version }}
+        run: |
+          if [[ "$TOPOLOGY:$DISTURBANCE" == combined:scale-kept ]]; then
+            export MODRATE_UID_MODE=shared
+          fi
+          OUT="$RUNNER_TEMP/replication-out" .github/scripts/replication/run.sh "localhost:5000/${GITHUB_REPOSITORY,,}:$IMAGE_TAG"
       - name: Upload the convergence run
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1295,6 +1309,24 @@ jobs:
           # the base rows keep the names they had before the disturbed ones came
           name: convergence-${{ matrix.topology }}${{ matrix.disturbance != 'none' && format('-{0}', matrix.disturbance) || '' }}
           path: ${{ runner.temp }}/replication-out
+          if-no-files-found: warn
+          retention-days: 5
+
+      - name: Convergence run (combined, scale-kept, partitioned modrate)
+        if: ${{ !cancelled() && matrix.topology == 'combined' && matrix.disturbance == 'scale-kept' && (steps.convergence.outcome == 'success' || steps.convergence.outcome == 'failure') }}
+        id: partitioned
+        timeout-minutes: 70
+        shell: bash
+        env: *convergence-settings
+        run: |
+          OUT="$RUNNER_TEMP/replication-partitioned" MODRATE_UID_MODE=partitioned \
+            .github/scripts/replication/run.sh "localhost:5000/${GITHUB_REPOSITORY,,}:$IMAGE_TAG"
+      - name: Upload the partitioned convergence run
+        if: always() && steps.partitioned.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: convergence-combined-scale-kept-partitioned
+          path: ${{ runner.temp }}/replication-partitioned
           if-no-files-found: warn
           retention-days: 5
 

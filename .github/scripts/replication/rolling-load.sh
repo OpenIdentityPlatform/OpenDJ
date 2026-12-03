@@ -93,9 +93,13 @@ rolling_worker() { # <directory server>
       rolling_kill_active "$n"
       return 1
     fi
+    if [ "$n" = cv-c0 ] && [ "${DISTURBANCE:-}" = scale-kept ] && [ "${CSN_TRACE:-0}" = 1 ]; then
+      printf '%s\n' "$name" >"$OUT/load/$n.writing" || return 1
+    fi
     failed=
     for c in "load-mod-$name" "load-add-$name"; do
       docker wait "$c" >/dev/null || { echo "::error::docker wait failed for $c" >&2; return 1; }
+      if [ "$n" = cv-c0 ] && [ -f "$OUT/load/$n.writing" ]; then rm -f "$OUT/load/$n.writing" || return 1; fi
       if [ -n "${ROLLING_END_MS:-}" ]; then
         finished=$(docker inspect -f '{{.State.FinishedAt}}' "$c") || { echo "::error::cannot inspect finish time for $c" >&2; return 1; }
         printf '%s\n' "$finished" >"$OUT/load/$c.finished" || return 1

@@ -113,6 +113,27 @@ class MonitorTest(unittest.TestCase):
             with self.subTest(entries=entries, code=code), self.assertRaises(monitor.LdapError):
                 route(entries, code)
 
+    def test_window_reads_only_the_ds_broker_below_the_workload_domain(self):
+        domain = 'cn=dc_example_dc_com,cn=Replication,cn=monitor'
+        def read_window(entries, result=0, context=None):
+            responses = [msg(1, 0x61, ldap_result(0))]
+            responses.extend(msg(2, 0x64, member_entry(b'cn=Directory server DS(7) cv-c0,' + domain.encode(),
+                             {b'current-send-window': values, **(context or {})})) for values in entries)
+            responses.append(msg(2, 0x65, ldap_result(result)))
+            return self.exchange(responses, search=monitor.send_window, args=(domain,))
+
+        self.assertIn('current-send-window=0', read_window([[b'0']]))
+        self.assertIn('connected-to=unavailable', read_window([[b'0']]))
+        live = read_window([[b'4']], context={b'connected-to': [b'cv-c1:8989'], b'max-send-window': [b'100']})
+        self.assertEqual(live.splitlines(), ['current-send-window=4', 'max-send-window=100', 'connected-to=cv-c1:8989'])
+        fields = list(monitor.fields(list(monitor.fields(self.requests[1]))[1][1]))
+        self.assertEqual(fields[:2], [(0x04, domain.encode()), (0x0a, bytes([1]))])
+        self.assertEqual(fields[-2][0], 0xa4)
+        self.assertIn(b'Directory server DS(', fields[-2][1])
+        for entries, result in [([], 0), ([[b'0'], [b'100']], 0), ([[b'?']], 0), ([[b'5']], 3)]:
+            with self.subTest(entries=entries, result=result), self.assertRaises(monitor.LdapError):
+                read_window(entries, result)
+
     def test_rejects_bind_failure(self):
         with self.assertRaises(monitor.LdapError):
             self.exchange([msg(1, 0x61, ldap_result(49))])

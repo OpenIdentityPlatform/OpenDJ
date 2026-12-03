@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+#
+# The contents of this file are subject to the terms of the Common Development and
+# Distribution License (the License). You may not use this file except in compliance with the
+# License.
+#
+# You can obtain a copy of the License at legal/CDDLv1.0.txt. See the License for the
+# specific language governing permission and limitations under the License.
+#
+# When distributing Covered Software, include this CDDL Header Notice in each file and include
+# the License file at legal/CDDLv1.0.txt. If applicable, add the following below the CDDL
+# Header, with the fields enclosed by brackets [] replaced by your own identifying
+# information: "Portions copyright [year] [name of copyright owner]".
+#
+# Copyright 2026 3A Systems, LLC.
+
+from datetime import datetime
+import importlib.util
+from pathlib import Path
+import sys
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location('watch', Path(__file__).with_name('csn-stall.py'))
+watch = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(watch)
+
+
+class StallTest(unittest.TestCase):
+    def test_only_complete_local_allocations_in_this_domain_advance_the_writer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trace = root / 'trace-0.txt'
+            trace.write_bytes(b'START 1 writer\nL ZGM9YQ== 000001a1a1e836e4002a00000001\n')
+            reader = watch.Trace(root, 'dc=a')
+            self.addCleanup(reader.close)
+            self.assertEqual(reader.read('writer'), '000001a1a1e836e4002a00000001')
+            with trace.open('ab') as out:
+                out.write(b'O ZGM9YQ== 000001a1a1e836e4002a00000002\n'
+                          b'L ZGM9Yg== 000001a1a1e836e4002a00000003\n'
+                          b'L ZGM9YQ== 000001a1a1e836e4002a')
+            self.assertEqual(reader.read('writer'), '000001a1a1e836e4002a00000001')
+            with trace.open('ab') as out:
+                out.write(b'00000004\n')
+            self.assertEqual(reader.read('writer'), '000001a1a1e836e4002a00000004')
+            (root / 'trace-1.txt').write_bytes(b'START 1 next\n')
+            self.assertIsNone(reader.read('next'))
+
+    def test_segments_and_pauses_reset_the_stall_and_progress_rearms_it(self):
+        tracker = watch.Activity()
+        for active, csn, now, expected in [
+            ('segment1', 'a', 0, None), ('segment1', 'b', 1, 0), ('segment1', 'b', 15, 13),
+            ('segment1', 'b', 17, 15), ('', 'b', 50, None),
+            ('segment2', 'b', 70, None), ('segment2', 'b', 90, None),
+            ('segment2', 'c', 91, 0), ('segment2', 'c', 97, 5)]:
+            self.assertEqual(tracker.sample(active, csn, now), expected)
+
+    def test_first_submitted_fill_can_stall_before_its_first_csn(self):
+        tracker = watch.Activity()
+        self.assertEqual(tracker.sample(('generation', 'fill'), None, 10, submitted=True), 0)
+        self.assertEqual(tracker.sample(('generation', 'fill'), None, 26, submitted=True), 15)
+
+    def test_slow_ldap_cannot_delay_the_second_dump_and_errors_survive(self):
+        second_dump = threading.Event()
+        with tempfile.TemporaryDirectory() as tmp:
+            capture = Path(tmp) / 'fill'
+            def docker_dump(node):
+                self.assertEqual(node, 'cv-c0')
+                if (capture / 'threads-2.txt').exists():
+                    second_dump.set()
+                return 'Full thread dump test JVM'
+
+            def busy_ldap(_node, _domain):
+                if not second_dump.wait(9):
+                    raise AssertionError('second dump waited for LDAP')
+                raise subprocess.CalledProcessError(124, 'ldap', stderr=b'timeout=query')
+
+            with patch.object(watch, 'dump', docker_dump), patch.object(watch, 'send_window', busy_ldap):
+                self.assertFalse(watch.capture(capture, 'cv-c0', 'cn=domain,cn=Replication,cn=monitor'))
+            times = []
+            for n in (1, 2):
+                content = (capture / ('threads-%d.txt' % n)).read_text().splitlines()
+                self.assertIn('Full thread dump test JVM', content)
+                times.append(datetime.fromisoformat(content[0].removeprefix('started=')))
+                self.assertIn('timeout=query', (capture / ('send-window-%d.txt' % n)).read_text())
+            self.assertAlmostEqual((times[1] - times[0]).total_seconds(), 5, delta=1)
+
+    def test_observer_captures_fill_while_parked_and_resets_after_a_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            for directory in ('load', '.cv-c0-traces', 'scale-checkpoint', 'csn-trace-tokens'):
+                (out / directory).mkdir()
+            (out / 'load/cv-c0.pause').touch()
+            (out / 'load/cv-c0.writing').write_text('cv-c0-2')
+            (out / 'scale-checkpoint/fill.log').write_text('Processing MODIFY request for uid=fill')
+            token = out / 'csn-trace-tokens/cv-c0'
+            trace = out / '.cv-c0-traces/trace-a.txt'
+            token.write_text('a')
+            trace.write_text('START 1 a\n')
+            clock = [0]
+            def tick(_seconds):
+                clock[0] += 1
+                now = clock[0]
+                if now == 20:
+                    (out / 'load/fill.active').touch()
+                if now in (21, 22):
+                    with trace.open('a') as f:
+                        f.write('L ZGM9YQ== %028x\n' % now)
+                if now == 39:
+                    (out / 'load/fill.active').unlink()
+                    token.write_text('b')
+                    (out / '.cv-c0-traces/trace-b.txt').write_text('START 1 b\n')
+                if now == 43:
+                    (out / 'load/cv-c0.pause').unlink()
+                if now == 44:
+                    with (out / '.cv-c0-traces/trace-b.txt').open('a') as f:
+                        f.write('L ZGM9YQ== %028x\n' % now)
+            with patch.object(watch, 'STOP') as stop, patch.object(watch.time, 'monotonic', lambda: clock[0]), \
+                    patch.object(watch, 'capture', return_value=True) as collect, \
+                    patch.object(watch, 'running', return_value=True):
+                stop.is_set.side_effect = lambda: clock[0] >= 49
+                stop.wait.side_effect = tick
+                watch.run(out, 'dc=a', 'cn=domain,cn=monitor', float('inf'))
+            collect.assert_called_once_with(out / 'csn-stall/fill', 'cv-c0', 'cn=domain,cn=monitor')
+            summary = dict(line.split('=') for line in (out / 'csn-stall/summary.txt').read_text().splitlines())
+            self.assertEqual(summary['captures'], '1')
+            self.assertEqual(summary['errors'], '0')
+            self.assertEqual(float(summary['max-observed-stall-s']), 15)
+            self.assertGreater(float(summary['active-s']), 18)
+
+
+if __name__ == '__main__':
+    unittest.main()

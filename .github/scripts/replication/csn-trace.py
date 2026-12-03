@@ -15,12 +15,10 @@
 
 """Validate opt-in CSN allocation traces and look up replica/sequence pairs.
 
-A local allocation is an attempted operation, not proof that it committed. These traces
-do not prove that a local allocation committed. The changelog checker may classify an
-offline-only sequence only when every trace validates and no local allocation reused that
-domain/server/sequence in any generation. A process with an absent, truncated, altered,
-duplicated, or unclosed trace fails
-validation. The manifest lists every expected server-process generation, including restarts.
+An L event records a local attempt, including operations that never committed. Whole-run
+validation requires a checksum and footer for every generation in the manifest. The online
+fill check can also read a snapshot of the current writer through an exact local CSN.
+All earlier generations of that writer must have valid footers.
 """
 
 import argparse
@@ -36,7 +34,11 @@ START = re.compile(rb'START 1 ([a-zA-Z0-9_-]+)\n')
 END = re.compile(rb'END ([0-9]+) ([0-9a-f]{8})\n')
 
 
-def read_traces(root, manifest, wanted):
+def allocations(root, manifest, *, writer=None, through=None):
+    """Stream validated generations. Only the current writer may have an open trace,
+    and only once its exact local fill CSN has been observed in the requested domain.
+    Callers must exhaust this iterator before accepting evidence.
+    """
     root = Path(root)
     try:
         expected = Counter(tuple(line.split()) for line in Path(manifest).read_text().splitlines())
@@ -44,10 +46,17 @@ def read_traces(root, manifest, wanted):
             raise ValueError('empty or invalid expected-generations manifest')
         if any(count != 1 for count in expected.values()) or len({item[1] for item in expected}) != len(expected):
             raise ValueError('generation tokens must be unique')
-        found, actual = [], Counter()
-        files = sorted(root.glob('*/*.txt'))
-        for path in files:
-            node = path.parent.name
+        files = root.glob('*/*.txt')
+        current = None
+        if writer is not None:
+            expected = Counter({item: 1 for item in expected if item[0] == writer})
+            if not expected:
+                raise ValueError('missing writer in expected-generations manifest: ' + writer)
+            current = next(reversed(expected))
+            files = root.glob('*.txt')
+        actual = Counter()
+        for path in sorted(files):
+            node = writer or path.parent.name
             with path.open('rb') as stream:
                 start = START.fullmatch(stream.readline())
                 if not start:
@@ -55,6 +64,7 @@ def read_traces(root, manifest, wanted):
                 token = start.group(1).decode('ascii')
                 actual[(node, token)] += 1
                 count = checksum = 0
+                reached = False
                 for line in stream:
                     end = END.fullmatch(line)
                     if end:
@@ -63,24 +73,34 @@ def read_traces(root, manifest, wanted):
                         break
                     event = EVENT.fullmatch(line)
                     if not event:
+                        # A live copy can end in a partial buffered event after the fence.
+                        if (reached and not line.endswith(b'\n')
+                                and (line in (b'L', b'O') or line.startswith((b'L ', b'O ')))):
+                            break
                         raise ValueError('%s: invalid or incomplete event' % path)
                     count += 1
                     checksum = zlib.crc32(line, checksum)
                     csn = event.group(3).decode('ascii')
-                    sid, seq = int(csn[16:20], 16), int(csn[20:], 16)
                     try:
                         domain = base64.b64decode(event.group(2), validate=True).decode('utf-8')
                     except (ValueError, UnicodeDecodeError) as exc:
                         raise ValueError('%s: invalid domain' % path) from exc
-                    if (sid, seq) in wanted:
-                        found.append((event.group(1).decode('ascii'), domain, csn, node, token))
+                    kind = event.group(1).decode('ascii')
+                    if (node, token) == current and kind == 'L' and (domain.strip().lower(), csn) == through:
+                        reached = True
+                    yield kind, domain, csn, node, token
                 else:
-                    raise ValueError('%s: missing end' % path)
+                    if not reached:
+                        raise ValueError('%s: missing end or live fill fence' % path)
         if actual != expected:
             raise ValueError('generation mismatch: expected %s, found %s' % (dict(expected), dict(actual)))
-        return found
     except OSError as exc:
         raise ValueError(str(exc)) from exc
+
+
+def read_traces(root, manifest, wanted):
+    return [event for event in allocations(root, manifest)
+            if (int(event[2][16:20], 16), int(event[2][20:], 16)) in wanted]
 
 
 def main():

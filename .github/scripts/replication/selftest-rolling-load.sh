@@ -253,6 +253,43 @@ CSV
   wait_until() { [ "$1" -le 3 ] && [ "$1" -gt 0 ]; }
   rolling_pause deadline-node || { echo 'pause exceeded the load deadline' >&2; exit 1; }
 )
+# Inspect the actual modrate command after a restart. Ranges follow the configured
+# topology order even when only a subset of the four DSs is serving.
+(
+  DISTURBANCE=scale-kept TOPOLOGY=combined SAMPLE_DATA=11
+  unset MODRATE_UID_MODE
+  . "$HERE/lib.sh"
+  . "$HERE/load.sh"
+  OUT=$(mktemp -d "$OUT/modrate-XXXXXX"); mkdir -p "$OUT/load"
+  DS_NODES='west east north south'
+  start_client() {
+    if [ "$2" = modrate ]; then
+      local client=$1
+      while [ "$1" != --argument ]; do shift; done
+      printf '%s %s\n' "$client" "$2" >>"$OUT/commands"
+    fi
+  }
+  for n in $DS_NODES; do start_clients "$n" 1 40; done
+  start_clients north 3 40
+  MODRATE_UID_MODE=shared
+  start_clients east 2 40
+  start_clients west 4 40
+  diff -u - "$OUT/commands" <<'COMMANDS'
+load-mod-west rand(0,2)
+load-mod-east rand(2,5)
+load-mod-north rand(5,8)
+load-mod-south rand(8,11)
+load-mod-north-3 rand(5,8)
+load-mod-east-2 rand(0,10)
+load-mod-west-4 rand(0,10)
+COMMANDS
+  MODRATE_UID_MODE=partitioned
+  if start_clients unknown 1 40; then echo 'unconfigured modrate origin accepted' >&2; exit 1; fi
+  SAMPLE_DATA=3
+  if start_clients west 1 40; then echo 'empty modrate partition accepted' >&2; exit 1; fi
+  MODRATE_UID_MODE=invalid
+  if start_clients west 1 40; then echo 'unknown modrate mode accepted' >&2; exit 1; fi
+)
 # Forty-second segments must preserve indexed searches for every per-DS AddRate shard.
 (
   . "$HERE/load.sh"
