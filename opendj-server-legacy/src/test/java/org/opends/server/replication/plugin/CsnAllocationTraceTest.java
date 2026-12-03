@@ -53,6 +53,37 @@ public class CsnAllocationTraceTest extends DirectoryServerTestCase
   }
 
   @Test
+  public void liveTracePublishesProgressDuringLowRateWrites() throws Exception
+  {
+    Path dir = Files.createTempDirectory("csn-live-trace");
+    String property = "org.opends.server.replication.csnTraceLive";
+    String previous = System.setProperty(property, "true");
+    CsnAllocationTrace trace;
+    try
+    {
+      trace = new CsnAllocationTrace(dir, "writer");
+    }
+    finally
+    {
+      if (previous == null)
+      {
+        System.clearProperty(property);
+      }
+      else
+      {
+        System.setProperty(property, previous);
+      }
+    }
+    CSNGenerator generator = new CSNGenerator(7, 1);
+    String domain = CsnAllocationTrace.encodeDomain("dc=example");
+    trace.allocate(generator, domain, 'L');
+    Thread.sleep(1100);
+    CSN latest = trace.allocate(generator, domain, 'L');
+    assertTrue(Files.readString(trace.path()).contains("L " + domain + " " + latest));
+    trace.finish();
+  }
+
+  @Test
   public void anAllocationAfterShutdownInvalidatesTheTrace() throws Exception
   {
     CsnAllocationTrace trace = new CsnAllocationTrace(Files.createTempDirectory("csn-trace-test"), "token0");

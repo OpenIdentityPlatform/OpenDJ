@@ -97,9 +97,18 @@ wait_converged() { # [<start>]
 sampler_start() {
   ( while :; do sample >>"$OUT/samples.txt" 2>/dev/null || true; sleep 5; done ) &
   SAMPLER=$!
+  if [ "${TOPOLOGY:-}:${DISTURBANCE:-}:${CSN_TRACE:-0}" = combined:scale-kept:1 ]; then
+    ROOT_PASSWORD="$ROOT_PASSWORD" python3 -I "$HERE/csn-stall.py" "$OUT" "$BASE_DN" "$MONITOR_DOMAIN" "$ROLLING_END_MS" &
+    STALL_SAMPLER=$!
+  fi
 }
 
 sampler_stop() {
+  if [ -n "${STALL_SAMPLER:-}" ]; then
+    kill "$STALL_SAMPLER" 2>/dev/null || true
+    wait "$STALL_SAMPLER" || echo '::warning::cv-c0 CSN stall observer failed'
+    STALL_SAMPLER=
+  fi
   if [ -n "${SAMPLER:-}" ]; then
     # waited for, so that the shell does not report the job it killed
     kill $SAMPLER 2>/dev/null || true

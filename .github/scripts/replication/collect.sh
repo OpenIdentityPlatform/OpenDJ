@@ -161,6 +161,48 @@ collect() {
   [ ! -d "$OUT/state" ] || { tar czf "$OUT/state.tgz" -C "$OUT" state 2>/dev/null && rm -rf "$OUT/state"; } || true
 }
 
+# Read the retained cv-c0 volume even after the offline checks stopped the server.
+# Stream its access rotations once, oldest first; the successful arm keeps only the
+# metric. A rotation during a live failure snapshot makes that capture ambiguous.
+fill_replay_busy() {
+  local dir="$OUT/scale-checkpoint"
+  [ -s "$dir/first.ldif" ] && [ -s "$dir/writer.ldif" ] || return 1
+  SCALE_DEADLINE_ACTIVE=0 docker run --rm --network none --log-driver none \
+    -v vol-cv-c0:/opt/opendj/data:ro --entrypoint sh "$IMAGE" -c '
+      cd /opt/opendj/data/logs || exit 1
+      set -- access.[0-9]* access
+      initial="$*"
+      for file do
+        [ "$file" != "access.[0-9]*" ] || continue
+        cat "$file" || exit 1
+      done
+      set -- access.[0-9]* access
+      [ "$initial" = "$*" ]
+    ' | python3 -I "$HERE/fill-replay-busy.py" "$dir"
+}
+
+summarize_scale_comparison() { # <result>
+  local busy stall='unavailable | unavailable | unavailable | unavailable'
+  busy=$(fill_replay_busy) || busy='unavailable | unavailable'
+  if [ -f "$OUT/csn-stall/summary.txt" ]; then
+    stall=$(awk -F= '$2 ~ /^[0-9]+([.][0-9]+)?$/ { value[$1]=$2 }
+      END { max=active=samples=captures="unavailable"
+            if (("samples" in value) && value["samples"] > 0 &&
+                ("max-observed-stall-s" in value) && ("active-s" in value)) {
+              max=value["max-observed-stall-s"]; active=value["active-s"]
+            }
+            if (("samples" in value) && ("errors" in value))
+              samples=value["samples"] " / " value["errors"] (value["errors"] > 0 ? " (partial)" : "")
+            if (("captures" in value) && ("capture-errors" in value))
+              captures=(value["captures"] - value["capture-errors"]) " / " value["capture-errors"]
+            print max " | " active " | " samples " | " captures }' "$OUT/csn-stall/summary.txt")
+  fi
+  echo
+  echo '| modrate UIDs | run | fill (UTC seconds, inclusive) | cv-c0 replay MODIFY BUSY during fill | cv-c0 max observed stall while writing (s) | cv-c0 sampled active time (s) | samples / errors | stall captures complete / failed |'
+  echo '|---|---|---|---|---|---|---|---|'
+  echo "| ${MODRATE_UID_MODE:-shared} | $1 | $busy | $stall |"
+}
+
 # The summary of the run, into $OUT/summary.md and, in GitHub Actions, the job summary
 summarize() { # <result>
   local completed=0
@@ -210,6 +252,9 @@ summarize() { # <result>
     if [ -s "$OUT/samples.txt" ]; then
       awk '{ t[$1] = 1 } END { for (s in t) { n++; if (!min || s < min) min = s; if (s > max) max = s }
              printf "| samples of the monitor | %d, one every %d s |\n", n, (n > 1 ? (max - min) / (n - 1) : 0) }' "$OUT/samples.txt"
+    fi
+    if [ "$TOPOLOGY:$DISTURBANCE" = combined:scale-kept ]; then
+      summarize_scale_comparison "$1"
     fi
     if [ -s "$OUT/samples.txt" ] && [ -s "$OUT/server-ids.txt" ]; then
       echo

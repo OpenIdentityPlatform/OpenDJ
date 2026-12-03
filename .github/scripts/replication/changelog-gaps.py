@@ -103,13 +103,16 @@ def read_changelog(entries):
         match = LOG_FILE.search(name)
         if not match:
             continue
-        found = changes.setdefault((match.group(1), int(match.group(2))), [])
+        server_id = int(match.group(2))
+        found = changes.setdefault((match.group(1), server_id), [])
         for message in records(data):
             if message[0] == DISK_ENCODING:
                 raise EncryptedChangelog(name)
             if message[0] not in UPDATE_TYPES or not CSN.fullmatch(message[2:30]):
                 continue
             csn = message[2:30].decode("ascii")
+            if int(csn[16:20], 16) != server_id:
+                raise ValueError("CSN %s belongs to a different replica in %s" % (csn, name))
             found.append((int(csn[20:28], 16), int(csn[0:16], 16), UPDATE_TYPES[message[0]]))
     return domains, changes
 

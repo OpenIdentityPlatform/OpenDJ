@@ -45,6 +45,32 @@ CLIENTS=
 # seconds between two lines of the output of a rate tool
 STAT_INTERVAL=10
 
+modrate_uid_argument() {
+  local i count
+  local -a nodes
+  case ${MODRATE_UID_MODE:-shared} in
+    shared) printf 'rand(0,%d)\n' "$((SAMPLE_DATA - 1))"; return ;;
+    partitioned) ;;
+    *) echo "Unknown MODRATE_UID_MODE: $MODRATE_UID_MODE" >&2; return 1 ;;
+  esac
+  # DataSource.rand excludes the upper bound. DS_NODES keeps its original order
+  # through scale-in, scale-out and client restarts.
+  read -r -a nodes <<< "$DS_NODES"
+  count=${#nodes[@]}
+  if [ "$SAMPLE_DATA" -lt "$count" ]; then
+    echo "$SAMPLE_DATA sample entries are too few for $count modrate origins" >&2
+    return 1
+  fi
+  for i in "${!nodes[@]}"; do
+    if [ "${nodes[i]}" = "$1" ]; then
+      printf 'rand(%d,%d)\n' "$((i * SAMPLE_DATA / count))" "$(((i + 1) * SAMPLE_DATA / count))"
+      return
+    fi
+  done
+  echo "No modrate partition for $1 in DS_NODES=$DS_NODES" >&2
+  return 1
+}
+
 # The clients of one directory server for <seconds> of the load, a modrate and an addrate.
 # Segment 1 starts with the load; a later one once a disturbance let the server serve again,
 # and it adds entries of its own: the 100 newest of the segment before are still there.
@@ -55,7 +81,7 @@ STAT_INTERVAL=10
 # start at once next to the servers, and a runner that is short of CPU for a while accepts
 # their connections late
 start_clients() { # <node> <segment> <seconds>
-  local n=$1 name=$1 c surname=AddRate
+  local n=$1 name=$1 c surname=AddRate uid_argument
   local -a addrate_options=()
   case ${DISTURBANCE:-none} in
     # Purging a segment at shutdown can take longer than the segment itself.
@@ -64,6 +90,7 @@ start_clients() { # <node> <segment> <seconds>
   esac
   [ "$2" -eq 1 ] || name=$1-$2
   [ ! -e "$OUT/load/deadline" ] || return 1
+  uid_argument=$(modrate_uid_argument "$n") || return 1
   # entries of its own on each server, so that the adds and deletes of two servers never meet
   # on one DN: a naming conflict is not what this load is after
   cat >"$OUT/load/addrate-$name.template" <<TEMPLATE
@@ -84,17 +111,13 @@ sn: $surname
 userPassword: password
 TEMPLATE
   chmod 644 "$OUT/load/addrate-$name.template"
-  # the same entries from every server at once: concurrent modifications of one attribute of
-  # one entry, applied in the order of their change numbers on every replica (#139). The value
-  # starts with the name of the server, and of the segment after the first (cv-d1-2): rand and
-  # randstr are seeded alike in every client, so all of them write the same values in the same
-  # order - the two segments of one server as well - and a change lost on its way would hide
-  # behind the same value written later by another client; the name also tells which server,
-  # and which segment, a value in a diff or a changelog comes from (#1206)
+  # Shared UIDs exercise concurrent writes to the same attribute (#139). In both
+  # modes the DS and segment distinguish values from identically seeded clients
+  # so a later write cannot mask a lost change with the same value (#1206).
   start_client load-mod-$name modrate --hostname $n --port 1389 --connectTimeout 120000 --noRebind \
     --bindDN "cn=Directory Manager" --bindPassword "$ROOT_PASSWORD" --maxDuration "$3" \
     --statInterval $STAT_INTERVAL --numConnections 8 --numThreads 1 --scriptFriendly --targetThroughput "$LOAD_MOD_RATE" \
-    --targetDN "uid=user.%d,ou=People,$BASE_DN" --argument "rand(0,$((SAMPLE_DATA - 1)))" \
+    --targetDN "uid=user.%d,ou=People,$BASE_DN" --argument "$uid_argument" \
     --argument "randstr(16)" "description:$name-%2\$s" || return 1
   if [ -e "$OUT/load/deadline" ]; then
     docker kill "load-mod-$name" >/dev/null 2>&1 || true

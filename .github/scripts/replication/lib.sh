@@ -33,8 +33,12 @@ esac
 # the most modifications, and adds or deletes, per second the load sends to each directory
 # server; a runner that cannot keep up sends fewer, which the summary shows
 case $DISTURBANCE in
-  scale-*) LOAD_MOD_RATE=${LOAD_MOD_RATE:-100}; LOAD_ADD_RATE=${LOAD_ADD_RATE:-20} ;;
-  *) LOAD_MOD_RATE=${LOAD_MOD_RATE:-423}; LOAD_ADD_RATE=${LOAD_ADD_RATE:-85} ;;
+  scale-*)
+    LOAD_MOD_RATE=${LOAD_MOD_RATE:-100}; LOAD_ADD_RATE=${LOAD_ADD_RATE:-20}
+    MODRATE_UID_MODE=${MODRATE_UID_MODE:-partitioned} ;;
+  *)
+    LOAD_MOD_RATE=${LOAD_MOD_RATE:-423}; LOAD_ADD_RATE=${LOAD_ADD_RATE:-85}
+    MODRATE_UID_MODE=${MODRATE_UID_MODE:-shared} ;;
 esac
 # users the first directory server imports; the others get them from its initialize
 SAMPLE_DATA=${SAMPLE_DATA:-2000}

@@ -205,10 +205,10 @@ def entry_attributes(value):
     return attributes
 
 
-def attribute_search(sock, deadline, message_id, base, scope, ldap_filter, attribute):
+def attribute_search(sock, deadline, message_id, base, scope, ldap_filter, *attributes):
     query = (tlv(0x04, base) + tlv(0x0a, bytes([scope])) + tlv(0x0a, b'\x00') +
              tlv(0x02, b'\x00') + tlv(0x02, b'\x00') + tlv(0x01, b'\x00') +
-             ldap_filter + tlv(0x30, tlv(0x04, attribute)))
+             ldap_filter + tlv(0x30, b''.join(tlv(0x04, attr) for attr in attributes)))
     transmit(sock, tlv(0x30, tlv(0x02, bytes([message_id])) + tlv(0x63, query)), deadline)
     entries, size = [], 0
     while True:
@@ -235,6 +235,25 @@ def connected_to(sock, password, deadline, domain):
     if len(values) != 1 or not values[0]:
         raise LdapError('expected one connected-to endpoint for ' + domain)
     return values[0]
+
+
+def send_window(sock, password, deadline, domain):
+    bind(sock, password, deadline)
+    # ReplicationMonitor is a direct child of the workload domain. ServerHandler
+    # publishes the same attribute on peers below an RS, also on combined nodes.
+    attribute = b'current-send-window'
+    initial_cn = tlv(0xa4, tlv(0x04, b'cn') + tlv(0x30, tlv(0x80, b'Directory server DS(')))
+    entries = attribute_search(sock, deadline, 2, domain.encode('utf-8'), 1, initial_cn, attribute,
+                               b'max-send-window', b'connected-to')
+    values = entries[0].get('current-send-window', []) if len(entries) == 1 else []
+    if len(values) != 1 or not re.fullmatch(r'[0-9]+', values[0]):
+        raise LdapError('expected one DS current-send-window for ' + domain)
+    # A disconnected broker also reports zero permits. Keep its window reading
+    # when the route has no value and record the context from this same entry.
+    maximum = entries[0].get('max-send-window') or ['unavailable']
+    endpoint = entries[0].get('connected-to') or ['unavailable']
+    return 'current-send-window=%s\nmax-send-window=%s\nconnected-to=%s' % (
+        values[0], ' '.join(maximum), ' '.join(endpoint) or 'unavailable')
 
 
 def membership_matches(registry, config, peer, wanted):
@@ -267,10 +286,11 @@ def membership(sock, password, deadline, peer, wanted):
 def main(argv):
     args = argv[3:]
     route = len(args) == 2 and args[0] == 'connected-to'
+    window = len(args) == 2 and args[0] == 'send-window'
     member = len(args) == 3 and args[0] == 'membership' and args[2] in ('present', 'absent')
-    if len(argv) < 3 or (args and not (route or member)):
+    if len(argv) < 3 or (args and not (route or member or window)):
         print('usage: scale-monitor.py <loopback port> <load deadline in milliseconds> '
-              '[connected-to <monitor DN> | membership <peer> <present|absent>]', file=sys.stderr)
+              '[connected-to <monitor DN> | send-window <monitor DN> | membership <peer> <present|absent>]', file=sys.stderr)
         return 2
     try:
         port, load_deadline = int(argv[1]), int(argv[2]) / 1000
@@ -291,6 +311,8 @@ def main(argv):
                 output, matched = None, True
                 if route:
                     output = connected_to(connection, password, deadline, args[1]) + '\n'
+                elif window:
+                    output = send_window(connection, password, deadline, args[1]) + '\n'
                 elif member:
                     matched = membership(connection, password, deadline, args[1], args[2])
                 else:

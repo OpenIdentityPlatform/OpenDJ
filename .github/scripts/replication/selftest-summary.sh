@@ -77,5 +77,64 @@ if ! grep -Fx '| scale backlog | 50001 changes while the server was absent |' "$
   echo '::error::scale backlog is absent from the summary'; failed=$((failed + 1))
 fi
 
+# Split request/response logging only puts the synchronization flag on the request.
+# Replay, client and unrelated LDAP operations can all return result 51.
+TOPOLOGY=combined DISTURBANCE=scale-kept IMAGE=test
+mkdir -p "$OUT/access-logs" "$OUT/csn-stall"
+docker() {
+  local command=${!#}
+  command=${command//\/opt\/opendj\/data\/logs/$OUT/access-logs}
+  sh -c "$command" || return 1
+  return "${DOCKER_READ_STATUS:-0}"
+}
+cat >"$OUT/scale-checkpoint/first.ldif" <<'LDIF'
+dn: uid=scale-backlog-cv-c3,ou=People,dc=example,dc=com
+description: scale-1
+ds-sync-hist: description:000001a23b05eae414840000bc4a:repl:scale-1
+LDIF
+cat >"$OUT/scale-checkpoint/writer.ldif" <<'LDIF'
+dn: uid=scale-backlog-cv-c3,ou=People,dc=example,dc=com
+description: scale-50001
+ds-sync-hist: description:000001a23b0a247214840001c3c0:repl:scale-50001
+LDIF
+cat >"$OUT/access-logs/access.20261203083219Z" <<'LOG'
+[03/Dec/2026:08:29:30 +0000] CONNECT conn=4 from=127.0.0.1:1000 to=127.0.0.1:4444 protocol=LDAPS
+[03/Dec/2026:08:32:10 +0000] MODIFY REQ conn=-1 op=109870 msgID=109871 dn="uid=user.7184,ou=People,dc=example,dc=com" type=synchronization
+LOG
+cat >"$OUT/access-logs/access" <<'LOG'
+[03/Dec/2026:08:32:19 +0000] MODIFY RES conn=-1 op=109870 msgID=109871 transactionId=example result=51 message="cannot obtain a write lock" etime=9000
+[03/Dec/2026:08:32:20 +0000] MODIFY REQ conn=4 op=1 msgID=2 dn="uid=user.2,ou=People,dc=example,dc=com"
+[03/Dec/2026:08:32:29 +0000] MODIFY RES conn=4 op=1 msgID=2 result=51 etime=9000
+[03/Dec/2026:08:32:30 +0000] ADD RES conn=-1 op=109890 msgID=109891 result=51 etime=9000
+[03/Dec/2026:08:34:08 +0000] MODIFY REQ conn=-1 op=125045 msgID=125046 dn="uid=user.6100,ou=People,dc=example,dc=com" type=synchronization
+[03/Dec/2026:08:34:17 +0000] MODIFY RES conn=-1 op=125045 msgID=125046 result=51 etime=9000
+LOG
+printf 'max-observed-stall-s=9.125\nactive-s=30.002\nsamples=17\nerrors=0\ncaptures=2\ncapture-errors=0\n' >"$OUT/csn-stall/summary.txt"
+comparison() { # <mode> <result> <expected Markdown row>
+  MODRATE_UID_MODE=$1 summarize "$2"
+  checks=$((checks + 1))
+  if ! grep -Fx "$3" "$OUT/summary.md" >/dev/null; then
+    echo "::error::missing comparison row '$3' in summary"; failed=$((failed + 1))
+  fi
+}
+window='2026-12-03T08:29:33Z .. 2026-12-03T08:34:10Z'
+comparison shared passed "| shared | passed | $window | 1 | 9.125 | 30.002 | 17 / 0 | 2 / 0 |"
+DOCKER_READ_STATUS=1 comparison shared failed '| shared | failed | unavailable | unavailable | 9.125 | 30.002 | 17 / 0 | 2 / 0 |'
+cp "$OUT/access-logs/access" "$OUT/original-access"
+sed 's/transactionId=example result=51/transactionId=example result=0/' "$OUT/original-access" >"$OUT/access-logs/access"
+comparison partitioned passed "| partitioned | passed | $window | 0 | 9.125 | 30.002 | 17 / 0 | 2 / 0 |"
+mv "$OUT/original-access" "$OUT/access-logs/access"
+rm "$OUT/access-logs/access.20261203083219Z"
+printf 'max-observed-stall-s=9.125\nactive-s=30.002\nsamples=17\nerrors=2\ncaptures=2\ncapture-errors=1\n' >"$OUT/csn-stall/summary.txt"
+comparison partitioned failed "| partitioned | failed | $window | incomplete (0 confirmed) | 9.125 | 30.002 | 17 / 2 (partial) | 1 / 1 |"
+cat >"$OUT/access-logs/access" <<'LOG'
+[03/Dec/2026:08:29:30 +0000] CONNECT conn=4 from=127.0.0.1:1000 to=127.0.0.1:4444 protocol=LDAPS
+[03/Dec/2026:08:29:33 +0000] MODIFY REQ conn=-1 op=1000 msgID=1001 dn="uid=user.2,ou=People,dc=example,dc=com" type=synchronization
+[03/Dec/2026:08:34:17 +0000] DISCONNECT conn=4 reason="Client Disconnect"
+LOG
+comparison shared passed "| shared | passed | $window | incomplete (0 confirmed) | 9.125 | 30.002 | 17 / 2 (partial) | 1 / 1 |"
+rm "$OUT/scale-checkpoint/writer.ldif" "$OUT/csn-stall/summary.txt"
+comparison shared failed '| shared | failed | unavailable | unavailable | unavailable | unavailable | unavailable | unavailable |'
+
 echo "summary: $((checks - failed)) checks passed, $failed failed"
 [ "$failed" -eq 0 ]
