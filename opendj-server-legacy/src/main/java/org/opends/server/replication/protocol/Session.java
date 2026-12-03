@@ -1104,7 +1104,13 @@ public final class Session extends DirectoryThread implements Closeable
       }
       catch (InterruptedException ie)
       {
-        break;
+        // The shutdown monitor can interrupt us before close() starts. Keep sending in FIFO
+        // order while the session is healthy and let the loop recheck closeInitiated.
+        if (needClosing)
+        {
+          break;
+        }
+        continue;
       }
       try
       {
@@ -1118,17 +1124,6 @@ public final class Session extends DirectoryThread implements Closeable
         continue;
       }
       written(outgoing.whenWritten);
-    }
-    /*
-     * A close clears the flag itself, under publishLock, once it has joined this thread - see
-     * close(). Clearing it here would open a window between the end of this thread and the drain
-     * of the close, in which a publish() takes the synchronous branch and writes a newer message
-     * ahead of the queue. Only a loop which ended without a close - an interrupt from elsewhere -
-     * clears it here, so that publish() does not go on queueing onto a queue nobody sends.
-     */
-    if (!closeInitiated)
-    {
-      isRunning.set(false);
     }
     if (needClosing)
     {
