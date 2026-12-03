@@ -97,12 +97,13 @@ def writer(out):
     if (load / 'fill.active').exists():
         try:
             with (out / 'scale-checkpoint/fill.log').open('rb') as stream:
-                if b'Processing MODIFY request for ' in stream.read(4096):
+                # LDAPModify may wrap the DN onto the next line.
+                if re.search(rb'Processing MODIFY request for\s', stream.read(4096)):
                     return 'fill'
         except FileNotFoundError:
             pass
-    if (load / (NODE + '.pause')).exists():
-        return ''
+    # A pause takes effect after the current segment. The worker removes
+    # .writing when modrate exits, even if a checkpoint has already requested a pause.
     try:
         return (load / (NODE + '.writing')).read_text().strip()
     except FileNotFoundError:

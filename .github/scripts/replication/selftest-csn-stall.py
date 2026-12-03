@@ -30,6 +30,23 @@ watch = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(watch)
 
 
+def observe(out, seconds, advance):
+    now = 0
+
+    def tick(_seconds):
+        nonlocal now
+        now += 1
+        advance(now)
+
+    with patch.object(watch, 'STOP') as stop, patch.object(watch.time, 'monotonic', lambda: now), \
+            patch.object(watch, 'capture', return_value=True) as collect, \
+            patch.object(watch, 'running', return_value=True):
+        stop.is_set.side_effect = lambda: now >= seconds
+        stop.wait.side_effect = tick
+        watch.run(out, 'dc=a', 'cn=domain,cn=monitor', float('inf'))
+    return collect
+
+
 class StallTest(unittest.TestCase):
     def test_only_complete_local_allocations_in_this_domain_advance_the_writer(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -89,22 +106,36 @@ class StallTest(unittest.TestCase):
                 self.assertIn('timeout=query', (capture / ('send-window-%d.txt' % n)).read_text())
             self.assertAlmostEqual((times[1] - times[0]).total_seconds(), 5, delta=1)
 
+    def test_fill_takes_over_rolling_observation_when_ldapmodify_announces_the_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / 'load').mkdir()
+            (out / 'scale-checkpoint').mkdir()
+            (out / 'load/cv-c0.writing').write_text('cv-c0-2')
+            (out / 'load/fill.active').touch()
+            log = out / 'scale-checkpoint/fill.log'
+            log.touch()
+            self.assertEqual(watch.writer(out), 'cv-c0-2')
+            for separator in (b' ', b'\n'):
+                with self.subTest(separator=separator):
+                    log.write_bytes(b'Processing MODIFY request for' + separator + b'uid=fill\n')
+                    self.assertEqual(watch.writer(out), 'fill')
+
     def test_observer_captures_fill_while_parked_and_resets_after_a_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
             for directory in ('load', '.cv-c0-traces', 'scale-checkpoint', 'csn-trace-tokens'):
                 (out / directory).mkdir()
             (out / 'load/cv-c0.pause').touch()
-            (out / 'load/cv-c0.writing').write_text('cv-c0-2')
-            (out / 'scale-checkpoint/fill.log').write_text('Processing MODIFY request for uid=fill')
+            (out / 'load/cv-c0.parked').touch()
+            (out / 'scale-checkpoint/fill.log').write_bytes(
+                b'Processing MODIFY request for\nuid=scale-backlog-cv-c3,ou=People,dc=example,dc=com\n')
             token = out / 'csn-trace-tokens/cv-c0'
             trace = out / '.cv-c0-traces/trace-a.txt'
             token.write_text('a')
             trace.write_text('START 1 a\n')
-            clock = [0]
-            def tick(_seconds):
-                clock[0] += 1
-                now = clock[0]
+
+            def advance(now):
                 if now == 20:
                     (out / 'load/fill.active').touch()
                 if now in (21, 22):
@@ -116,21 +147,46 @@ class StallTest(unittest.TestCase):
                     (out / '.cv-c0-traces/trace-b.txt').write_text('START 1 b\n')
                 if now == 43:
                     (out / 'load/cv-c0.pause').unlink()
+                    (out / 'load/cv-c0.parked').unlink()
+                    (out / 'load/cv-c0.writing').write_text('cv-c0-2')
                 if now == 44:
                     with (out / '.cv-c0-traces/trace-b.txt').open('a') as f:
                         f.write('L ZGM9YQ== %028x\n' % now)
-            with patch.object(watch, 'STOP') as stop, patch.object(watch.time, 'monotonic', lambda: clock[0]), \
-                    patch.object(watch, 'capture', return_value=True) as collect, \
-                    patch.object(watch, 'running', return_value=True):
-                stop.is_set.side_effect = lambda: clock[0] >= 49
-                stop.wait.side_effect = tick
-                watch.run(out, 'dc=a', 'cn=domain,cn=monitor', float('inf'))
+
+            collect = observe(out, 49, advance)
             collect.assert_called_once_with(out / 'csn-stall/fill', 'cv-c0', 'cn=domain,cn=monitor')
             summary = dict(line.split('=') for line in (out / 'csn-stall/summary.txt').read_text().splitlines())
             self.assertEqual(summary['captures'], '1')
             self.assertEqual(summary['errors'], '0')
             self.assertEqual(float(summary['max-observed-stall-s']), 15)
             self.assertGreater(float(summary['active-s']), 18)
+
+    def test_pending_pause_observes_the_stalled_modrate_until_it_finishes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            for directory in ('load', '.cv-c0-traces', 'csn-trace-tokens'):
+                (out / directory).mkdir()
+            (out / 'csn-trace-tokens/cv-c0').write_text('a')
+            trace = out / '.cv-c0-traces/trace-a.txt'
+            trace.write_text('START 1 a\n')
+            writing = out / 'load/cv-c0.writing'
+            writing.write_text('cv-c0-2')
+
+            def advance(now):
+                if now == 1:
+                    with trace.open('a') as f:
+                        f.write('L ZGM9YQ== 000001a1a1e836e4002a00000001\n')
+                if now == 7:
+                    (out / 'load/cv-c0.pause').touch()
+                if now == 25:
+                    writing.unlink()
+                if now == 27:
+                    (out / 'load/cv-c0.parked').touch()
+
+            collect = observe(out, 45, advance)
+            collect.assert_called_once_with(out / 'csn-stall/rolling', 'cv-c0', 'cn=domain,cn=monitor')
+            samples = (out / 'csn-stall/samples.tsv').read_text().splitlines()
+            self.assertEqual(samples[-1].split('\t')[-1], '22.000')
 
 
 if __name__ == '__main__':
