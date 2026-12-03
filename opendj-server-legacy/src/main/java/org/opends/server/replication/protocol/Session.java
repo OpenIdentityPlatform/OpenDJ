@@ -675,7 +675,21 @@ public final class Session extends DirectoryThread implements Closeable
     }
     if (isRunning.get())
     {
-      final Outgoing outgoing = new Outgoing(buffer, whenWritten);
+      return enqueue(new Outgoing(buffer, whenWritten));
+    }
+    if (send(buffer, msg))
+    {
+      written(whenWritten);
+      return true;
+    }
+    return false;
+  }
+
+  private boolean enqueue(final Outgoing outgoing)
+  {
+    boolean interrupted = false;
+    try
+    {
       while (!closeInitiated)
       {
         final Runnable hook = beforeQueueing;
@@ -693,18 +707,20 @@ public final class Session extends DirectoryThread implements Closeable
         }
         catch (final InterruptedException e)
         {
-          setSessionError(e);
-          throw new IOException(e.getMessage());
+          // The shutdown monitor can interrupt the caller while the session is still serving its peer.
+          // Retry until the message is accepted or close begins, then restore the caller's interrupt.
+          interrupted = true;
         }
       }
       return false;
     }
-    if (send(buffer, msg))
+    finally
     {
-      written(whenWritten);
-      return true;
+      if (interrupted)
+      {
+        Thread.currentThread().interrupt();
+      }
     }
-    return false;
   }
 
   /** Runs what was to run once a message is written; a callback which fails takes nothing down. */

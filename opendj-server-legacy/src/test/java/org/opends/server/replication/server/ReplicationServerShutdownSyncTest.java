@@ -178,6 +178,51 @@ public class ReplicationServerShutdownSyncTest extends ReplicationTestCase
    * announce themselves offline again while the shutdown is waiting for them. */
   private static final long REANNOUNCE_INTERVAL = 200;
 
+  @Test
+  public void interruptedReaderStoresTheUpdateAndReturnsWindowCreditBeforeClosing() throws Exception
+  {
+    final DN baseDN = DN.valueOf(TEST_ROOT_DN_STRING);
+    final ReplicationServer server = newReplicationServer(new DSRSShutdownSync(), "interruptedWindowDb", 8270);
+    try (ServerSocket listen = TestCaseUtils.bindFreePort())
+    {
+      final Session[] pair = connectSessionPair(listen, getReplSessionSecurity());
+      try (Session peer = pair[0]; Session local = pair[1])
+      {
+        final ReplicationServerDomain domain = server.getReplicationServerDomain(baseDN, true);
+        final ReplicationServerHandler handler = new ReplicationServerHandler(local, 100, server, 2);
+        handler.setBaseDNAndDomain(baseDN, false);
+        handler.setGenerationId(EMPTY_DN_GENID);
+        local.start();
+        local.waitForStartup();
+
+        // With a two-update window, the second put must return one credit before it stores the update.
+        final CSNGenerator csns = new CSNGenerator(REMOTE_DS_ID, 0);
+        final String uuid = "22222222-2222-2222-2222-222222222222";
+        handler.put(new DeleteMsg(baseDN, csns.newCSN(), uuid));
+        final CSN last = csns.newCSN();
+        Thread.currentThread().interrupt();
+        try
+        {
+          handler.put(new DeleteMsg(baseDN, last, uuid));
+          assertThat(Thread.currentThread().isInterrupted()).as("reader interrupt status").isTrue();
+        }
+        finally
+        {
+          Thread.interrupted();
+        }
+
+        assertThat(domain.getLatestServerState().getCSN(REMOTE_DS_ID)).isEqualTo(last);
+        local.close();
+        assertThat(((WindowMsg) peer.receive()).getNumAck()).isEqualTo(1);
+        assertThat(peer.receive()).isInstanceOf(StopMsg.class);
+      }
+    }
+    finally
+    {
+      removeQuietly(server);
+    }
+  }
+
   /** A departing RS reader may already be waiting to apply its last topology message. */
   @Test
   public void stoppingPeerDoesNotHoldDomainLockWhileJoiningReader() throws Exception
