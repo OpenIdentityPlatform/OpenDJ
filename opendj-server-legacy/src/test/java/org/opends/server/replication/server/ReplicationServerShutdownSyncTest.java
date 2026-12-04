@@ -200,11 +200,15 @@ public class ReplicationServerShutdownSyncTest extends ReplicationTestCase
         final String uuid = "22222222-2222-2222-2222-222222222222";
         handler.put(new DeleteMsg(baseDN, csns.newCSN(), uuid));
         final CSN last = csns.newCSN();
+        peer.publish(new StopMsg());
         Thread.currentThread().interrupt();
         try
         {
           handler.put(new DeleteMsg(baseDN, last, uuid));
           assertThat(Thread.currentThread().isInterrupted()).as("reader interrupt status").isTrue();
+          // Run cleanup on this thread so its interrupt status can be observed before it exits.
+          new ServerReader(local, handler).run();
+          assertThat(Thread.currentThread().isInterrupted()).as("interrupt status after cleanup").isTrue();
         }
         finally
         {
@@ -212,13 +216,97 @@ public class ReplicationServerShutdownSyncTest extends ReplicationTestCase
         }
 
         assertThat(domain.getLatestServerState().getCSN(REMOTE_DS_ID)).isEqualTo(last);
-        local.close();
         assertThat(((WindowMsg) peer.receive()).getNumAck()).isEqualTo(1);
         assertThat(peer.receive()).isInstanceOf(StopMsg.class);
       }
     }
     finally
     {
+      removeQuietly(server);
+    }
+  }
+
+  @Test
+  public void interruptedReaderClosesInOrderAndReleasesItsPeerId() throws Exception
+  {
+    final DN baseDN = DN.valueOf(TEST_ROOT_DN_STRING);
+    final int port = TestCaseUtils.findFreePort();
+    final ReplServerFakeConfiguration config = new ReplServerFakeConfiguration(
+        port, "interruptedPeerTeardownDb", 0, 8271, 0, 2, new TreeSet<String>());
+    config.setMonitoringPeriod(0);
+    final ReplicationServer server = new ReplicationServer(config, new DSRSShutdownSync());
+    FakePeerReplicationServer peer = null;
+    FakePeerReplicationServer replacement = null;
+    try
+    {
+      peer = FakePeerReplicationServer.connected(port, REMOTE_RS_ID, baseDN, EMPTY_DN_GENID);
+      final ReplicationServerDomain domain = server.getReplicationServerDomain(baseDN, true);
+      waitForConnectedReplicationServer(domain, REMOTE_RS_ID);
+      final ReplicationServerHandler handler = domain.getConnectedRSs().get(REMOTE_RS_ID);
+      final Field readerField = ServerHandler.class.getDeclaredField("reader");
+      readerField.setAccessible(true);
+      final Thread reader = (Thread) readerField.get(handler);
+      final CSNGenerator csns = new CSNGenerator(REMOTE_DS_ID, 0);
+      final String uuid = "22222222-2222-2222-2222-222222222222";
+      final CSN first = csns.newCSN();
+      peer.session.publish(new DeleteMsg(baseDN, first, uuid));
+      newConnectionTimer().repeatUntilSuccess(() -> {
+        assertThat(domain.getLatestServerState().getCSN(REMOTE_DS_ID)).isEqualTo(first);
+      });
+
+      final CSN last = csns.newCSN();
+      final Field lockField = Session.class.getDeclaredField("publishLock");
+      lockField.setAccessible(true);
+      final ReentrantLock writeLock = (ReentrantLock) lockField.get(handler.session);
+      writeLock.lock();
+      try
+      {
+        // Interrupt the real reader just before the second update returns its window credit.
+        synchronized (handler)
+        {
+          peer.session.publish(new DeleteMsg(baseDN, last, uuid));
+          newConnectionTimer().repeatUntilSuccess(() -> {
+            assertThat(reader.getState()).isEqualTo(Thread.State.BLOCKED);
+          });
+          reader.interrupt();
+        }
+        // The publisher has taken the credit out of the queue but cannot write it yet.
+        newConnectionTimer().repeatUntilSuccess(() -> {
+          assertThat(writeLock.hasQueuedThread(handler.session)).isTrue();
+        });
+        peer.session.publish(new StopMsg());
+        newConnectionTimer().repeatUntilSuccess(() -> {
+          final boolean joining = reader.getState() == Thread.State.WAITING
+              && Arrays.stream(reader.getStackTrace()).anyMatch(frame ->
+                  frame.getClassName().equals(Thread.class.getName()) && frame.getMethodName().equals("join"));
+          assertThat(joining || writeLock.hasQueuedThread(reader)).isTrue();
+        });
+        assertThat(writeLock.hasQueuedThread(reader)).as("reader must join the publisher before draining").isFalse();
+      }
+      finally
+      {
+        writeLock.unlock();
+      }
+
+      final List<ReplicationMsg> frames = peer.receiveUntil(StopMsg.class)
+          .get(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+      frames.removeIf(msg -> !(msg instanceof WindowMsg || msg instanceof StopMsg));
+      assertThat(frames).hasSize(2);
+      assertThat(frames.get(0)).isInstanceOfSatisfying(WindowMsg.class,
+          credit -> assertThat(credit.getNumAck()).isEqualTo(1));
+      assertThat(frames.get(1)).isInstanceOf(StopMsg.class);
+      reader.join(SOCKET_TIMEOUT_MS);
+      assertThat(reader.isAlive()).isFalse();
+      assertThat(domain.getLatestServerState().getCSN(REMOTE_DS_ID)).isEqualTo(last);
+      assertThat(domain.getConnectedRSs()).doesNotContainKey(REMOTE_RS_ID);
+      replacement = FakePeerReplicationServer.connected(port, REMOTE_RS_ID, baseDN, EMPTY_DN_GENID);
+      waitForConnectedReplicationServer(domain, REMOTE_RS_ID);
+      assertThat(domain.getConnectedRSs().get(REMOTE_RS_ID)).isNotSameAs(handler);
+    }
+    finally
+    {
+      closeQuietly(replacement);
+      closeQuietly(peer);
       removeQuietly(server);
     }
   }

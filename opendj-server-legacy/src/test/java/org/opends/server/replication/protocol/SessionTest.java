@@ -27,7 +27,10 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.opends.server.TestCaseUtils;
@@ -94,6 +97,62 @@ public class SessionTest extends ReplicationTestCase
           .as("the callback did not run once the message had been written")
           .isTrue();
       assertThat(pair.peer.receive()).isInstanceOf(HeartbeatMsg.class);
+    }
+  }
+
+  @Test(timeOut = 60_000)
+  public void interruptedProducerWaitsForSpaceUntilClose() throws Exception
+  {
+    try (SessionPair pair = connectSessionPair())
+    {
+      final Semaphore releasePublisher = new Semaphore(0);
+      final CountDownLatch publisherPaused = new CountDownLatch(1);
+      pair.publisher.start();
+      pair.publisher.waitForStartup();
+      try
+      {
+        pair.publisher.publish(new HeartbeatMsg(), () -> {
+          publisherPaused.countDown();
+          releasePublisher.acquireUninterruptibly();
+        });
+        assertThat(publisherPaused.await(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS)).isTrue();
+
+        // Fill the queue through publish() until the producer is waiting on its next offer.
+        final FutureTask<AtomicBoolean> rejected = new FutureTask<>(() -> {
+          final HeartbeatMsg msg = new HeartbeatMsg();
+          while (true)
+          {
+            final AtomicBoolean written = new AtomicBoolean();
+            if (!pair.publisher.publish(msg, () -> written.set(true)))
+            {
+              assertThat(Thread.currentThread().isInterrupted()).as("producer interrupt status").isTrue();
+              return written;
+            }
+          }
+        });
+        final Thread producer = start("producer", rejected);
+        awaitWaitingIn(producer, "publish");
+        producer.interrupt();
+        final CountDownLatch retried = new CountDownLatch(1);
+        pair.publisher.beforeQueueing(retried::countDown);
+        assertThat(retried.await(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS)).as("retried the full queue").isTrue();
+        assertThat(rejected.isDone()).isFalse();
+
+        final Thread closer = start("closer", pair.publisher::close);
+        final AtomicBoolean callback = rejected.get(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        releasePublisher.release();
+        while (!(pair.peer.receive() instanceof StopMsg))
+        {
+          // Drain the accepted heartbeats so close can finish writing to the peer.
+        }
+        closer.join(SOCKET_TIMEOUT_MS);
+        assertThat(closer.isAlive()).isFalse();
+        assertThat(callback.get()).as("rejected publication's callback").isFalse();
+      }
+      finally
+      {
+        releasePublisher.release();
+      }
     }
   }
 
