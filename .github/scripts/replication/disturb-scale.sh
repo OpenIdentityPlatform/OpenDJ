@@ -28,6 +28,7 @@ for node in $ALL_NODES; do [ "$node" = "$REMOVED" ] || SURVIVORS="$SURVIVORS $no
 SHORT_PEERS=$(echo "$SURVIVORS" | xargs | tr ' ' ',')
 FULL_PEERS=$PEERS
 SURVIVING_RS=${RS_NODES%% *}
+CHECKPOINT_CAPTURE_PIDS=()
 
 # Freeze the departing RS's positions while waiting for catch-up. Once reached, take a
 # fresh sample and verify it before stopping the RS; a stale snapshot must not authorize it.
@@ -35,7 +36,13 @@ scale_checkpoint_init() { # <survivor> <departing>
   SCALE_CHECKPOINT_NUMBER=$(( ${SCALE_CHECKPOINT_NUMBER:-0} + 1 ))
   SCALE_CHECKPOINT_DIR="$OUT/scale-checkpoint/$(printf '%03d' "$SCALE_CHECKPOINT_NUMBER")-$1-$2"
   SCALE_CHECKPOINT_ATTEMPT=0
+  SCALE_CHECKPOINT_LAST_LAG=
+  SCALE_CHECKPOINT_CAPTURED=
   mkdir -p "$SCALE_CHECKPOINT_DIR"
+}
+
+scale_capture_checkpoint() { # <capture directory> <reference RS> <observer RS>
+  ROOT_PASSWORD="$ROOT_PASSWORD" python3 -I "$HERE/csn-stall.py" checkpoint "$@" "$MONITOR_DOMAIN"
 }
 
 # The administration port is published on loopback for scale rows. A native client
@@ -67,6 +74,8 @@ scale_checkpoint_query() { # <node> <output> <error> <role>
 
 scale_caught_up() { # <survivor RS> <departing RS>
   local survivor=$1 departing=$2 dir="$SCALE_CHECKPOINT_DIR" prefix rc reference reference_new=0
+  local previous_lag=$SCALE_CHECKPOINT_LAST_LAG
+  SCALE_CHECKPOINT_LAST_LAG=
   SCALE_CHECKPOINT_ATTEMPT=$((SCALE_CHECKPOINT_ATTEMPT + 1))
   prefix="$dir/attempt-$(printf '%04d' "$SCALE_CHECKPOINT_ATTEMPT")"
   reference="$dir/reference.ldif"
@@ -90,6 +99,19 @@ scale_caught_up() { # <survivor RS> <departing RS>
   # Freeze only a usable reference. A newly added origin may not have a position yet.
   if [ "$reference_new" -eq 1 ] && [ "$rc" -le 1 ]; then
     cp "$reference" "$dir/reference.ldif" || return 1
+  fi
+  # A comparison lists only lagging origins and their positions. Time identical valid
+  # comparisons against this frozen reference; a failed query breaks the observation.
+  if [ "$rc" -eq 1 ] && [ "$TOPOLOGY:$SCALE_VOLUME:${CSN_TRACE:-0}" = combined:kept:1 ] \
+      && [ -z "$SCALE_CHECKPOINT_CAPTURED" ]; then
+    SCALE_CHECKPOINT_LAST_LAG="$prefix.compare"
+    if [ -z "$previous_lag" ] || ! cmp -s "$previous_lag" "$prefix.compare"; then
+      SCALE_CHECKPOINT_LAG_SINCE=$SECONDS
+    elif [ $((SECONDS - SCALE_CHECKPOINT_LAG_SINCE)) -ge 30 ]; then
+      SCALE_CHECKPOINT_CAPTURED=1
+      scale_capture_checkpoint "$prefix.stall" "$departing" "$survivor" &
+      CHECKPOINT_CAPTURE_PIDS+=("$!")
+    fi
   fi
   [ "$rc" -eq 0 ] || return "$rc"
   # The first successful comparison already sampled the departing node immediately

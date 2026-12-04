@@ -188,18 +188,20 @@ prepare_rolling_deadline() {
 }
 
 # Every writer must complete and pass both clients of a segment launched after
-# scale-out. A worker that ended earlier must wake the wait and fail it.
+# scale-out. Once verified, a writer can finish while the others are still working.
 rolling_post_segments_complete() {
   local n
   [ ! -e "$OUT/load/deadline" ] || return 1
   for n in $DS_NODES; do
-    [ ! -e "$OUT/load/$n.done" ] && [ ! -e "$OUT/load/$n.failed" ] || return 1
+    [ ! -e "$OUT/load/$n.failed" ] || return 1
     [ -e "$OUT/load/$n.post-verified" ] || return 1
   done
 }
 rolling_post_segments_ready() {
   local n
-  for n in $DS_NODES; do [ ! -e "$OUT/load/$n.done" ] || return 0; done
+  for n in $DS_NODES; do
+    if [ -e "$OUT/load/$n.done" ] && [ ! -e "$OUT/load/$n.post-verified" ]; then return 0; fi
+  done
   rolling_post_segments_complete
 }
 

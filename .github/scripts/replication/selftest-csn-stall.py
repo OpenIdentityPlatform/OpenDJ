@@ -91,12 +91,12 @@ class StallTest(unittest.TestCase):
                     second_dump.set()
                 return 'Full thread dump test JVM'
 
-            def busy_ldap(_node, _domain):
+            def busy_ldap(_node, _query, _domain):
                 if not second_dump.wait(9):
                     raise AssertionError('second dump waited for LDAP')
                 raise subprocess.CalledProcessError(124, 'ldap', stderr=b'timeout=query')
 
-            with patch.object(watch, 'dump', docker_dump), patch.object(watch, 'send_window', busy_ldap):
+            with patch.object(watch, 'dump', docker_dump), patch.object(watch, 'monitor_query', busy_ldap):
                 self.assertFalse(watch.capture(capture, 'cv-c0', 'cn=domain,cn=Replication,cn=monitor'))
             times = []
             for n in (1, 2):
@@ -105,6 +105,22 @@ class StallTest(unittest.TestCase):
                 times.append(datetime.fromisoformat(content[0].removeprefix('started=')))
                 self.assertIn('timeout=query', (capture / ('send-window-%d.txt' % n)).read_text())
             self.assertAlmostEqual((times[1] - times[0]).total_seconds(), 5, delta=1)
+
+    def test_failed_reference_dump_keeps_both_peer_snapshots_and_the_observer_dump(self):
+        def dump(node):
+            if node == 'cv-c1':
+                raise ValueError('jcmd unavailable')
+            return 'observer threads'
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / 'stall'
+            with patch.object(watch, 'dump', dump), patch.object(watch, 'monitor_query',
+                    side_effect=lambda node, query, dn: ' '.join((node, query, dn))):
+                self.assertFalse(watch.capture_checkpoint(dest, 'cv-c1', 'cv-c2', 'cn=domain'))
+            for role, node in [('reference', 'cv-c1'), ('observer', 'cv-c2')]:
+                self.assertIn(node + ' rs-peers cn=domain', (dest / (role + '-' + node + '-peers.txt')).read_text())
+            self.assertIn('jcmd unavailable', (dest / 'reference-cv-c1-threads.txt').read_text())
+            self.assertIn('observer threads', (dest / 'observer-cv-c2-threads.txt').read_text())
 
     def test_fill_takes_over_rolling_observation_when_ldapmodify_announces_the_request(self):
         with tempfile.TemporaryDirectory() as tmp:

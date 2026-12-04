@@ -237,16 +237,25 @@ public class ServerReader extends DirectoryThread
     }
     finally
     {
-      /*
-       * The thread only exits the loop above if some error condition happen.
-       * Attempt to close the socket and stop the server handler.
-       */
       if (logger.isTraceEnabled())
       {
         logger.trace("In " + getName() + " closing the session");
       }
-      session.close();
-      handler.doStop();
+      // Returning window credit can leave the reader interrupted. Finish joining the
+      // publisher and unregistering the handler before restoring that interrupt.
+      final boolean interrupted = Thread.interrupted();
+      try
+      {
+        session.close();
+        handler.doStop();
+      }
+      finally
+      {
+        if (interrupted)
+        {
+          Thread.currentThread().interrupt();
+        }
+      }
       if (logger.isTraceEnabled())
       {
         logger.trace(getName() + " stopped: " + errMessage);

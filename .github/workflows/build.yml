@@ -1270,9 +1270,10 @@ jobs:
       - name: Load the image
         shell: bash
         run: docker load -i "$RUNNER_TEMP/image/image.tar"
-      - name: Install jcmd for the cv-c0 thread dumps
+      - name: Install jcmd for replication diagnostics
         if: matrix.topology == 'combined' && matrix.disturbance == 'scale-kept'
         id: stall-jdk
+        continue-on-error: true
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin

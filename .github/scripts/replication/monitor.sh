@@ -104,6 +104,7 @@ sampler_start() {
 }
 
 sampler_stop() {
+  local pid
   if [ -n "${STALL_SAMPLER:-}" ]; then
     kill "$STALL_SAMPLER" 2>/dev/null || true
     wait "$STALL_SAMPLER" || echo '::warning::cv-c0 CSN stall observer failed'
@@ -120,4 +121,8 @@ sampler_stop() {
     rm -rf "$OUT"/sample.* || true
   fi
   SAMPLER=
+  for pid in "${CHECKPOINT_CAPTURE_PIDS[@]}"; do
+    wait "$pid" || echo '::warning::Incomplete RS checkpoint diagnostics; see the checkpoint stall files'
+  done
+  CHECKPOINT_CAPTURE_PIDS=()
 }

@@ -23,6 +23,7 @@ the bind password is read from standard input, not from the command line.
 """
 
 import base64
+import json
 import re
 import socket
 import ssl
@@ -256,6 +257,15 @@ def send_window(sock, password, deadline, domain):
         values[0], ' '.join(maximum), ' '.join(endpoint) or 'unavailable')
 
 
+def rs_peers(sock, password, deadline, domain):
+    bind(sock, password, deadline)
+    return attribute_search(sock, deadline, 2, domain.encode('utf-8'), 2,
+                            tlv(0x87, b'replication-server'), b'replication-server', b'server-id',
+                            b'queue-size', b'queue-size-bytes', b'following', b'sent-updates', b'received-updates',
+                            b'current-send-window', b'max-send-window', b'current-rcv-window', b'max-rcv-window',
+                            b'missing-changes', b'server-state')
+
+
 def membership_matches(registry, config, peer, wanted):
     if wanted not in ('present', 'absent') or not registry or not config:
         return False
@@ -287,10 +297,12 @@ def main(argv):
     args = argv[3:]
     route = len(args) == 2 and args[0] == 'connected-to'
     window = len(args) == 2 and args[0] == 'send-window'
+    peers = len(args) == 2 and args[0] == 'rs-peers'
     member = len(args) == 3 and args[0] == 'membership' and args[2] in ('present', 'absent')
-    if len(argv) < 3 or (args and not (route or member or window)):
+    if len(argv) < 3 or (args and not (route or member or window or peers)):
         print('usage: scale-monitor.py <loopback port> <load deadline in milliseconds> '
-              '[connected-to <monitor DN> | send-window <monitor DN> | membership <peer> <present|absent>]', file=sys.stderr)
+              '[connected-to <monitor DN> | send-window <monitor DN> | rs-peers <monitor DN> | '
+              'membership <peer> <present|absent>]', file=sys.stderr)
         return 2
     try:
         port, load_deadline = int(argv[1]), int(argv[2]) / 1000
@@ -313,6 +325,8 @@ def main(argv):
                     output = connected_to(connection, password, deadline, args[1]) + '\n'
                 elif window:
                     output = send_window(connection, password, deadline, args[1]) + '\n'
+                elif peers:
+                    output = json.dumps(rs_peers(connection, password, deadline, args[1]), indent=2) + '\n'
                 elif member:
                     matched = membership(connection, password, deadline, args[1], args[2])
                 else:

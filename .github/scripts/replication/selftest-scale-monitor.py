@@ -134,6 +134,21 @@ class MonitorTest(unittest.TestCase):
             with self.subTest(entries=entries, result=result), self.assertRaises(monitor.LdapError):
                 read_window(entries, result)
 
+    def test_rs_peers_returns_flow_control_and_peer_state_in_the_workload_domain(self):
+        domain = 'cn=dc_example_dc_com,cn=Replication,cn=monitor'
+        attrs = {b'replication-server': [b'cv-c1:8989'], b'current-send-window': [b'0'],
+                 b'queue-size': [b'53'], b'server-state': [b'csn1', b'csn2']}
+        replies = [msg(1, 0x61, ldap_result(0)), msg(2, 0x64, member_entry(b'cn=peer', attrs)),
+                   msg(2, 0x65, ldap_result(0))]
+        self.assertEqual(self.exchange(replies, search=monitor.rs_peers, args=(domain,)),
+                         [{k.decode(): [v.decode() for v in values] for k, values in attrs.items()}])
+        query = list(monitor.fields(list(monitor.fields(self.requests[1]))[1][1]))
+        self.assertEqual(query[:2], [(0x04, domain.encode()), (0x0a, bytes([2]))])
+        self.assertEqual(query[-2], (0x87, b'replication-server'))
+        requested = [v for _, v in monitor.fields(query[-1][1])]
+        for attr in (*attrs, b'current-rcv-window', b'sent-updates', b'received-updates'):
+            self.assertIn(attr, requested)
+
     def test_rejects_bind_failure(self):
         with self.assertRaises(monitor.LdapError):
             self.exchange([msg(1, 0x61, ldap_result(49))])
