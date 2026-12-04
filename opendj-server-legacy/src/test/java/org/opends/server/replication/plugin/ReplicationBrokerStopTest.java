@@ -721,6 +721,9 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
     try
     {
       final LDAPReplicationDomain domain = startDomain(rs);
+      // Give the replication server a CSN from which it can request recovery on reconnect.
+      assertEquals(replaceDescription("before disabling"), ResultCode.SUCCESS);
+      rs.waitForUpdates(1);
       TestCaseUtils.ERROR_TEXT_WRITER.clear();
       rs.stopReading();
       writer = startLargeChanges(keepWriting::get, changes, failed);
