@@ -52,12 +52,15 @@ import org.opends.server.replication.server.ReplicationServerDomain;
 import org.opends.server.replication.service.ReplicationBroker;
 import org.opends.server.types.DirectoryException;
 import org.opends.server.types.Entry;
+import org.opends.server.util.TestTimer;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.opends.messages.ReplicationMessages.*;
 import static org.opends.messages.TaskMessages.*;
 import static org.opends.server.backends.task.TaskState.*;
@@ -1039,21 +1042,19 @@ public class InitOnLineTest extends ReplicationTestCase
       broker3 = openReplicationSession(baseDN,
         server3ID, 100, getReplServerPort(replServer2ID), 10000);
 
-      // Check that the list of connected LDAP servers is correct in each replication servers
-      Assertions.assertThat(getConnectedDSServerIds(replServer1)).containsExactly(server1ID);
-      Assertions.assertThat(getConnectedDSServerIds(replServer2)).containsExactly(server2ID, server3ID);
-      Assertions.assertThat(getConnectedDSServerIds(replServer3)).isEmpty();
+      // A DS can receive the topology before the RS registers it locally.
+      assertConnectedDSServerIds(replServer1, server1ID);
+      assertConnectedDSServerIds(replServer2, server2ID, server3ID);
+      assertConnectedDSServerIds(replServer3);
 
       // Test updates
       broker3.stop();
-      Thread.sleep(1000);
-      Assertions.assertThat(getConnectedDSServerIds(replServer2)).containsExactly(server2ID);
+      assertConnectedDSServerIds(replServer2, server2ID);
 
       broker3 = openReplicationSession(baseDN,
         server3ID, 100, getReplServerPort(replServer2ID), 10000);
       broker2.stop();
-      Thread.sleep(1000);
-      Assertions.assertThat(getConnectedDSServerIds(replServer2)).containsExactly(server3ID);
+      assertConnectedDSServerIds(replServer2, server3ID);
 
     // TODO Test ReplicationServerDomain.getDestinationServers method.
 
@@ -1065,10 +1066,17 @@ public class InitOnLineTest extends ReplicationTestCase
     }
   }
 
-  private Set<Integer> getConnectedDSServerIds(ReplicationServer rs)
+  private void assertConnectedDSServerIds(ReplicationServer rs, Integer... expectedIds) throws Exception
   {
-    ReplicationServerDomain domain = rs.getReplicationServerDomain(baseDN);
-    return domain.getConnectedDSs().keySet();
+    TestTimer timer = new TestTimer.Builder().maxSleep(10, SECONDS).sleepTimes(50, MILLISECONDS).toTimer();
+    timer.repeatUntilSuccess(() ->
+    {
+      ReplicationServerDomain domain = rs.getReplicationServerDomain(baseDN);
+      assertNotNull(domain, "Replication domain must exist on RS(" + rs.getServerId() + ")");
+      Assertions.assertThat(Set.copyOf(domain.getConnectedDSs().keySet()))
+          .as("directory servers connected to RS(%d)", rs.getServerId())
+          .containsExactlyInAnyOrder(expectedIds);
+    });
   }
 
   @Test(enabled=true)
