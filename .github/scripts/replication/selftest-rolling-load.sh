@@ -46,15 +46,18 @@ for scenario in before after failed; do
 done
 (
   OUT="$OUT/post-completion"; mkdir -p "$OUT/load"; DS_NODES='d0 d1'
-  touch "$OUT/load/d0.post-verified"
+  # d0 verified its last segment and has too little time left to launch another.
+  touch "$OUT/load/d0.post-verified" "$OUT/load/d0.done"
+  if rolling_post_segments_ready; then echo 'wait ended while d1 was still verifying its segment' >&2; exit 1; fi
   if rolling_post_segments_complete; then echo 'missing post-scale writer accepted' >&2; exit 1; fi
   touch "$OUT/load/d1.post-verified"
+  rolling_post_segments_ready || { echo 'wait continued after both writers verified' >&2; exit 1; }
   rolling_post_segments_complete || { echo 'verified post-scale writers rejected' >&2; exit 1; }
   touch "$OUT/load/deadline"
   if rolling_post_segments_complete; then echo 'post-scale completion after deadline accepted' >&2; exit 1; fi
   rm "$OUT/load/deadline"
-  touch "$OUT/load/d0.done"
-  if rolling_post_segments_complete; then echo 'stopped post-scale worker accepted' >&2; exit 1; fi
+  touch "$OUT/load/d1.failed"
+  if rolling_post_segments_complete; then echo 'a later client failure was ignored' >&2; exit 1; fi
 )
 # The load ends after every post-scale segment, without waiting for the hard limit.
 (

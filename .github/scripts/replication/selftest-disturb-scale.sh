@@ -671,6 +671,40 @@ run_case combined kept 1
   if scale_caught_up observer departing; then echo 'load deadline accepted' >&2; exit 1; fi
   grep -F 'timeout=load' "$SCALE_CHECKPOINT_DIR/history.txt" >/dev/null || { echo 'load deadline not distinguished' >&2; exit 1; }
 )
+# Capture both ends once, only after consecutive valid samples show no progress.
+(
+  OUT="$OUT/checkpoint-stall"; mkdir -p "$OUT/scale-checkpoint"
+  TOPOLOGY=combined SCALE_VOLUME=kept DS_NODES='d0 d1' RS_NODES=$DS_NODES RS_ONLY=
+  ALL_NODES=$DS_NODES PEERS=d0,d1 BASE_DN=dc=a CSN_TRACE=1
+  ROLLING_END=$((SECONDS + 900))
+  . "$HERE/disturb-scale.sh"
+  echo '1 d0' >"$OUT/server-ids.txt"
+  scale_monitor_search() {
+    local seq=000000ff
+    if [ "$1" = d1 ]; then seq=$position; [ -n "$seq" ] || return 124; fi
+    printf 'dn: cn=db\ndomain-name: dc=a\nreplicationServer-database: 1\nlast-change: 000001a1a1e836e40001%s\n\n' "$seq"
+  }
+  scale_capture_checkpoint() { echo "$2 $3" >>"$OUT/captures"; return 1; }
+  behind() {
+    SECONDS=$1 position=$2
+    if scale_caught_up d1 d0; then echo 'checkpoint accepted a lagging observer' >&2; exit 1; fi
+  }
+  scale_checkpoint_init d1 d0
+  behind 0 00000001
+  behind 25 00000002
+  behind 40 ''
+  behind 60 00000002
+  behind 75 00000002
+  [ "${#CHECKPOINT_CAPTURE_PIDS[@]}" = 0 ] || { echo 'progress or a query failure triggered a capture' >&2; exit 1; }
+  behind 91 00000002
+  behind 125 00000002
+  position=000000ff
+  scale_caught_up d1 d0 || { echo 'failed diagnostics prevented checkpoint completion' >&2; exit 1; }
+  . "$HERE/monitor.sh"
+  sampler_stop >"$OUT/capture-warnings"
+  grep -F '::warning::Incomplete RS checkpoint diagnostics' "$OUT/capture-warnings" >/dev/null
+  [ "$(cat "$OUT/captures")" = 'd0 d1' ] || { echo 'expected one capture on the reference and observer' >&2; exit 1; }
+)
 # A new origin can be absent on both RSs when a checkpoint first samples them.
 (
   OUT="$OUT/checkpoint-new-origin"; mkdir -p "$OUT/scale-checkpoint"

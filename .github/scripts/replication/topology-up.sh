@@ -37,10 +37,9 @@ start_server() { # <name> <role> [<docker run option>...]
       mkdir -p "$OUT/.cv-c0-traces" && chmod 1777 "$OUT/.cv-c0-traces" || return 1
       monitor_port+=(-v "$OUT/.cv-c0-traces:/opt/opendj/data/csn-trace")
       java_args="$java_args -Dorg.opends.server.replication.csnTraceLive=true"
-      if [ -n "${STALL_JDK:-}" ]; then
-        [ -x "$STALL_JDK/bin/jcmd" ] || { echo "missing $STALL_JDK/bin/jcmd" >&2; return 1; }
-        monitor_port+=(-v "$STALL_JDK:/opt/stall-jdk:ro")
-      fi
+    fi
+    if [ "${DISTURBANCE:-}" = scale-kept ] && [ -n "${STALL_JDK:-}" ] && [ -x "$STALL_JDK/bin/jcmd" ]; then
+      monitor_port+=(-v "$STALL_JDK:/opt/stall-jdk:ro")
     fi
     java_args="$java_args -Dorg.opends.server.replication.csnTraceDirectory=/opt/opendj/data/csn-trace -Dorg.opends.server.replication.csnTraceToken=$token -Dorg.opends.server.replication.csnTraceTokenFile=/opt/opendj/data/csn-trace-token-$token"
   fi

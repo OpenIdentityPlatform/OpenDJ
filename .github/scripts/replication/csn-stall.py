@@ -14,7 +14,7 @@
 #
 # Copyright 2026 3A Systems, LLC.
 
-"""Capture the first cv-c0 allocation stall in rolling load and in the 50k fill."""
+"""Collect evidence for writer allocation stalls and stalled RS changelog checkpoints."""
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
@@ -126,14 +126,14 @@ def running(active):
         raise
 
 
-def send_window(node, monitor_dn):
+def monitor_query(node, query, monitor_dn):
     mapping = command(['docker', 'port', node, '4444/tcp'], timeout=3).strip()
     match = re.fullmatch(r'127\.0\.0\.1:(\d+)', mapping)
     if not match:
         raise ValueError('expected a loopback-only administration port')
     deadline = int((time.time() + 4) * 1000)
     return command([sys.executable, '-I', str(HERE / 'scale-monitor.py'), match[1],
-                    str(deadline), 'send-window', monitor_dn],
+                    str(deadline), query, monitor_dn],
                    input=os.environ['ROOT_PASSWORD'].encode(), timeout=6)
 
 
@@ -182,7 +182,19 @@ def capture(directory, node, monitor_dn):
                 time.sleep(max(0, start + 5 - time.monotonic()))
             tasks.append(pool.submit(evidence, directory / ('threads-%d.txt' % number), dump, node))
             tasks.append(pool.submit(evidence, directory / ('send-window-%d.txt' % number),
-                                     send_window, node, monitor_dn))
+                                     monitor_query, node, 'send-window', monitor_dn))
+        return all(task.result() for task in tasks)
+
+
+def capture_checkpoint(directory, reference, observer, monitor_dn):
+    directory.mkdir()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        tasks = []
+        for role, node in [('reference', reference), ('observer', observer)]:
+            prefix = role + '-' + node
+            tasks.append(pool.submit(evidence, directory / (prefix + '-threads.txt'), dump, node))
+            tasks.append(pool.submit(evidence, directory / (prefix + '-peers.txt'),
+                                     monitor_query, node, 'rs-peers', monitor_dn))
         return all(task.result() for task in tasks)
 
 
@@ -244,6 +256,8 @@ def run(out, domain, monitor_dn, deadline):
 
 
 if __name__ == '__main__':
+    if sys.argv[1] == 'checkpoint':
+        sys.exit(0 if capture_checkpoint(Path(sys.argv[2]), *sys.argv[3:]) else 1)
     signal.signal(signal.SIGTERM, lambda *_: STOP.set())
     signal.signal(signal.SIGINT, lambda *_: STOP.set())
     run(Path(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4]) / 1000)
