@@ -21,6 +21,7 @@ import static org.testng.Assert.*;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketException;
 import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
@@ -170,6 +171,7 @@ public class GrizzlyProxyProtocolTestCase extends SdkTestCase {
 
     @Test(timeOut = 15000)
     public void disconnectDuringHeaderCallbackPreventsDeliveryOfCoalescedRequest() throws Exception {
+        AtomicBoolean disconnected = new AtomicBoolean();
         AtomicInteger requests = new AtomicInteger();
         Options options = Options.defaultOptions().set(LDAPListener.PROXY_PROTOCOL_ENABLED, true);
         try (LDAPListener listener = new LDAPListener(0, ctx -> {
@@ -179,7 +181,9 @@ public class GrizzlyProxyProtocolTestCase extends SdkTestCase {
                 }
                 @Override public void handleConnectionError(LDAPClientContext c, Throwable error) { }
                 @Override public void handleConnectionClosed(LDAPClientContext c, UnbindRequest r) { }
-                @Override public void handleConnectionDisconnected(LDAPClientContext c, ResultCode r, String m) { }
+                @Override public void handleConnectionDisconnected(LDAPClientContext c, ResultCode r, String m) {
+                    disconnected.set(true);
+                }
             });
             return (c, request) -> {
                 requests.incrementAndGet();
@@ -187,11 +191,20 @@ public class GrizzlyProxyProtocolTestCase extends SdkTestCase {
             };
         }, options); Socket socket = new Socket(InetAddress.getLoopbackAddress(), listener.firstSocketAddress().getPort())) {
             socket.setSoTimeout(5000);
-            socket.getOutputStream().write("PROXY UNKNOWN\r\n".getBytes(StandardCharsets.US_ASCII));
-            socket.getOutputStream().write(BIND);
+            byte[] header = "PROXY UNKNOWN\r\n".getBytes(StandardCharsets.US_ASCII);
+            byte[] frame = ByteBuffer.allocate(header.length + BIND.length).put(header).put(BIND).array();
+            socket.getOutputStream().write(frame);
             socket.getOutputStream().flush();
-            assertEquals(socket.getInputStream().read(), -1);
-            assertEquals(requests.get(), 0);
+            try {
+                assertEquals(socket.getInputStream().read(), -1, "The connection must close without an LDAP response");
+            } catch (SocketException e) {
+                // TCP can report an abort when the server closes with unread data.
+                if (!disconnected.get()) {
+                    throw e;
+                }
+            }
+            assertTrue(disconnected.get(), "The listener must disconnect during the PROXY header callback");
+            assertEquals(requests.get(), 0, "The listener must discard the LDAP request after disconnect");
         }
     }
 
