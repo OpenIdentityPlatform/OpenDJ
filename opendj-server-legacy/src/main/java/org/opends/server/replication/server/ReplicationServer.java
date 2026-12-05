@@ -150,6 +150,8 @@ public class ReplicationServer
    */
   private static final long FAILURE_WARN_INTERVAL_MINUTES = 5;
 
+  private static final long PEER_STOP_GRACE_NANOS = TimeUnit.SECONDS.toNanos(5);
+
   /**
    * Time, in milliseconds, the listen thread waits before accepting again after
    * {@link ServerSocket#accept()} failed.
@@ -1658,6 +1660,11 @@ public class ReplicationServer
     }
   }
 
+  boolean isShuttingDown()
+  {
+    return shutdown.get();
+  }
+
   /** Shutdown the Replication Server service and all its connections. */
   public void shutdown()
   {
@@ -1726,6 +1733,7 @@ public class ReplicationServer
       Thread.currentThread().interrupt();
     }
 
+    stopPeerSessions();
     for (ReplicationServerDomain domain : getReplicationServerDomains())
     {
       domain.shutdown();
@@ -1744,6 +1752,27 @@ public class ReplicationServer
 
     // Remove this instance from the global instance list
     allInstances.remove(this);
+  }
+
+  /** Starts all the final writes before waiting, with one deadline for every peer and domain. */
+  private void stopPeerSessions()
+  {
+    final long deadline = System.nanoTime() + PEER_STOP_GRACE_NANOS;
+    final List<ReplicationServerHandler> stopping = new ArrayList<>();
+    for (ReplicationServerDomain domain : getReplicationServerDomains())
+    {
+      for (ReplicationServerHandler handler : domain.getConnectedRSs().values())
+      {
+        if (handler.beginPeerShutdown())
+        {
+          stopping.add(handler);
+        }
+      }
+    }
+    for (ReplicationServerHandler handler : stopping)
+    {
+      handler.session.awaitShutdownExchange(deadline);
+    }
   }
 
   /** Waits for all domains within one direct-update forwarding budget. */

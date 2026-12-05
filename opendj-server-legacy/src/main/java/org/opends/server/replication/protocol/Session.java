@@ -28,6 +28,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
 import java.net.SocketException;
+import java.net.SocketTimeoutException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -90,10 +92,20 @@ public final class Session extends DirectoryThread implements Closeable
   private volatile boolean closeInitiated;
   /** A planned switch can leave the socket open for reads after its last write. */
   private volatile boolean closingForSwitch;
+  private volatile ShutdownExchange shutdownExchange;
+  /** A peer RS has sent its final frame. */
+  private volatile boolean peerStopReceived;
   /** Set under publishLock before the switch writes its final frames. */
   private volatile boolean switchWritesEnded;
   private volatile boolean socketCloseRequested;
   private Throwable sessionError;
+
+  private static final class ShutdownExchange
+  {
+    private final CompletableFuture<Void> finalWrite = new CompletableFuture<>();
+    private final CountDownLatch closed = new CountDownLatch(1);
+    private volatile boolean stopSent;
+  }
 
   /**
    * Publish guarded by publishLock: use a full lock here so that we can
@@ -226,17 +238,104 @@ public final class Session extends DirectoryThread implements Closeable
    */
   public boolean closeForSwitch(Executor sender)
   {
+    return beginStopExchange(sender, null);
+  }
+
+  /**
+   * Sends the final frames of an established RS session while its reader remains active.
+   *
+   * @param sender runs the final writes without blocking the reader or the shutdown thread
+   * @return whether the shutdown owns the exchange
+   */
+  public boolean closeForShutdown(Executor sender)
+  {
+    return beginStopExchange(sender, new ShutdownExchange());
+  }
+
+  private boolean beginStopExchange(Executor sender, ShutdownExchange exchange)
+  {
     synchronized (stateLock)
     {
-      if (closeInitiated)
+      if (closeInitiated || peerStopReceived)
       {
         return false;
       }
-      closingForSwitch = true;
+      closingForSwitch = exchange == null;
+      shutdownExchange = exchange;
       closeInitiated = true;
     }
-    sender.execute(() -> finishClose(true));
+    sender.execute(() -> {
+      try
+      {
+        finishClose(true);
+      }
+      finally
+      {
+        if (exchange != null)
+        {
+          exchange.finalWrite.complete(null);
+        }
+      }
+    });
     return true;
+  }
+
+  /** Returns whether the shutdown and reader own the teardown of this RS session. */
+  public boolean isClosingForShutdown()
+  {
+    return shutdownExchange != null;
+  }
+
+  /**
+   * Records the peer RS's final frame. During simultaneous shutdowns, the reader
+   * waits for the local final write before its teardown can close the socket.
+   */
+  public void replicationPeerStopped()
+  {
+    final ShutdownExchange exchange;
+    synchronized (stateLock)
+    {
+      peerStopReceived = true;
+      exchange = shutdownExchange;
+    }
+    if (exchange != null)
+    {
+      exchange.finalWrite.join();
+    }
+  }
+
+  /**
+   * Waits for the reader to close this session after the stop exchange and aborts
+   * a blocked read or write when the replication server's shared deadline expires.
+   *
+   * @param deadline absolute deadline in the clock of {@link System#nanoTime()}
+   */
+  public void awaitShutdownExchange(long deadline)
+  {
+    final ShutdownExchange exchange = shutdownExchange;
+    try
+    {
+      if (!exchange.closed.await(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS))
+      {
+        abort(new SocketTimeoutException("Timed out during replication shutdown"));
+      }
+    }
+    catch (InterruptedException e)
+    {
+      abort(new IOException("Interrupted during replication shutdown", e));
+      Thread.currentThread().interrupt();
+    }
+    if (!exchange.stopSent || !peerStopReceived)
+    {
+      final Throwable cause;
+      synchronized (stateLock)
+      {
+        cause = sessionError;
+      }
+      logger.warn(LocalizableMessage.raw(
+          "%s did not complete the StopMsg exchange during shutdown (sent: %s, received: %s): %s",
+          getName(), exchange.stopSent, peerStopReceived, cause == null ? "peer closed the session" : cause));
+    }
   }
 
   /** Returns whether ordinary publication has ended for a planned switch. */
@@ -262,7 +361,7 @@ public final class Session extends DirectoryThread implements Closeable
     final boolean closing;
     synchronized (stateLock)
     {
-      if (heartbeatExpired && closingForSwitch)
+      if (heartbeatExpired && (closingForSwitch || isClosingForShutdown()))
       {
         return false;
       }
@@ -274,15 +373,26 @@ public final class Session extends DirectoryThread implements Closeable
       closing = closeInitiated;
       closeInitiated = true;
     }
-    if (abort || closing && closingForSwitch)
+    if (abort || closing && (closingForSwitch || isClosingForShutdown()))
     {
-      StaticUtils.close(plainSocket, secureSocket);
+      closeSockets();
     }
     if (!closing)
     {
       finishClose(false);
     }
     return true;
+  }
+
+  private void closeSockets()
+  {
+    StaticUtils.close(plainSocket, secureSocket);
+    final ShutdownExchange exchange = shutdownExchange;
+    if (exchange != null)
+    {
+      exchange.finalWrite.complete(null);
+      exchange.closed.countDown();
+    }
   }
 
   private void finishClose(final boolean awaitReply)
@@ -347,7 +457,7 @@ public final class Session extends DirectoryThread implements Closeable
       {
         reportQueueNotSent(notSent, "the session had already failed: " + localSessionError);
       }
-      StaticUtils.close(plainSocket, secureSocket);
+      closeSockets();
       return;
     }
 
@@ -389,6 +499,11 @@ public final class Session extends DirectoryThread implements Closeable
           send(new StopMsg().getBytes(protocolVersion));
           if (awaitReply)
           {
+            final ShutdownExchange exchange = shutdownExchange;
+            if (exchange != null)
+            {
+              exchange.stopSent = true;
+            }
             return;
           }
         }
@@ -403,7 +518,7 @@ public final class Session extends DirectoryThread implements Closeable
       publishLock.unlock();
     }
 
-    StaticUtils.close(plainSocket, secureSocket);
+    closeSockets();
   }
 
   /**
@@ -663,7 +778,7 @@ public final class Session extends DirectoryThread implements Closeable
    */
   public boolean publish(final ReplicationMsg msg, final Runnable whenWritten) throws IOException
   {
-    if (refusedDuringSwitch(msg))
+    if (refusedDuringStopExchange(msg))
     {
       return false;
     }
@@ -821,7 +936,7 @@ public final class Session extends DirectoryThread implements Closeable
     }
     try
     {
-      if (publication != null && refusedDuringSwitch(publication))
+      if (publication != null && refusedDuringStopExchange(publication))
       {
         return false;
       }
@@ -847,11 +962,12 @@ public final class Session extends DirectoryThread implements Closeable
 
 
 
-  private boolean refusedDuringSwitch(ReplicationMsg msg)
+  private boolean refusedDuringStopExchange(ReplicationMsg msg)
   {
-    // The peer still reads replay acknowledgements and the shutdown announcement until StopMsg.
-    return closingForSwitch && (switchWritesEnded || socketCloseRequested
-        || !(msg instanceof AckMsg || msg instanceof ReplicaOfflineMsg));
+    // A switching DS may still send acknowledgements and its shutdown announcement.
+    return isClosingForShutdown() || peerStopReceived
+        || closingForSwitch && (switchWritesEnded || socketCloseRequested
+            || !(msg instanceof AckMsg || msg instanceof ReplicaOfflineMsg));
   }
 
   /**
@@ -868,7 +984,7 @@ public final class Session extends DirectoryThread implements Closeable
     boolean interrupted = false;
     try
     {
-      while (!refusedDuringSwitch(publication))
+      while (!refusedDuringStopExchange(publication))
       {
         try
         {

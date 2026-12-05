@@ -531,6 +531,12 @@ class MessageHandler extends MonitorProvider<MonitorProviderCfg>
             }
           } catch (InterruptedException e)
           {
+            // The shutdown monitor can interrupt a writer while the RS still needs it
+            // to forward accepted changes. The handler itself will deactivate it.
+            if (this instanceof ReplicationServerHandler && replicationServer.isShuttingDown() && activeConsumer)
+            {
+              continue;
+            }
             return null;
           }
           if (msgQueue.isEmpty() || !following)
