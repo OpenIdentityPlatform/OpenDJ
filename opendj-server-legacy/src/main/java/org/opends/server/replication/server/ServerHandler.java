@@ -404,6 +404,7 @@ public abstract class ServerHandler extends MessageHandler
       try
       {
         session.waitForStartup();
+        replicationServer.finishIncomingHandshake();
       }
       catch (InterruptedException e)
       {

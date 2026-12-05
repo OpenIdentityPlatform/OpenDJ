@@ -13,24 +13,32 @@
  *
  * Copyright 2008-2009 Sun Microsystems, Inc.
  * Portions Copyright 2011-2016 ForgeRock AS.
- * Portions Copyright 2026 3A Systems, LLC
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.replication.plugin;
 
+import static java.util.concurrent.TimeUnit.*;
+import static org.forgerock.opendj.ldap.ModificationType.REPLACE;
 import static org.opends.server.TestCaseUtils.*;
 import static org.testng.Assert.*;
 
 import java.io.IOException;
+import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeSet;
 
 import org.forgerock.i18n.LocalizableMessage;
 import org.forgerock.i18n.slf4j.LocalizedLogger;
+import org.forgerock.opendj.config.server.ConfigChangeResult;
 import org.forgerock.opendj.ldap.DN;
+import org.forgerock.opendj.ldap.ResultCode;
 import org.opends.server.TestCaseUtils;
 import org.opends.server.replication.ReplicationTestCase;
 import org.opends.server.replication.server.ReplServerFakeConfiguration;
 import org.opends.server.replication.server.ReplicationServer;
+import org.opends.server.replication.server.ReplicationServerDomain;
+import org.opends.server.replication.server.ReplicationServerHandler;
+import org.opends.server.util.TestTimer;
 import org.testng.annotations.Test;
 
 /**
@@ -44,6 +52,9 @@ public class GroupIdHandshakeTest extends ReplicationTestCase
   private static final int RS1_ID = 61;
   private static final int RS2_ID = 62;
   private static final int RS3_ID = 63;
+  private static final int CONNECTION_TIMEOUT_MS = 15_000;
+  private static final int FAILOVER_TIMEOUT_SECONDS = 65;
+  private static final int FAILOVER_THREAD_DUMP_SECONDS = 30;
   private int rs1Port = -1;
   private int rs2Port = -1;
   private int rs3Port = -1;
@@ -137,6 +148,66 @@ public class GroupIdHandshakeTest extends ReplicationTestCase
     }
 
     waitConnected(dsId, rsId, rsPort, rd, msg);
+  }
+
+  private void setConnectionTimeout(int timeoutMs)
+  {
+    assertEquals(connection.processModify(
+        modifyRequest(DN.valueOf(SYNCHRO_PLUGIN_DN), REPLACE, "ds-cfg-connection-timeout", timeoutMs + " ms"))
+        .getResultCode(), ResultCode.SUCCESS);
+    assertEquals(MultimasterReplication.getConnectionTimeoutMS(), timeoutMs);
+  }
+
+  private static void assertSuccessfulChange(ConfigChangeResult result)
+  {
+    assertEquals(result.getResultCode(), ResultCode.SUCCESS, result.toString());
+  }
+
+  private static void assertRs3GroupId(ReplicationServer observer, DN baseDn)
+  {
+    ReplicationServerDomain domain = observer.getReplicationServerDomain(baseDn);
+    assertNotNull(domain, "Missing replication domain on RS " + observer.getServerId());
+    ReplicationServerHandler rs3Handler = domain.getConnectedRSs().get(RS3_ID);
+    assertNotNull(rs3Handler, "RS3 is not connected to RS " + observer.getServerId());
+    assertEquals(rs3Handler.getGroupId(), 1, "Group ID of RS3 as seen by RS " + observer.getServerId());
+  }
+
+  private void waitForFailoverToRs3(DN baseDn) throws InterruptedException
+  {
+    ReplicationServerDomain rs3Domain = rs3.getReplicationServerDomain(baseDn);
+    assertNotNull(rs3Domain, "Missing replication domain on RS3");
+    long start = System.nanoTime();
+    long deadline = start + SECONDS.toNanos(FAILOVER_TIMEOUT_SECONDS);
+    long dumpAfter = start + SECONDS.toNanos(FAILOVER_THREAD_DUMP_SECONDS);
+    boolean dumped = false;
+    while (true)
+    {
+      long now = System.nanoTime();
+      Set<Integer> registered = Set.copyOf(rs3Domain.getConnectedDSs().keySet());
+      int ds1Port = rd1.getReplicationServer().getPort();
+      int ds2Port = rd2.getReplicationServer().getPort();
+      if (registered.contains(DS1_ID) && registered.contains(DS2_ID)
+          && rd1.isConnected() && rd2.isConnected() && ds1Port == rs3Port && ds2Port == rs3Port)
+      {
+        return;
+      }
+
+      if (now - deadline >= 0)
+      {
+        fail("DS1 and DS2 did not reconnect to RS3 with GID=1 after " + FAILOVER_TIMEOUT_SECONDS
+            + " seconds. RS3 registrations: " + registered + ", DS1 connection port: " + ds1Port
+            + ", DS2 connection port: " + ds2Port + ", expected port: " + rs3Port);
+      }
+      if (!dumped && now - dumpAfter >= 0)
+      {
+        dumped = true;
+        logger.warn(LocalizableMessage.raw("DS1 and DS2 are still failing over to RS3 after "
+            + FAILOVER_THREAD_DUMP_SECONDS + " seconds. RS3 registrations: " + registered
+            + ", DS1 connection port: " + ds1Port + ", DS2 connection port: " + ds2Port
+            + "\n" + generateThreadDump()));
+      }
+      NANOSECONDS.sleep(Math.min(deadline - System.nanoTime(), MILLISECONDS.toNanos(100)));
+    }
   }
 
   /** Find needed free TCP ports. */
@@ -356,8 +427,11 @@ public class GroupIdHandshakeTest extends ReplicationTestCase
 
     initTest();
 
+    int originalTimeout = MultimasterReplication.getConnectionTimeoutMS();
     try
     {
+      setConnectionTimeout(CONNECTION_TIMEOUT_MS);
+
       /**
        * Start RS1 with GID=1 and RS2 with GID=2
        */
@@ -428,9 +502,9 @@ public class GroupIdHandshakeTest extends ReplicationTestCase
       SortedSet<String> replServers = createRSListForTestCase(testCase);
       DN baseDn = DN.valueOf(TEST_ROOT_DN_STRING);
       DomainFakeCfg domainConfWithNewGid =  new DomainFakeCfg(baseDn, DS1_ID, replServers, 1);
-      rd1.applyConfigurationChange(domainConfWithNewGid);
+      assertSuccessfulChange(rd1.applyConfigurationChange(domainConfWithNewGid));
       domainConfWithNewGid = new DomainFakeCfg(baseDn, DS2_ID, replServers, 1);
-      rd2.applyConfigurationChange(domainConfWithNewGid);
+      assertSuccessfulChange(rd2.applyConfigurationChange(domainConfWithNewGid));
       checkConnection(DS1_ID, RS1_ID, "Change GID of DS1 to 1, it should reconnect to RS1 with GID=1");
       checkConnection(DS2_ID, RS1_ID, "Change GID of DS2 to 1, it should reconnect to RS1 with GID=1");
 
@@ -443,7 +517,12 @@ public class GroupIdHandshakeTest extends ReplicationTestCase
       String dir = "groupIdHandshakeTest" + RS3_ID + testCase + "Db";
       ReplServerFakeConfiguration rsConfWithNewGid =
           new ReplServerFakeConfiguration(rs3Port, dir, 0, RS3_ID, 0, 100, otherReplServers, 1, 1000, 5000);
-      rs3.applyConfigurationChange(rsConfWithNewGid);
+      assertSuccessfulChange(rs3.applyConfigurationChange(rsConfWithNewGid));
+      new TestTimer.Builder().maxSleep(30, SECONDS).sleepTimes(100, MILLISECONDS).toTimer()
+          .repeatUntilSuccess(() -> {
+            assertRs3GroupId(rs1, baseDn);
+            assertRs3GroupId(rs2, baseDn);
+          });
 
       /**
        * Change group id of RS1 to 3: DS1 and DS2 should reconnect to RS3
@@ -454,23 +533,29 @@ public class GroupIdHandshakeTest extends ReplicationTestCase
       dir = "groupIdHandshakeTest" + RS1_ID + testCase + "Db";
       rsConfWithNewGid =
           new ReplServerFakeConfiguration(rs1Port, dir, 0, RS1_ID, 0, 100, otherReplServers, 3, 1000, 5000);
-      rs1.applyConfigurationChange(rsConfWithNewGid);
-      checkConnection(DS1_ID, RS3_ID, "Change GID of RS3 to 1 and RS1 to 3, DS1 should reconnect to RS3 with GID=1");
-      checkConnection(DS2_ID, RS3_ID, "Change GID of RS3 to 1 and RS1 to 3, DS2 should reconnect to RS3 with GID=1");
+      assertSuccessfulChange(rs1.applyConfigurationChange(rsConfWithNewGid));
+      waitForFailoverToRs3(baseDn);
 
       /**
        * Change group id of DS1 and DS2 to 3 : they should reconnect to RS1
        */
       domainConfWithNewGid = new DomainFakeCfg(baseDn, DS1_ID, replServers, 3);
-      rd1.applyConfigurationChange(domainConfWithNewGid);
+      assertSuccessfulChange(rd1.applyConfigurationChange(domainConfWithNewGid));
       domainConfWithNewGid = new DomainFakeCfg(baseDn, DS2_ID, replServers, 3);
-      rd2.applyConfigurationChange(domainConfWithNewGid);
+      assertSuccessfulChange(rd2.applyConfigurationChange(domainConfWithNewGid));
       checkConnection(DS1_ID, RS1_ID, "Change GID of DS1 to 3, it should reconnect to RS1 with GID=3");
       checkConnection(DS2_ID, RS1_ID, "Change GID of DS2 to 3, it should reconnect to RS1 with GID=3");
     }
     finally
     {
-      endTest();
+      try
+      {
+        endTest();
+      }
+      finally
+      {
+        setConnectionTimeout(originalTimeout);
+      }
     }
   }
 }

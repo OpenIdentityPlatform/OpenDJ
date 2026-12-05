@@ -17,6 +17,7 @@ package org.opends.server.replication.server;
 
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.forgerock.opendj.ldap.ModificationType.REPLACE;
 import static org.opends.messages.ReplicationMessages.*;
 import static org.opends.server.TestCaseUtils.*;
@@ -26,10 +27,12 @@ import static org.opends.server.util.CollectionUtils.newTreeSet;
 import static org.opends.server.util.StaticUtils.*;
 
 import java.io.DataInputStream;
+import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -40,6 +43,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Predicate;
 
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
@@ -53,6 +57,8 @@ import org.opends.server.replication.common.RSInfo;
 import org.opends.server.replication.common.ServerState;
 import org.opends.server.replication.plugin.DummyReplicationDomain;
 import org.opends.server.replication.plugin.MultimasterReplication;
+import org.opends.server.replication.protocol.MonitorMsg;
+import org.opends.server.replication.protocol.MonitorRequestMsg;
 import org.opends.server.replication.protocol.ReplSessionSecurity;
 import org.opends.server.replication.protocol.ReplServerStartMsg;
 import org.opends.server.replication.protocol.ReplicationMsg;
@@ -103,9 +109,12 @@ public class ReplicationServerConnectFailureTest extends ReplicationTestCase
   /** How long a peer which is down, or which came back, is waited to be reported within. */
   private static final long REPORT_TIMEOUT_MS = 30000;
 
+  private static final int TOPOLOGY_TIMEOUT_MS = 10000;
   private static final int RS_ID = 8241;
   private static final int PEER_RS_ID = 8242;
   private static final String TRACE_TLS_FAILURES = "org.opends.server.replication.traceTlsFailures";
+  private static final DN REPLICATION_PROVIDER =
+      DN.valueOf("cn=Multimaster Synchronization,cn=Synchronization Providers,cn=config");
 
   @DataProvider
   public Object[][] abortedFirstFrames()
@@ -132,13 +141,18 @@ public class ReplicationServerConnectFailureTest extends ReplicationTestCase
         getReplSessionSecurity());
     try
     {
-      final List<String> records = errorLogRecordsOf(() -> {
+      final String firstFrameError = "category=SYNC severity=ERROR msgID=86 ";
+      final List<String> records = errorLogRecordsOf(live -> {
         abortFirstFrame(port, frame, reset);
-        // This succeeds only after the listener has disposed of the previous connection.
+        if (expectedErrors > 0)
+        {
+          waitForErrorLogRecord(live, firstFrameError, REPORT_TIMEOUT_MS);
+        }
         connect(broker, 0);
-        return null;
+        stop(broker);
+        rs.shutdown();
       });
-      assertThat(countRecordsOf(records, "category=SYNC severity=ERROR msgID=86 "))
+      assertThat(countRecordsOf(records, firstFrameError))
           .as("listener errors after receiving %s first-frame bytes, reset=%s", frame.length(), reset)
           .isEqualTo(expectedErrors);
     }
@@ -178,36 +192,41 @@ public class ReplicationServerConnectFailureTest extends ReplicationTestCase
         else
         {
           tls.shutdownOutput();
+          assertThat(tls.getInputStream().read()).isEqualTo(-1);
         }
       }
     }
   }
 
   @DataProvider
-  public Object[][] generationDuringPeerStart()
+  public Object[][] delayedPeerReply()
   {
-    return new Object[][] { { false }, { true } };
+    return new Object[][] { { false, false }, { false, true }, { true, false }, { true, true } };
   }
 
-  @Test(dataProvider = "generationDuringPeerStart")
-  public void aSlowPeerStartReplyDoesNotDelayAnotherDirectoryServer(boolean generationChanges) throws Exception
+  @Test(dataProvider = "delayedPeerReply")
+  public void aSlowPeerReplyDoesNotDelayAnotherDirectoryServer(boolean delayTopology, boolean generationChanges)
+      throws Exception
   {
     TestCaseUtils.startServer();
     final DN baseDN = DN.valueOf(TEST_ROOT_DN_STRING);
-    final DN provider = DN.valueOf("cn=Multimaster Synchronization,cn=Synchronization Providers,cn=config");
+    final DN provider = REPLICATION_PROVIDER;
     final int originalTimeout = MultimasterReplication.getConnectionTimeoutMS();
-    final int[] ports = TestCaseUtils.findFreePorts(2);
+    final int[] ports = TestCaseUtils.findFreePorts(3);
     final int dsId = 8243;
     final int nextDsId = 8244;
+    final int observerRsId = 8245;
+    final boolean expectTopologyRefresh = delayTopology && !generationChanges;
     final String db = "replicationServerSlowStartReplyDb";
     final HostPort peerAddress = HostPort.valueOf("127.0.0.1:" + ports[1]);
-    final CountDownLatch startReceived = new CountDownLatch(1);
+    final CountDownLatch replyPending = new CountDownLatch(1);
     final CountDownLatch sendReply = new CountDownLatch(1);
-    final CountDownLatch finishPeer = new CountDownLatch(1);
+    final CountDownLatch checkPeerAndClose = new CountDownLatch(1);
     final ExecutorService clients = Executors.newFixedThreadPool(2);
     ReplicationServer rs = null;
     ReplicationBroker current = null;
     ReplicationBroker next = null;
+    Session observer = null;
     try (ServerSocket listener = bindPeerPort(ports[1]))
     {
       setConnectionTimeout(provider, SOCKET_TIMEOUT_MS);
@@ -226,6 +245,13 @@ public class ReplicationServerConnectFailureTest extends ReplicationTestCase
       final long advertisedGeneration = domain.getGenerationId();
       assertThat(advertisedGeneration).isEqualTo(EMPTY_DN_GENID);
 
+      if (expectTopologyRefresh)
+      {
+        final HostPort observerAddress = HostPort.valueOf("127.0.0.1:" + ports[2]);
+        observer = registerPeerFrom(security, ports[0], observerAddress, baseDN, observerRsId);
+        registration.repeatUntilSuccess(() -> assertThat(domain.getConnectedRSs()).containsKey(observerRsId));
+      }
+
       final Future<?> peer = clients.submit(() -> {
         try (Socket socket = listener.accept();
              Session session = security.createServerSession(socket, SOCKET_TIMEOUT_MS))
@@ -233,20 +259,38 @@ public class ReplicationServerConnectFailureTest extends ReplicationTestCase
           final ReplicationMsg start = session.receive();
           assertThat(start).isInstanceOf(ReplServerStartMsg.class);
           assertThat(((ReplServerStartMsg) start).getGenerationId()).isEqualTo(advertisedGeneration);
-          startReceived.countDown();
-          assertThat(sendReply.await(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS)).isTrue();
+          if (!delayTopology)
+          {
+            replyPending.countDown();
+            assertThat(sendReply.await(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS)).isTrue();
+          }
           session.publish(peerStartMsg(peerAddress, baseDN));
           stopEncryptionWith(session, start);
+          if (!generationChanges || delayTopology)
+          {
+            final ReplicationMsg initialTopology = session.receive();
+            assertThat(initialTopology).isInstanceOf(TopologyMsg.class);
+            if (delayTopology)
+            {
+              assertThat(((TopologyMsg) initialTopology).getReplicaInfos()).containsKey(dsId).doesNotContainKey(nextDsId);
+              replyPending.countDown();
+              assertThat(sendReply.await(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS)).isTrue();
+            }
+            final RSInfo info = new RSInfo(PEER_RS_ID, peerAddress.toString(), -1, (byte) 1, 1);
+            session.publish(new TopologyMsg(Collections.<DSInfo>emptyList(), newArrayList(info)));
+          }
           if (generationChanges)
           {
             assertThat(session.receive()).isInstanceOf(StopMsg.class);
           }
           else
           {
-            assertThat(session.receive()).isInstanceOf(TopologyMsg.class);
-            final RSInfo info = new RSInfo(PEER_RS_ID, peerAddress.toString(), -1, (byte) 1, 1);
-            session.publish(new TopologyMsg(Collections.<DSInfo>emptyList(), newArrayList(info)));
-            assertThat(finishPeer.await(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS)).isTrue();
+            assertThat(checkPeerAndClose.await(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS)).isTrue();
+            if (expectTopologyRefresh)
+            {
+              awaitPeerMessage(session, msg -> msg instanceof TopologyMsg
+                  && ((TopologyMsg) msg).getReplicaInfos().containsKey(nextDsId), "the post-handshake DS join");
+            }
           }
         }
         return null;
@@ -254,8 +298,8 @@ public class ReplicationServerConnectFailureTest extends ReplicationTestCase
       assertThat(rs.applyConfigurationChange(new ReplServerFakeConfiguration(
           ports[0], db, 0, RS_ID, 0, 100, newTreeSet(peerAddress.toString()))).getResultCode())
           .isEqualTo(ResultCode.SUCCESS);
-      assertThat(startReceived.await(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS))
-          .as("the background RS connector has sent its start message").isTrue();
+      assertThat(replyPending.await(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS))
+          .as("the background RS connector is waiting for the peer reply").isTrue();
 
       next = new ReplicationBroker(new DummyReplicationDomain(EMPTY_DN_GENID), new ServerState(),
           newFakeCfg(baseDN, nextDsId, ports[0]), security);
@@ -266,10 +310,17 @@ public class ReplicationServerConnectFailureTest extends ReplicationTestCase
       }
       catch (TimeoutException e)
       {
-        throw new AssertionError("the DS handshake waited for the peer RS start reply", e);
+        throw new AssertionError("the DS handshake waited for the peer RS reply (topology=" + delayTopology + ")", e);
       }
       assertThat(next.isConnected()).isTrue();
       registration.repeatUntilSuccess(() -> assertThat(domain.getConnectedDSs()).containsKeys(dsId, nextDsId));
+
+      if (observer != null)
+      {
+        awaitPeerMessage(observer, msg -> msg instanceof TopologyMsg
+            && ((TopologyMsg) msg).getReplicaInfos().containsKey(nextDsId), "the ordinary DS join broadcast");
+        awaitStatusAnalyzerAfterJoin(next.getSession(), nextDsId);
+      }
 
       if (generationChanges)
       {
@@ -282,24 +333,30 @@ public class ReplicationServerConnectFailureTest extends ReplicationTestCase
       }
       else
       {
-        try (Socket socket = new Socket("127.0.0.1", ports[0]);
-             Session crossed = security.createClientSession(socket, SOCKET_TIMEOUT_MS))
+        if (!delayTopology)
         {
-          crossed.publish(peerStartMsg(peerAddress, baseDN));
-          assertThat(crossed.receive()).as("the incoming RS connection should give way to the outgoing one")
-              .isInstanceOf(StopMsg.class);
+          try (Socket socket = new Socket("127.0.0.1", ports[0]);
+               Session crossed = security.createClientSession(socket, SOCKET_TIMEOUT_MS))
+          {
+            crossed.publish(peerStartMsg(peerAddress, baseDN));
+            assertThat(crossed.receive()).as("the incoming RS connection should give way to the outgoing one")
+                .isInstanceOf(StopMsg.class);
+          }
         }
         sendReply.countDown();
         waitForRegistrationUnder(rs, baseDN, peerAddress, SOCKET_TIMEOUT_MS);
         assertThat(domain.getGenerationId()).isEqualTo(advertisedGeneration);
+        checkPeerAndClose.countDown();
+        peer.get(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS);
       }
     }
     finally
     {
       sendReply.countDown();
-      finishPeer.countDown();
+      checkPeerAndClose.countDown();
       try
       {
+        close(observer);
         stop(next, current);
         remove(rs);
       }
@@ -307,6 +364,285 @@ public class ReplicationServerConnectFailureTest extends ReplicationTestCase
       {
         clients.shutdownNow();
         setConnectionTimeout(provider, originalTimeout);
+      }
+    }
+  }
+
+  @Test
+  public void aPendingFirstMessageDoesNotDelayAnotherDirectoryServer() throws Exception
+  {
+    TestCaseUtils.startServer();
+    final int originalTimeout = MultimasterReplication.getConnectionTimeoutMS();
+    try
+    {
+      setConnectionTimeout(REPLICATION_PROVIDER, SOCKET_TIMEOUT_MS);
+      checkPendingFirstMessage();
+    }
+    finally
+    {
+      setConnectionTimeout(REPLICATION_PROVIDER, originalTimeout);
+    }
+  }
+
+  private void checkPendingFirstMessage() throws Exception
+  {
+    final DN baseDN = DN.valueOf(TEST_ROOT_DN_STRING);
+    final int port = TestCaseUtils.findFreePort();
+    final ReplSessionSecurity security = getReplSessionSecurity();
+    final ReplicationServer rs = new ReplicationServer(new ReplServerFakeConfiguration(
+        port, "replicationServerPendingFirstMessageDb", 0, RS_ID, 0, 100, newTreeSet()));
+    final int dsId = 8244;
+    final ReplicationBroker ds = new ReplicationBroker(new DummyReplicationDomain(EMPTY_DN_GENID),
+        new ServerState(), newFakeCfg(baseDN, dsId, port), security);
+    final ExecutorService client = Executors.newSingleThreadExecutor();
+    try (Socket socket = new Socket("127.0.0.1", port);
+         Session pending = security.createClientSession(socket, SOCKET_TIMEOUT_MS))
+    {
+      awaitDirectoryServer(ds, client, rs, baseDN, dsId, "the first message of another connection");
+
+      rs.shutdown();
+      pending.setSoTimeout(2000);
+      assertThatThrownBy(pending::receive).isInstanceOf(IOException.class)
+          .isNotInstanceOf(SocketTimeoutException.class);
+    }
+    finally
+    {
+      stop(ds);
+      remove(rs);
+      client.shutdownNow();
+    }
+  }
+
+  @Test
+  public void anIncomingPeerWaitingToSendTopologyDoesNotDelayAnotherDirectoryServer() throws Exception
+  {
+    TestCaseUtils.startServer();
+    final DN baseDN = DN.valueOf(TEST_ROOT_DN_STRING);
+    final int[] ports = TestCaseUtils.findFreePorts(2);
+    final HostPort peerAddress = HostPort.valueOf("127.0.0.1:" + ports[1]);
+    final ReplicationServer rs = new ReplicationServer(new ReplServerFakeConfiguration(
+        ports[0], "replicationServerIncomingTopologyDb", 0, RS_ID, 0, 100, newTreeSet()));
+    final ReplSessionSecurity security = getReplSessionSecurity();
+    final int dsId = 8244;
+    final ReplicationBroker ds = new ReplicationBroker(new DummyReplicationDomain(EMPTY_DN_GENID),
+        new ServerState(), newFakeCfg(baseDN, dsId, ports[0]), security);
+    final int originalTimeout = MultimasterReplication.getConnectionTimeoutMS();
+    final ExecutorService client = Executors.newSingleThreadExecutor();
+    try
+    {
+      setConnectionTimeout(REPLICATION_PROVIDER, SOCKET_TIMEOUT_MS);
+      rs.getReplicationServerDomain(baseDN, true).changeGenerationId(EMPTY_DN_GENID);
+      try (Socket socket = new Socket("127.0.0.1", ports[0]);
+           Session peer = security.createClientSession(socket, SOCKET_TIMEOUT_MS))
+      {
+        peer.publish(peerStartMsg(peerAddress, baseDN));
+        assertThat(peer.receive()).isInstanceOf(ReplServerStartMsg.class);
+        peer.stopEncryption();
+
+        awaitDirectoryServer(ds, client, rs, baseDN, dsId, "the incoming RS topology");
+
+        final RSInfo info = new RSInfo(PEER_RS_ID, peerAddress.toString(), -1, (byte) 1, 1);
+        peer.publish(new TopologyMsg(Collections.<DSInfo>emptyList(), newArrayList(info)));
+        assertThat(peer.receive()).isInstanceOf(TopologyMsg.class);
+        waitForRegistrationUnder(rs, baseDN, peerAddress, SOCKET_TIMEOUT_MS);
+      }
+    }
+    finally
+    {
+      try
+      {
+        stop(ds);
+        remove(rs);
+      }
+      finally
+      {
+        client.shutdownNow();
+        setConnectionTimeout(REPLICATION_PROVIDER, originalTimeout);
+      }
+    }
+  }
+
+  @Test
+  public void anIncomingPeerGetsFreshTopologyAfterAGroupChange() throws Exception
+  {
+    TestCaseUtils.startServer();
+    final DN baseDN = DN.valueOf(TEST_ROOT_DN_STRING);
+    final int[] ports = TestCaseUtils.findFreePorts(2);
+    final int dsId = 8244;
+    final int newGroupId = 2;
+    final String db = "replicationServerGroupChangeTopologyDb";
+    final HostPort peerAddress = HostPort.valueOf("127.0.0.1:" + ports[1]);
+    final ReplSessionSecurity security = getReplSessionSecurity();
+    final ReplicationServer rs = new ReplicationServer(new ReplServerFakeConfiguration(
+        ports[0], db, 0, RS_ID, 0, 100, newTreeSet()));
+    final ReplicationBroker ds = new ReplicationBroker(new DummyReplicationDomain(EMPTY_DN_GENID), new ServerState(),
+        newFakeCfg(baseDN, dsId, ports[0]), security);
+    final int originalTimeout = MultimasterReplication.getConnectionTimeoutMS();
+    final ExecutorService configurationExecutor = Executors.newSingleThreadExecutor();
+    final CountDownLatch configurationPublished = new CountDownLatch(1);
+    final CountDownLatch disconnectOldGroup = new CountDownLatch(1);
+    try
+    {
+      setConnectionTimeout(REPLICATION_PROVIDER, SOCKET_TIMEOUT_MS);
+      final ReplicationServerDomain domain = rs.getReplicationServerDomain(baseDN, true);
+      domain.initGenerationID(EMPTY_DN_GENID);
+      ds.start();
+      assertThat(ds.isConnected()).isTrue();
+      new TestTimer.Builder().maxSleep(5, TimeUnit.SECONDS).sleepTimes(50, TimeUnit.MILLISECONDS).toTimer()
+          .repeatUntilSuccess(() -> assertThat(domain.getConnectedDSs()).containsKey(dsId));
+      awaitStatusAnalyzerAfterJoin(ds.getSession(), dsId);
+
+      try (Socket socket = new Socket("127.0.0.1", ports[0]);
+           Session peer = security.createClientSession(socket, SOCKET_TIMEOUT_MS))
+      {
+        final Future<ResultCode> update = configurationExecutor.submit(() -> {
+          final Thread configurationThread = Thread.currentThread();
+          final ReplServerFakeConfiguration configuration = new ReplServerFakeConfiguration(
+              ports[0], db, 0, RS_ID, 0, 100, newTreeSet(), newGroupId, 2000, 5000)
+          {
+            @Override
+            public int getGroupId()
+            {
+              if (Thread.currentThread() == configurationThread)
+              {
+                // applyConfigurationChange has published this configuration and is about to disconnect the old group.
+                configurationPublished.countDown();
+                try
+                {
+                  assertThat(disconnectOldGroup.await(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS)).isTrue();
+                }
+                catch (InterruptedException e)
+                {
+                  Thread.currentThread().interrupt();
+                  throw new AssertionError(e);
+                }
+              }
+              return super.getGroupId();
+            }
+          };
+          return rs.applyConfigurationChange(configuration).getResultCode();
+        });
+        assertThat(configurationPublished.await(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS)).isTrue();
+        peer.publish(peerStartMsg(peerAddress, baseDN));
+        final ReplicationMsg start = peer.receive();
+        assertThat(start).isInstanceOf(ReplServerStartMsg.class);
+        assertThat(((ReplServerStartMsg) start).getGroupId()).isEqualTo((byte) newGroupId);
+        peer.stopEncryption();
+
+        // The start reply was sent while the old DS was connected. Finish teardown before replying with topology.
+        disconnectOldGroup.countDown();
+        assertThat(update.get(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS)).isEqualTo(ResultCode.SUCCESS);
+        assertThat(domain.getConnectedDSs()).doesNotContainKey(dsId);
+        assertThat(domain.getGenerationId()).isEqualTo(EMPTY_DN_GENID);
+
+        final RSInfo info = new RSInfo(PEER_RS_ID, peerAddress.toString(), -1, (byte) 1, 1);
+        peer.publish(new TopologyMsg(Collections.<DSInfo>emptyList(), newArrayList(info)));
+        awaitPeerMessage(peer, msg -> msg instanceof TopologyMsg
+            && !((TopologyMsg) msg).getReplicaInfos().containsKey(dsId), "topology without the disconnected DS");
+        waitForRegistrationUnder(rs, baseDN, peerAddress, SOCKET_TIMEOUT_MS);
+      }
+    }
+    finally
+    {
+      disconnectOldGroup.countDown();
+      configurationExecutor.shutdownNow();
+      try
+      {
+        stop(ds);
+        remove(rs);
+      }
+      finally
+      {
+        setConnectionTimeout(REPLICATION_PROVIDER, originalTimeout);
+      }
+    }
+  }
+
+  private static void awaitStatusAnalyzerAfterJoin(Session ds, int dsId) throws Exception
+  {
+    // The server starts reading this session after it queues the join. The status analyzer
+    // sends the queued topology before it answers this monitor request.
+    ds.publish(new MonitorRequestMsg(dsId, RS_ID));
+    awaitPeerMessage(ds, msg -> msg instanceof MonitorMsg && ((MonitorMsg) msg).getDestination() == dsId,
+        "the monitor reply after the DS join");
+  }
+
+  private static void awaitPeerMessage(Session peer, Predicate<ReplicationMsg> matches, String description)
+      throws Exception
+  {
+    final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TOPOLOGY_TIMEOUT_MS);
+    long remaining;
+    while ((remaining = deadline - System.nanoTime()) > 0)
+    {
+      peer.setSoTimeout((int) Math.max(1, TimeUnit.NANOSECONDS.toMillis(remaining)));
+      try
+      {
+        if (matches.test(peer.receive()))
+        {
+          return;
+        }
+      }
+      catch (SocketTimeoutException e)
+      {
+        throw new AssertionError("Peer did not receive " + description, e);
+      }
+    }
+    throw new AssertionError("Peer did not receive " + description);
+  }
+
+  private void awaitDirectoryServer(ReplicationBroker ds, ExecutorService client, ReplicationServer rs,
+      DN baseDN, int dsId, String heldReply) throws Exception
+  {
+    final Future<?> directoryServer = client.submit(ds::start);
+    try
+    {
+      directoryServer.get(8, TimeUnit.SECONDS);
+    }
+    catch (TimeoutException e)
+    {
+      throw new AssertionError("the DS handshake waited for " + heldReply, e);
+    }
+    assertThat(ds.isConnected()).isTrue();
+    new TestTimer.Builder().maxSleep(5, TimeUnit.SECONDS).sleepTimes(50, TimeUnit.MILLISECONDS).toTimer()
+        .repeatUntilSuccess(() -> assertThat(rs.getReplicationServerDomain(baseDN).getConnectedDSs()).containsKey(dsId));
+  }
+
+  @Test
+  public void outgoingHandshakeStopsIfThePeerIsRemovedDuringTls() throws Exception
+  {
+    TestCaseUtils.startServer();
+    final DN baseDN = DN.valueOf(TEST_ROOT_DN_STRING);
+    final int[] ports = TestCaseUtils.findFreePorts(2);
+    final HostPort peerAddress = HostPort.valueOf("127.0.0.1:" + ports[1]);
+    final String db = "replicationServerPeerRemovedDuringTlsDb";
+    try (ServerSocket listener = bindPeerPort(ports[1]))
+    {
+      listener.setSoTimeout(SOCKET_TIMEOUT_MS);
+      final ReplicationServer rs = new ReplicationServer(new ReplServerFakeConfiguration(
+          ports[0], db, 0, RS_ID, 0, 100, newTreeSet(peerAddress.toString())));
+      try
+      {
+        final List<String> records = errorLogRecordsOf(() -> {
+          rs.getReplicationServerDomain(baseDN, true);
+          try (Socket socket = listener.accept())
+          {
+            // The configured peer has been selected and dialled. Do not finish TLS until it is removed.
+            assertThat(rs.applyConfigurationChange(new ReplServerFakeConfiguration(
+                ports[0], db, 0, RS_ID, 0, 100, newTreeSet())).getResultCode()).isEqualTo(ResultCode.SUCCESS);
+            try (Session session = getReplSessionSecurity().createServerSession(socket, SOCKET_TIMEOUT_MS))
+            {
+              assertThat(session.receive()).isInstanceOf(StopMsg.class);
+            }
+          }
+          rs.waitConnections();
+          return null;
+        });
+        assertThat(rs.getReplicationServerDomain(baseDN).getConnectedRSs()).doesNotContainKey(PEER_RS_ID);
+        assertThat(countRecordsOf(records, connectErrorPrefix(peerAddress, baseDN))).isZero();
+      }
+      finally
+      {
+        remove(rs);
       }
     }
   }
@@ -736,7 +1072,7 @@ public class ReplicationServerConnectFailureTest extends ReplicationTestCase
          * thread offers included, runs into that registration: an attempt which got in
          * before it would abort on the handshake instead, which is the other test.
          */
-        inbound[0] = registerPeerFrom(security, ports[0], registeredAs, baseDN);
+        inbound[0] = registerPeerFrom(security, ports[0], registeredAs, baseDN, PEER_RS_ID);
         /*
          * Waited for rather than assumed: the server registers the handler after it has
          * sent the topology message the handshake above reads, so the registration lands
@@ -829,10 +1165,12 @@ public class ReplicationServerConnectFailureTest extends ReplicationTestCase
    *          under, whatever address it dialled from.
    * @param baseDN
    *          The base DN of the domain to register with.
+   * @param serverId
+   *          The id announced by the peer.
    * @return The session the registration hangs on, closed by the caller.
    */
-  private Session registerPeerFrom(ReplSessionSecurity security, int port, HostPort registeredAs, DN baseDN)
-      throws Exception
+  private Session registerPeerFrom(ReplSessionSecurity security, int port, HostPort registeredAs, DN baseDN,
+      int serverId) throws Exception
   {
     final Socket socket = new Socket();
     Session session = null;
@@ -841,7 +1179,7 @@ public class ReplicationServerConnectFailureTest extends ReplicationTestCase
       socket.setTcpNoDelay(true);
       socket.connect(new InetSocketAddress("127.0.0.1", port), SOCKET_TIMEOUT_MS);
       session = security.createClientSession(socket, SOCKET_TIMEOUT_MS);
-      session.publish(peerStartMsg(registeredAs, baseDN));
+      session.publish(peerStartMsg(registeredAs, baseDN, serverId));
       session.receive();
       // The initiator of a session decides whether it is encrypted, and the start message
       // above asked for it not to be: both ends leave the SSL session together, right after
@@ -854,7 +1192,7 @@ public class ReplicationServerConnectFailureTest extends ReplicationTestCase
        * an empty one ends the handshake on an IndexOutOfBoundsException instead, which is
        * an abort like any other and would leave the peer unregistered.
        */
-      final RSInfo peerInfo = new RSInfo(PEER_RS_ID, registeredAs.toString(), -1, (byte) 1, 1);
+      final RSInfo peerInfo = new RSInfo(serverId, registeredAs.toString(), -1, (byte) 1, 1);
       session.publish(new TopologyMsg(Collections.<DSInfo> emptyList(), newArrayList(peerInfo)));
       session.receive();
       return session;
@@ -954,7 +1292,12 @@ public class ReplicationServerConnectFailureTest extends ReplicationTestCase
    */
   private ReplServerStartMsg peerStartMsg(HostPort address, DN baseDN)
   {
-    return new ReplServerStartMsg(PEER_RS_ID, address.toString(), baseDN, 100,
+    return peerStartMsg(address, baseDN, PEER_RS_ID);
+  }
+
+  private ReplServerStartMsg peerStartMsg(HostPort address, DN baseDN, int serverId)
+  {
+    return new ReplServerStartMsg(serverId, address.toString(), baseDN, 100,
         new ServerState(), -1, false, (byte) 1, 5000);
   }
 

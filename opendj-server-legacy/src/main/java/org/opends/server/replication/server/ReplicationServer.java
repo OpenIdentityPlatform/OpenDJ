@@ -37,9 +37,12 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -59,6 +62,7 @@ import org.forgerock.opendj.ldap.schema.Schema;
 import org.forgerock.opendj.server.config.meta.VirtualAttributeCfgDefn.ConflictBehavior;
 import org.forgerock.opendj.server.config.server.ReplicationServerCfg;
 import org.forgerock.opendj.server.config.server.UserDefinedVirtualAttributeCfg;
+import org.opends.server.api.DirectoryThread;
 import org.opends.server.api.VirtualAttributeProvider;
 import org.opends.server.backends.ChangelogBackend;
 import org.opends.server.core.BackendConfigManager;
@@ -98,7 +102,8 @@ import org.opends.server.util.FailureLogThrottle;
 public class ReplicationServer
   implements ConfigurationChangeListener<ReplicationServerCfg>
 {
-  private String serverURL;
+  private volatile String serverURL;
+  private final Object portConfigurationLock = new Object();
 
   /**
    * Number of attempts to bind the listen port before giving up. The port may be held for a
@@ -117,7 +122,7 @@ public class ReplicationServer
   private Thread connectThread;
 
   /** The current configuration of this replication server. */
-  private ReplicationServerCfg config;
+  private volatile ReplicationServerCfg config;
   private final DSRSShutdownSync dsrsShutdownSync;
 
   /** This table is used to store the list of dn for which we are currently handling servers. */
@@ -138,6 +143,21 @@ public class ReplicationServer
 
   private final AtomicBoolean shutdown = new AtomicBoolean();
   private final ReplSessionSecurity replSessionSecurity;
+
+  private static final int INCOMING_HANDSHAKE_THREADS = 4;
+  private static final int INCOMING_HANDSHAKE_QUEUE_SIZE = 32;
+
+  /** Sockets the executor owns, including sockets still waiting in its queue. */
+  private final Set<Socket> pendingHandshakeSockets = new HashSet<>();
+  /** Identifies the accepted socket when a worker transfers it to the session. */
+  private final ThreadLocal<Socket> incomingHandshakeSocket = new ThreadLocal<>();
+  private final ThreadPoolExecutor incomingHandshakeExecutor = new ThreadPoolExecutor(
+      INCOMING_HANDSHAKE_THREADS, INCOMING_HANDSHAKE_THREADS, 0, TimeUnit.MILLISECONDS,
+      new ArrayBlockingQueue<>(INCOMING_HANDSHAKE_QUEUE_SIZE), task -> {
+        final Thread worker = new DirectoryThread(task, "Replication server RS(" + getServerId() + ") handshake worker");
+        worker.setDaemon(true);
+        return worker;
+      });
 
   private static final LocalizedLogger logger = LocalizedLogger.getLoggerForThisClass();
 
@@ -186,15 +206,6 @@ public class ReplicationServer
    * short.
    */
   static final AtomicInteger listenPortBindFailures = new AtomicInteger();
-
-  /**
-   * Number of listen port changes whose wait for the previous listen thread was interrupted.
-   * <p>
-   * This is required for unit testing: a wait which is interrupted and a wait which is over
-   * before it starts leave this replication server in the same state, so nothing else tells
-   * a test that it exercised the interruption instead of passing over it.
-   */
-  static final AtomicInteger interruptedListenThreadStops = new AtomicInteger();
 
   /** Monitors for synchronizing domain creation with the connect thread. */
   private final Object domainTicketLock = new Object();
@@ -283,8 +294,13 @@ public class ReplicationServer
 
   private Set<HostPort> getConfiguredRSAddresses()
   {
+    return getConfiguredRSAddresses(config);
+  }
+
+  private static Set<HostPort> getConfiguredRSAddresses(ReplicationServerCfg configuration)
+  {
     final Set<HostPort> results = new HashSet<>();
-    for (String serverAddress : this.config.getReplicationServer())
+    for (String serverAddress : configuration.getReplicationServer())
     {
       results.add(HostPort.valueOf(serverAddress));
     }
@@ -351,8 +367,8 @@ public class ReplicationServer
 
     /*
      * Bound how often a failure of accept() on this socket, and a connection accepted on it
-     * which cannot be turned into a session, are warned about. Both are confined to this
-     * thread for the same reason the clock above is: a listen port change runs a second
+     * which cannot be turned into a session, are warned about. Use separate throttles per
+     * listening socket: a listen port change runs a second
      * listen thread -- switchListenPort() starts it before it stops this one -- and a five
      * minute window opened on the port which was left would otherwise suppress the first
      * failure on the port which replaced it, silence right after the administrator changed
@@ -365,116 +381,185 @@ public class ReplicationServer
 
     while (!shutdown.get() && !socket.isClosed())
     {
-      // Wait on the replicationServer port.
-      // Read incoming messages and create LDAP or ReplicationServer listener
-      // and Publisher.
-      Session session = null;
+      final Socket accepted;
       try
       {
-        final Socket newSocket;
-        try
-        {
-          newSocket = socket.accept();
-        }
-        catch (Exception e)
-        {
-          final boolean repeated =
-              System.nanoTime() - handledAcceptFailureNanos < ACCEPT_FAILURE_BACKOFF_NANOS;
-          handleAcceptFailure(acceptFailures, socket, e, repeated);
-          handledAcceptFailureNanos = System.nanoTime();
-          continue;
-        }
-        // A connection served is not a spin: the failures before it stop pacing the loop,
-        // and a failure alternating with a connection is therefore never waited on.
-        handledAcceptFailureNanos = System.nanoTime() - ACCEPT_FAILURE_BACKOFF_NANOS;
+        accepted = socket.accept();
+      }
+      catch (Exception e)
+      {
+        final boolean repeated = System.nanoTime() - handledAcceptFailureNanos < ACCEPT_FAILURE_BACKOFF_NANOS;
+        handleAcceptFailure(acceptFailures, socket, e, repeated);
+        handledAcceptFailureNanos = System.nanoTime();
+        continue;
+      }
+      handledAcceptFailureNanos = System.nanoTime() - ACCEPT_FAILURE_BACKOFF_NANOS;
+      if (!submitIncomingHandshake(accepted, sessionSetupFailures))
+      {
+        close(accepted);
+      }
+    }
+  }
 
-        try
-        {
-          newSocket.setTcpNoDelay(true);
-          newSocket.setKeepAlive(true);
-          int timeoutMS = MultimasterReplication.getConnectionTimeoutMS();
-          session = replSessionSecurity.createServerSession(newSocket, timeoutMS);
-          if (session == null) // Error, go back to accept
-          {
-            continue;
-          }
-        }
-        catch (Exception e)
-        {
-          logSessionSetupFailure(sessionSetupFailures, newSocket, e);
-          // createServerSession() closes the socket itself when it does not return a
-          // session, so this closes the one whose options could not be set, and closes a
-          // second time, harmlessly, the one it already released. Through the helper: a
-          // close which throws here would escape this catch into the one of the loop,
-          // which reports it as a failure to listen, without a throttle.
-          close(newSocket);
-          continue;
-        }
+  private boolean submitIncomingHandshake(Socket socket, FailureLogThrottle setupFailures)
+  {
+    synchronized (pendingHandshakeSockets)
+    {
+      if (shutdown.get())
+      {
+        return false;
+      }
+      pendingHandshakeSockets.add(socket);
+      try
+      {
+        incomingHandshakeExecutor.execute(() -> handleIncomingHandshake(socket, setupFailures));
+        return true;
+      }
+      catch (RejectedExecutionException e)
+      {
+        pendingHandshakeSockets.remove(socket);
+        return false;
+      }
+    }
+  }
 
-        final ReplicationMsg msg;
-        try
+  private void handleIncomingHandshake(Socket socket, FailureLogThrottle setupFailures)
+  {
+    incomingHandshakeSocket.set(socket);
+    Session session = null;
+    try
+    {
+      try
+      {
+        socket.setTcpNoDelay(true);
+        socket.setKeepAlive(true);
+        session = replSessionSecurity.createServerSession(socket, MultimasterReplication.getConnectionTimeoutMS());
+        if (session == null)
         {
-          msg = session.receiveFirstMessage();
-        }
-        catch (EarlyPeerDisconnectException e)
-        {
-          // A discovery probe may be cancelled after TLS but before sending ServerStartMsg.
-          if (logger.isDebugEnabled())
-          {
-            logger.debug(LocalizableMessage.raw("Replication connection from %s closed before the first message: %s",
-                session.getReadableRemoteAddress(), e.getMessage()));
-          }
-          close(session);
-          continue;
-        }
-
-        final int queueSize = this.config.getQueueSize();
-        final int rcvWindow = this.config.getWindowSize();
-        if (msg instanceof ServerStartMsg)
-        {
-          DataServerHandler dsHandler = new DataServerHandler(
-              session, queueSize, this, rcvWindow);
-          dsHandler.startFromRemoteDS((ServerStartMsg) msg);
-        }
-        else if (msg instanceof ReplServerStartMsg)
-        {
-          ReplicationServerHandler rsHandler = new ReplicationServerHandler(
-              session, queueSize, this, rcvWindow);
-          rsHandler.startFromRemoteRS((ReplServerStartMsg) msg);
-        }
-        else
-        {
-          // We did not recognize the message, close session as what
-          // can happen after is undetermined and we do not want the server to
-          // be disturbed
-          logger.error(ERR_REPLICATION_UNEXPECTED_MESSAGE,
-                  session.getRemoteAddress().toString(),
-                  (msg == null) ? "(null)" : msg.getClass().getSimpleName());
-          session.close();
+          return;
         }
       }
       catch (Exception e)
       {
-        /*
-         * A session which reaches here is owned by nothing else: both handlers started
-         * above abort a handshake they cannot complete themselves, closing the session
-         * and returning, so what lands here is the session of a peer which failed after
-         * its handshake -- receive() on a peer which was killed, or which stopped
-         * answering past the connection timeout. Leaving it open leaked the socket and
-         * its file descriptor for the life of the process, one per such peer, towards the
-         * very exhaustion the accept loop above now has to survive.
-         */
-        close(session);
-        // The socket has probably been closed as part of the
-        // shutdown or changing the port number process.
-        // Just log debug information and loop.
-        // Do not log the message during shutdown.
-        logger.traceException(e);
-        if (!shutdown.get())
+        if (!incomingHandshakeExecutor.isShutdown())
         {
-          logger.error(ERR_EXCEPTION_LISTENING, e.getLocalizedMessage());
+          logSessionSetupFailure(setupFailures, socket, e);
+        }
+        return;
+      }
+
+      final ReplicationMsg msg;
+      try
+      {
+        msg = session.receiveFirstMessage();
+      }
+      catch (EarlyPeerDisconnectException e)
+      {
+        // A discovery probe may be cancelled after TLS but before sending ServerStartMsg.
+        if (logger.isDebugEnabled())
+        {
+          logger.debug(LocalizableMessage.raw("Replication connection from %s closed before the first message: %s",
+              session.getReadableRemoteAddress(), e.getMessage()));
+        }
+        close(session);
+        return;
+      }
+
+      final ReplicationServerCfg handshakeConfig = getHandshakeConfiguration();
+      final int queueSize = handshakeConfig.getQueueSize();
+      final int rcvWindow = handshakeConfig.getWindowSize();
+      if (msg instanceof ServerStartMsg)
+      {
+        new DataServerHandler(session, queueSize, this, rcvWindow).startFromRemoteDS((ServerStartMsg) msg);
+      }
+      else if (msg instanceof ReplServerStartMsg)
+      {
+        new ReplicationServerHandler(session, queueSize, this, rcvWindow)
+            .startFromRemoteRS((ReplServerStartMsg) msg, handshakeConfig);
+      }
+      else
+      {
+        logger.error(ERR_REPLICATION_UNEXPECTED_MESSAGE, session.getRemoteAddress().toString(),
+            msg == null ? "(null)" : msg.getClass().getSimpleName());
+        session.close();
+      }
+    }
+    catch (Exception e)
+    {
+      close(session);
+      logger.traceException(e);
+      if (!shutdown.get())
+      {
+        logger.error(ERR_EXCEPTION_LISTENING, e.getLocalizedMessage());
+      }
+    }
+    finally
+    {
+      incomingHandshakeSocket.remove();
+      final boolean closeSocket;
+      synchronized (pendingHandshakeSockets)
+      {
+        closeSocket = pendingHandshakeSockets.remove(socket);
+      }
+      if (closeSocket)
+      {
+        close(socket);
+      }
+    }
+  }
+
+  /** Transfers an accepted socket to a started session, unless shutdown already cancelled it. */
+  void finishIncomingHandshake() throws InterruptedException
+  {
+    final Socket socket = incomingHandshakeSocket.get();
+    if (socket != null)
+    {
+      synchronized (pendingHandshakeSockets)
+      {
+        if (!pendingHandshakeSockets.remove(socket))
+        {
+          throw new InterruptedException("Incoming replication handshake cancelled by shutdown");
         }
       }
+    }
+  }
+
+  ReplicationServerCfg getHandshakeConfiguration()
+  {
+    synchronized (portConfigurationLock)
+    {
+      return config;
+    }
+  }
+
+  boolean isShuttingDown()
+  {
+    return shutdown.get();
+  }
+
+  boolean incomingHandshakesStopped()
+  {
+    return incomingHandshakeExecutor.isShutdown();
+  }
+
+  private void stopIncomingHandshakes()
+  {
+    final List<Socket> pending;
+    synchronized (pendingHandshakeSockets)
+    {
+      incomingHandshakeExecutor.shutdownNow();
+      pending = new ArrayList<>(pendingHandshakeSockets);
+      pendingHandshakeSockets.clear();
+    }
+    // Closing the sockets also releases workers blocked in a TLS or protocol read.
+    close(pending);
+    try
+    {
+      incomingHandshakeExecutor.awaitTermination(5, TimeUnit.SECONDS);
+    }
+    catch (InterruptedException e)
+    {
+      Thread.currentThread().interrupt();
     }
   }
 
@@ -541,8 +626,7 @@ public class ReplicationServer
    * door is.
    *
    * @param throttle
-   *          The throttle of the listen thread which accepted the connection, which is
-   *          confined to it: see where it is built.
+   *          The shared setup-failure throttle for the socket which accepted this connection.
    * @param socket
    *          The accepted socket, which {@code createServerSession} has usually closed
    *          already, in its own {@code finally}: a closed socket still names the peer it
@@ -613,9 +697,11 @@ public class ReplicationServer
       final Map<HostPort, Long> blacklistedHosts = new HashMap<>();
       while (!shutdown.get())
       {
-        HostPort localAddress = HostPort.localAddress(getReplicationPort());
-        final Set<HostPort> configuredRSAddresses = getConfiguredRSAddresses();
+        final ReplicationServerCfg dialConfiguration = getHandshakeConfiguration();
+        final HostPort localAddress = HostPort.localAddress(dialConfiguration.getReplicationPort());
+        final Set<HostPort> configuredRSAddresses = getConfiguredRSAddresses(dialConfiguration);
         final Set<DN> domainBaseDNs = new HashSet<>();
+        peerScan:
         for (ReplicationServerDomain domain : getReplicationServerDomains())
         {
           domainBaseDNs.add(domain.getBaseDN());
@@ -627,6 +713,10 @@ public class ReplicationServer
            */
           for (HostPort rsAddress : configuredRSAddresses)
           {
+            if (shutdown.get() || getHandshakeConfiguration() != dialConfiguration)
+            {
+              break peerScan;
+            }
             if (domain.isConnectedToServerAt(rsAddress))
             {
               // Skip: already connected. The connection may be the one that peer made to
@@ -650,10 +740,11 @@ public class ReplicationServer
               continue; // Skip: avoid connecting to blacklisted hosts.
             }
 
-            if (!connect(rsAddress, domain.getBaseDN()))
+            if (!connect(rsAddress, domain.getBaseDN(), dialConfiguration)
+                && !shutdown.get() && getHandshakeConfiguration() == dialConfiguration)
             {
-                // Blacklist for a few iterations
-                blacklistedHosts.put(rsAddress, domainTicket + 6);
+              // Blacklist for a few iterations.
+              blacklistedHosts.put(rsAddress, domainTicket + 6);
             }
           }
         }
@@ -662,7 +753,10 @@ public class ReplicationServer
         // so nothing would ever clear a failure recorded for it. Forget those: a peer
         // taken out of the configuration while it is down, and put back while it still
         // is, would otherwise have its first failure silenced.
-        connectFailures.retainAll(configuredRSAddresses, domainBaseDNs);
+        if (!shutdown.get() && getHandshakeConfiguration() == dialConfiguration)
+        {
+          connectFailures.retainAll(configuredRSAddresses, domainBaseDNs);
+        }
 
         // Notify any threads waiting with domain tickets after each iteration.
         synchronized (domainTicketLock)
@@ -705,6 +799,15 @@ public class ReplicationServer
    */
   boolean connect(HostPort remoteServerAddress, DN baseDN)
   {
+    return connect(remoteServerAddress, baseDN, getHandshakeConfiguration());
+  }
+
+  private boolean connect(HostPort remoteServerAddress, DN baseDN, ReplicationServerCfg dialConfiguration)
+  {
+    if (shutdown.get() || getHandshakeConfiguration() != dialConfiguration)
+    {
+      return false;
+    }
     boolean sslEncryption = replSessionSecurity.isSslEncryption();
 
     if (logger.isTraceEnabled())
@@ -720,9 +823,9 @@ public class ReplicationServer
     {
       socket.setReuseAddress(true);
       socket.setTcpNoDelay(true);
-      if (config.getSourceAddress() != null)
+      if (dialConfiguration.getSourceAddress() != null)
       {
-        InetSocketAddress local = new InetSocketAddress(config.getSourceAddress(), 0);
+        InetSocketAddress local = new InetSocketAddress(dialConfiguration.getSourceAddress(), 0);
         socket.bind(local);
       }
       int timeoutMS = MultimasterReplication.getConnectionTimeoutMS();
@@ -739,8 +842,8 @@ public class ReplicationServer
       session = replSessionSecurity.createClientSession(socket, timeoutMS, "RS", getServerId(), baseDN);
 
       ReplicationServerHandler rsHandler = new ReplicationServerHandler(
-          session, config.getQueueSize(), this, config.getWindowSize());
-      handshakeCompleted = rsHandler.connect(baseDN, sslEncryption);
+          session, dialConfiguration.getQueueSize(), this, dialConfiguration.getWindowSize());
+      handshakeCompleted = rsHandler.connect(baseDN, sslEncryption, dialConfiguration);
     }
     catch (Exception e)
     {
@@ -774,7 +877,7 @@ public class ReplicationServer
      * older than this, so such a peer is connected and never registered.
      *
      * the address, and the session left open with it, miss a peer which names an address
-     * this configuration does not use -- the host name of its machine, which setServerURL()
+     * this configuration does not use -- the host name of its machine, which serverURLFor()
      * falls back to when none of the addresses it is configured with is local to it -- and
      * dials out from another one this configuration does not use either: multi homing,
      * NAT. Its inbound handler is known by the address it named and by the source address
@@ -1012,7 +1115,7 @@ public class ReplicationServer
       // Assigned before the changelog is opened: the monitor instance name of the domains it
       // restores, and of their changelogs, embeds it, and a provider registered under a name
       // which later changes can never be deregistered again.
-      setServerURL();
+      serverURL = serverURLFor(config);
 
       this.changelogDB.initializeDB();
 
@@ -1106,28 +1209,6 @@ public class ReplicationServer
   }
 
   /**
-   * Stops the listen thread of the provided listen socket and releases that port.
-   * <p>
-   * Both are the ones the thread was started on rather than the current ones, so this stops
-   * that thread only, even when another one is already listening on another port.
-   *
-   * @param socket
-   *          the listen socket to close, which is what stops its thread
-   * @param thread
-   *          the listen thread of that socket, {@code null} when it was never started
-   * @throws InterruptedException
-   *           if this thread is interrupted while waiting for the listen thread to stop
-   */
-  private void stopListenThread(ServerSocket socket, Thread thread) throws InterruptedException
-  {
-    close(socket);
-    if (thread != null)
-    {
-      thread.join();
-    }
-  }
-
-  /**
    * Starts a listen thread on the provided listen socket.
    *
    * @param boundListenSocket
@@ -1167,7 +1248,6 @@ public class ReplicationServer
       AtomicBoolean listenThreadStopInterrupted)
   {
     final ReplicationServerCfg previousConfig = this.config;
-    final String previousServerURL = serverURL;
     final ServerSocket previousListenSocket = listenSocket;
     final Thread previousListenThread = listenThread;
     final int newPort = newConfig.getReplicationPort();
@@ -1177,28 +1257,36 @@ public class ReplicationServer
       // The current listen socket is still open and serving while the new port is bound.
       newListenSocket = bindListenPort(newPort);
 
-      this.config = newConfig;
-      setServerURL();
+      final String newServerURL = serverURLFor(newConfig);
+      synchronized (portConfigurationLock)
+      {
+        if (shutdown.get())
+        {
+          close(newListenSocket);
+          ccr.setResultCode(ResultCode.UNAVAILABLE);
+          return false;
+        }
+        serverURL = newServerURL;
+        config = newConfig;
 
-      // The new port is served before the current one is released, so that this replication
-      // server is never left with no listener at all, whatever happens next.
-      startListenThread(newListenSocket);
-      newListenSocket = null;
-
-      // In step with getReplicationPort(), which answers the new port from here on: the
-      // wait below blocks for as long as the previous thread takes to serve its current
-      // connection, and localPorts must not trail it for that whole window.
-      localPorts.remove(previousConfig.getReplicationPort());
-      localPorts.add(newPort);
+        // Install the new listener before releasing the old port. Shutdown sees one complete switch.
+        startListenThread(newListenSocket);
+        newListenSocket = null;
+        localPorts.remove(previousConfig.getReplicationPort());
+        localPorts.add(newPort);
+        close(previousListenSocket);
+      }
       try
       {
-        stopListenThread(previousListenSocket, previousListenThread);
+        if (previousListenThread != null)
+        {
+          previousListenThread.join();
+        }
       }
       catch (InterruptedException e)
       {
         // The previous port is already released and its thread stops on its own as soon as
         // it wakes up on its closed socket: only the wait for it was cut short.
-        interruptedListenThreadStops.incrementAndGet();
         listenThreadStopInterrupted.set(true);
         logger.traceException(e);
       }
@@ -1219,8 +1307,6 @@ public class ReplicationServer
     }
     // The failure is reported through the ConfigChangeResult, which the configuration
     // handler logs: nothing of the new configuration was applied.
-    this.config = previousConfig;
-    serverURL = previousServerURL;
     close(newListenSocket);
     return false;
   }
@@ -1292,10 +1378,7 @@ public class ReplicationServer
       connectThread.interrupt();
     }
     close(listenSocket);
-    if (listenThread != null)
-    {
-      listenThread.interrupt();
-    }
+    stopIncomingHandshakes();
     // Opening the changelog restores one domain per domain it holds, and each of them starts
     // its threads and registers its monitor provider: a failure after that point, such as a
     // listen port which cannot be bound, would otherwise leave them behind. Shut them down
@@ -1613,7 +1696,7 @@ public class ReplicationServer
     synchronized (baseDNs)
     {
       ReplicationServerDomain domain = baseDNs.get(baseDN);
-      if (domain == null && create) {
+      if (domain == null && create && !incomingHandshakeExecutor.isShutdown()) {
         domain = new ReplicationServerDomain(baseDN, this).start();
         baseDNs.put(baseDN, domain);
       }
@@ -1668,11 +1751,15 @@ public class ReplicationServer
   /** Shutdown the Replication Server service and all its connections. */
   public void shutdown()
   {
-    localPorts.remove(getReplicationPort());
-
-    if (!shutdown.compareAndSet(false, true))
+    final ServerSocket socket;
+    synchronized (portConfigurationLock)
     {
-      return;
+      if (!shutdown.compareAndSet(false, true))
+      {
+        return;
+      }
+      localPorts.remove(getReplicationPort());
+      socket = listenSocket;
     }
 
     // shutdown the connect thread
@@ -1683,7 +1770,7 @@ public class ReplicationServer
 
     // Stop accepting connections. Closing the socket is what ends the accept() of the listen
     // thread, and the loop of that thread already stops on its closed socket.
-    close(listenSocket);
+    close(socket);
 
     /*
      * Let the ReplicaOfflineMsgs a collocated DS sent be forwarded while every handler is still
@@ -1698,24 +1785,9 @@ public class ReplicationServer
      */
     awaitReplicaOfflineMsgsForwarded();
 
-    /*
-     * Only now interrupt the listen thread: the handshake of an incoming connection runs in it,
-     * and an interrupt sent before the wait tears down a peer replication server whose handshake
-     * is in flight - one of the very servers the message has to be forwarded to. Whether that
-     * peer is already registered in the domain and waiting on the startup of its session, or
-     * still owes its TopologyMsg - a receive no interrupt breaks, so the flag survives until the
-     * handshake has registered it and reaches the startup of its session - the abort unregisters
-     * it, and it is never told that the replica went offline.
-     * <p>
-     * The interrupt still precedes the shutdown of the domains, so a handshake which has not
-     * finished by then is still aborted before its reader and its writer are started. Without it
-     * such a handshake would register its peer after the domains were stopped and serve it: a
-     * writer parked on a cursor over the closed changelog, a heartbeat to a server which is gone.
-     */
-    if (listenThread != null)
-    {
-      listenThread.interrupt();
-    }
+    // Let accepted handshakes contribute to the offline-message forwarding above. Close
+    // those still pending before stopping readers, writers and the changelog.
+    stopIncomingHandshakes();
 
     // Remote DSs may still write while this RS stops. End their readers first, then
     // drain those accepted updates while the peer writers and their sessions remain up.
@@ -1916,22 +1988,20 @@ public class ReplicationServer
       }
     }
 
-    // Changed the group id ?
-    if (config.getGroupId() != oldConfig.getGroupId())
+    final boolean groupIdChanged = config.getGroupId() != oldConfig.getGroupId();
+    if (groupIdChanged)
     {
-      // Have a new group id: Disconnect every servers.
       for (ReplicationServerDomain domain : getReplicationServerDomains())
       {
         domain.stopAllServers(true);
       }
     }
 
-    // Set a potential new weight
-    if (oldConfig.getWeight() != config.getWeight())
+    if (groupIdChanged || oldConfig.getWeight() != config.getWeight())
     {
-      // Broadcast the new weight the the whole topology. This will make some
-      // DSs reconnect (if needed) to other RSs according to the new weight of
-      // this RS.
+      // A handshake using the new group may have captured the topology before
+      // stopAllServers removed the old DSs. Invalidate that snapshot and notify
+      // peers that have already registered.
       broadcastConfigChange();
     }
 
@@ -1960,27 +2030,26 @@ public class ReplicationServer
    * <li>hostname local address.</li>
    * </ol>
    */
-  private void setServerURL() throws UnknownHostException
+  private static String serverURLFor(ReplicationServerCfg configuration) throws UnknownHostException
   {
     /*
      * First try the set of configured replication servers to see if one of them
      * is this replication server (this should always be the case).
      */
-    for (HostPort rsAddress : getConfiguredRSAddresses())
+    for (HostPort rsAddress : getConfiguredRSAddresses(configuration))
     {
       /* No need validate the string format because the admin framework has already done it. */
-      if (rsAddress.getPort() == getReplicationPort()
+      if (rsAddress.getPort() == configuration.getReplicationPort()
           && rsAddress.isLocalAddress())
       {
-        serverURL = rsAddress.toString();
-        return;
+        return rsAddress.toString();
       }
     }
 
     // Fall-back to the machine hostname.
     final String host = InetAddress.getLocalHost().getHostName();
     // Ensure correct formatting of IPv6 addresses by using a HostPort instance.
-    serverURL = new HostPort(host, getReplicationPort()).toString();
+    return new HostPort(host, configuration.getReplicationPort()).toString();
   }
 
   /**
