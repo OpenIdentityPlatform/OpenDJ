@@ -774,8 +774,10 @@ public class ReplicationServerShutdownSyncTest extends ReplicationTestCase
       newConnectionTimer().repeatUntilSuccess(() -> {
         assertThat(domain.getLatestServerState().getCSN(REMOTE_DS_ID)).isEqualTo(csn);
       });
-      peer.session.close();
+      // Keep the peer transport open so only the StopMsg can complete the exchange normally.
+      peer.session.publish(new StopMsg());
       stopped.get(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+      assertPeerShutdownDidNotAbort(handler.session);
     }
     finally
     {
@@ -899,20 +901,34 @@ public class ReplicationServerShutdownSyncTest extends ReplicationTestCase
           REMOTE_RS_ID, baseDN, EMPTY_DN_GENID, PEER_WINDOW);
       final ReplicationServerHandler handler = served.get(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS);
       waitForConnectedReplicationServer(server.getReplicationServerDomain(baseDN, true), REMOTE_RS_ID);
+      final Field readerField = ServerHandler.class.getDeclaredField("reader");
+      readerField.setAccessible(true);
+      final Thread reader = (Thread) readerField.get(handler);
 
       final CSN csn = new CSN(System.currentTimeMillis(), 1, LOCAL_DS_ID);
       handler.add(newChangeLargerThanTheSocketBuffers(csn));
       peer.awaitReceiveBufferFilled();
       final Future<?> stopped = executor.submit(server::shutdown);
-      awaitCloseInitiated(connection.localEnd, EARLY_CLOSE_TIMEOUT_MS);
+      newConnectionTimer().repeatUntilSuccess(() -> {
+        assertThat(connection.localEnd.isClosingForShutdown()).as("the local stop exchange has started").isTrue();
+      });
       // Announce the peer's stop while the local publisher is still blocked on the earlier change.
       peer.session.publish(new StopMsg());
+      newConnectionTimer().repeatUntilSuccess(() -> {
+        final boolean waitingForFinalWrite = reader.getState() == Thread.State.WAITING
+            && Arrays.stream(reader.getStackTrace()).anyMatch(frame ->
+                frame.getClassName().equals(Session.class.getName())
+                    && frame.getMethodName().equals("replicationPeerStopped"));
+        assertThat(waitingForFinalWrite)
+            .as("the reader handles the peer's StopMsg while the final write is still blocked").isTrue();
+      });
       final List<ReplicationMsg> frames =
           peer.receiveUntil(StopMsg.class, false).get(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS);
       assertThat(frames).filteredOn(msg -> msg instanceof ModifyMsg || msg instanceof StopMsg)
           .hasSize(2).first().isInstanceOf(ModifyMsg.class);
       assertThat(lastOf(frames)).isInstanceOf(StopMsg.class);
       stopped.get(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+      assertPeerShutdownDidNotAbort(connection.localEnd);
     }
     finally
     {
@@ -3561,6 +3577,13 @@ public class ReplicationServerShutdownSyncTest extends ReplicationTestCase
     {
       Thread.sleep(10);
     }
+  }
+
+  private static void assertPeerShutdownDidNotAbort(Session session) throws ReflectiveOperationException
+  {
+    final Field sessionError = Session.class.getDeclaredField("sessionError");
+    sessionError.setAccessible(true);
+    assertThat(sessionError.get(session)).as("the stop exchange completed before the shutdown deadline").isNull();
   }
 
   private static boolean sleepQuietly(long millis)
