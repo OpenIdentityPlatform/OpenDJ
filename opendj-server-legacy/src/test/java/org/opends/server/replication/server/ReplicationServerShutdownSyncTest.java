@@ -74,6 +74,8 @@ import org.opends.server.replication.protocol.TopologyMsg;
 import org.opends.server.replication.protocol.WindowMsg;
 import org.opends.server.replication.protocol.UpdateMsg;
 import org.opends.server.replication.server.changelog.api.ChangelogException;
+import org.opends.server.replication.server.changelog.api.DBCursor;
+import org.opends.server.replication.server.changelog.api.DBCursor.CursorOptions;
 import org.opends.server.replication.server.changelog.api.ReplicationDomainDB;
 import org.opends.server.replication.service.DSRSShutdownSync;
 import org.opends.server.replication.service.DSRSShutdownSync.ForwardingPeer;
@@ -1815,6 +1817,87 @@ public class ReplicationServerShutdownSyncTest extends ReplicationTestCase
       }
       removeQuietly(server);
       executor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void shutdownWaitsForTheChangelogCursorOfADisconnectedPeer() throws Exception
+  {
+    final DN baseDN = DN.valueOf(TEST_ROOT_DN_STRING);
+    final int port = TestCaseUtils.findFreePort();
+    final String dbName = "shutdownChangelogReaderDb";
+    final ReplicationServer server = newReplicationServer(new DSRSShutdownSync(), dbName, 8285, port);
+    final ExecutorService executor = Executors.newSingleThreadExecutor();
+    final CountDownLatch closingCursor = new CountDownLatch(1);
+    final CompletableFuture<Void> releaseCursor = new CompletableFuture<>();
+    FakePeerReplicationServer peer = null;
+    try
+    {
+      final ReplicationServerDomain domain = server.getReplicationServerDomain(baseDN, true);
+      domain.initGenerationID(EMPTY_DN_GENID);
+      final Field dbField = ReplicationServerDomain.class.getDeclaredField("domainDB");
+      dbField.setAccessible(true);
+      final ReplicationDomainDB database = (ReplicationDomainDB) dbField.get(domain);
+      final CSN csn = new CSN(System.currentTimeMillis(), 1, REMOTE_DS_ID);
+      database.publishUpdateMsg(baseDN, new DeleteMsg(baseDN, csn, "22222222-2222-2222-2222-222222222222"));
+      newConnectionTimer().repeatUntilSuccess(() -> assertThat(domain.getLatestServerState().cover(csn)).isTrue());
+
+      final ReplicationDomainDB delayed = mock(ReplicationDomainDB.class, delegatesTo(database));
+      doAnswer(invocation -> {
+        final DBCursor<UpdateMsg> cursor = database.getCursorFrom(baseDN,
+            (ServerState) invocation.getArguments()[1], (CursorOptions) invocation.getArguments()[2]);
+        if (!(Thread.currentThread() instanceof ServerWriter))
+        {
+          return cursor;
+        }
+        @SuppressWarnings("unchecked")
+        final DBCursor<UpdateMsg> held = mock(DBCursor.class, delegatesTo(cursor));
+        doAnswer(close -> {
+          closingCursor.countDown();
+          releaseCursor.join();
+          cursor.close();
+          return null;
+        }).when(held).close();
+        return held;
+      }).when(delayed).getCursorFrom(eq(baseDN), any(ServerState.class), any(CursorOptions.class));
+      dbField.set(domain, delayed);
+
+      peer = FakePeerReplicationServer.connected(port, REMOTE_RS_ID, baseDN, EMPTY_DN_GENID);
+      waitForConnectedReplicationServer(domain, REMOTE_RS_ID);
+      assertThat(closingCursor.await(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS)).isTrue();
+      peer.session.publish(new StopMsg());
+      newConnectionTimer().repeatUntilSuccess(() -> assertThat(domain.getConnectedRSs()).isEmpty());
+
+      final AtomicBoolean finishedWithOpenCursor = new AtomicBoolean();
+      final List<String> records = errorLogRecordsOf(() -> {
+        final Future<?> stopped = executor.submit(server::shutdown);
+        try
+        {
+          newConnectionTimer().repeatUntilSuccess(() -> assertThat(server.isListening()).isFalse());
+          stopped.get(EARLY_CLOSE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+          finishedWithOpenCursor.set(true);
+        }
+        catch (TimeoutException expected)
+        {
+          // Shutdown must wait for the real changelog cursor to close.
+        }
+        finally
+        {
+          releaseCursor.complete(null);
+        }
+        stopped.get(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        return null;
+      });
+      assertThat(records).noneMatch(line -> line.contains("msgID=269 ") && line.contains(dbName));
+      assertThat(finishedWithOpenCursor).as("shutdown completed while the detached writer held its cursor").isFalse();
+    }
+    finally
+    {
+      releaseCursor.complete(null);
+      closeQuietly(peer);
+      executor.shutdownNow();
+      executor.awaitTermination(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+      removeQuietly(server);
     }
   }
 
