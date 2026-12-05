@@ -90,6 +90,7 @@ public class ServerWriter extends DirectoryThread
     }
 
     LocalizableMessage errMessage = null;
+    boolean stopped = false;
     try
     {
       /*
@@ -99,10 +100,10 @@ public class ServerWriter extends DirectoryThread
        * message to be forwarded before it stops the handlers - see
        * ReplicationServerDomain.shutdown() and OPENDJ-1453.
        */
-      while (true)
+      while (!session.isClosingForShutdown())
       {
         final UpdateMsg updateMsg = this.handler.take();
-        if (updateMsg == null)
+        if (updateMsg == null || session.isClosingForShutdown())
         {
           // this connection is closing
           errMessage = LocalizableMessage.raw(
@@ -155,6 +156,7 @@ public class ServerWriter extends DirectoryThread
           }
         }
       }
+      stopped = true;
     }
     catch (SocketException e)
     {
@@ -195,9 +197,14 @@ public class ServerWriter extends DirectoryThread
                         " " +  stackTraceToSingleLineString(e));
       logger.error(errMessage);
     }
-    finally {
-      session.close();
-      replicationServerDomain.stopServer(handler, false);
+    finally
+    {
+      // The reader is still needed for the peer's StopMsg when shutdown stops this writer.
+      if (!stopped || !session.isClosingForShutdown())
+      {
+        session.close();
+        replicationServerDomain.stopServer(handler, false);
+      }
       if (logger.isTraceEnabled())
       {
         logger.trace(getName() + " stopped " + errMessage);

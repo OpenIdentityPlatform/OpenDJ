@@ -171,6 +171,10 @@ public class ServerReader extends DirectoryThread
                   + " has properly disconnected from this replication server "
                   + handler.getReplicationServerId());
             }
+            if (handler.isReplicationServer())
+            {
+              session.replicationPeerStopped();
+            }
             return;
           }
           else if (msg == null)
