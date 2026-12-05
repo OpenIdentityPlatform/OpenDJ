@@ -31,6 +31,7 @@ import org.forgerock.i18n.LocalizableMessage;
 import org.forgerock.i18n.slf4j.LocalizedLogger;
 import org.forgerock.opendj.config.server.ConfigException;
 import org.forgerock.opendj.ldap.ResultCode;
+import org.opends.server.api.DirectoryThread;
 import org.opends.server.api.MonitorData;
 import org.forgerock.opendj.server.config.server.MonitorProviderCfg;
 import org.opends.server.core.DirectoryServer;
@@ -135,7 +136,7 @@ public abstract class ServerHandler extends MessageHandler
   /**
    * The associated ServerReader that receives messages from the remote server.
    */
-  private ServerReader reader;
+  private volatile ServerReader reader;
 
   /** Window. */
   private int rcvWindow;
@@ -928,6 +929,27 @@ public abstract class ServerHandler extends MessageHandler
   {
     shutdownWithoutWaiting();
     awaitShutdown();
+  }
+
+  /** Starts the stop exchange only for a peer whose reader can receive its final frame. */
+  boolean beginPeerShutdown()
+  {
+    if (reader == null || !reader.isAlive() || Thread.currentThread() == reader
+        || Thread.currentThread() == writer || getProtocolVersion() < ProtocolVersion.REPLICATION_PROTOCOL_V4)
+    {
+      return false;
+    }
+    if (!session.closeForShutdown(send -> {
+      final DirectoryThread sender = new DirectoryThread(send, "Stopping " + session.getName());
+      sender.setDaemon(true);
+      sender.start();
+    }))
+    {
+      return false;
+    }
+    // Keep the handler's topology and monitors registered until its reader closes the session.
+    shutdownWriter = true;
+    return true;
   }
 
   /** Stops accepting work and removes monitors before a replacement can register. */
