@@ -32,12 +32,14 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.concurrent.locks.ReentrantLock;
 
 import org.forgerock.i18n.LocalizableMessage;
 import org.forgerock.i18n.slf4j.LocalizedLogger;
 import org.forgerock.opendj.ldap.DN;
 import org.forgerock.opendj.ldap.ResultCode;
+import org.forgerock.opendj.server.config.server.ReplicationServerCfg;
 import org.opends.server.api.MonitorData;
 import org.opends.server.replication.common.DSInfo;
 import org.opends.server.replication.common.CSN;
@@ -69,7 +71,7 @@ public class ReplicationServerHandler extends ServerHandler
    * The addresses the remote replication server is known by, built once, when its start
    * message names it: the connect thread compares them on every one of its passes, and
    * {@link HostPort} logs a name it cannot resolve each time it is built from one -- which
-   * the fall back of {@code ReplicationServer.setServerURL()} to the host name of the
+   * the fall back of {@code ReplicationServer.serverURLFor()} to the host name of the
    * machine makes an ordinary thing for a peer to name. What the comparison of two of them
    * resolves is reported nowhere above trace, so building them once is what keeps that name
    * out of the error log rather than what keeps it out of the resolver.
@@ -377,20 +379,6 @@ public class ReplicationServerHandler extends ServerHandler
   }
 
   /**
-   * Sends a start message to the remote RS.
-   *
-   * @return The ReplServerStartMsg sent.
-   * @throws IOException
-   *           When an exception occurs.
-   */
-  private ReplServerStartMsg sendStartToRemote() throws IOException
-  {
-    ReplServerStartMsg outReplServerStartMsg = createReplServerStartMsg();
-    send(outReplServerStartMsg);
-    return outReplServerStartMsg;
-  }
-
-  /**
    * Creates a new handler object to a remote replication server.
    * @param session The session with the remote RS.
    * @param queueSize The queue size to manage updates to that RS.
@@ -410,12 +398,10 @@ public class ReplicationServerHandler extends ServerHandler
    * Connect the hosting RS to the RS represented by THIS handler
    * on an outgoing connection.
    * <p>
-   * A handshake which does not complete is aborted rather than thrown out of here, and
-   * three of its eight aborts carry no message at all: a peer which stops the handshake
-   * answers with a {@link StopMsg}, which {@code Session.close()} publishes for every
-   * abort of its own, and {@link #abortStart} logs nothing when the reason is null. The
-   * caller is what is left to tell a connection from an attempt which only reached the
-   * replication port of a peer.
+   * A handshake which does not complete is aborted rather than thrown out of here.
+   * A peer may stop the handshake with a {@link StopMsg}, and {@link #abortStart}
+   * logs nothing when the reason is null. The caller distinguishes a completed
+   * connection from an attempt that reached the peer's replication port.
    *
    * @param baseDN The baseDN
    * @param sslEncryption The sslEncryption requested to the remote RS.
@@ -426,6 +412,19 @@ public class ReplicationServerHandler extends ServerHandler
   public boolean connect(DN baseDN, boolean sslEncryption)
       throws DirectoryException
   {
+    return connect(baseDN, sslEncryption, replicationServer.getHandshakeConfiguration());
+  }
+
+  boolean connect(DN baseDN, boolean sslEncryption, ReplicationServerCfg dialConfiguration)
+      throws DirectoryException
+  {
+    final BooleanSupplier configurationIsCurrent = () -> !replicationServer.isShuttingDown()
+        && replicationServer.getHandshakeConfiguration() == dialConfiguration;
+    if (!configurationIsCurrent.getAsBoolean())
+    {
+      session.close();
+      return false;
+    }
     // we are the initiator and decides of the encryption
     this.sslEncryption = sslEncryption;
 
@@ -435,13 +434,25 @@ public class ReplicationServerHandler extends ServerHandler
     try
     {
       peerLock.lockInterruptibly();
+      final ReplServerStartMsg outReplServerStartMsg;
       lockDomainNoTimeout();
-      localGenerationId = replicationServerDomain.getGenerationId();
-      final ReplServerStartMsg outReplServerStartMsg = createReplServerStartMsg();
-      releaseDomainLock();
+      try
+      {
+        localGenerationId = replicationServerDomain.getGenerationId();
+        outReplServerStartMsg = createReplServerStartMsg();
+      }
+      finally
+      {
+        releaseDomainLock();
+      }
 
       // The peer lock still arbitrates crossed RS connections. DS handshakes can
       // use the domain while this peer has yet to answer the start message.
+      if (!configurationIsCurrent.getAsBoolean())
+      {
+        abortStart(null);
+        return false;
+      }
       send(outReplServerStartMsg);
       ReplicationMsg msg = session.receive();
 
@@ -463,36 +474,7 @@ public class ReplicationServerHandler extends ServerHandler
         return false;
       }
 
-      lockDomainNoTimeout();
       processStartFromRemote((ReplServerStartMsg) msg);
-      if (replicationServerDomain.getGenerationId() != localGenerationId)
-      {
-        // The peer saw the previous generation. Retry with the current state.
-        if (!this.sslEncryption)
-        {
-          session.stopEncryption();
-        }
-        abortStart(null);
-        return false;
-      }
-
-      if (replicationServerDomain.isAlreadyConnectedToRS(this))
-      {
-        // Simultaneous cross connect.
-        abortStart(null);
-        return false;
-      }
-
-      /*
-      Since we are going to send the topology message before having received
-      one, we need to set the generation ID as soon as possible if it is
-      currently uninitialized. See OpenDJ-121.
-      */
-      if (localGenerationId < 0 && generationId > 0)
-      {
-        setDomainGenerationIdOnStart(generationId);
-      }
-
       logStartHandshakeSNDandRCV(outReplServerStartMsg,(ReplServerStartMsg)msg);
 
       // Until here session is encrypted then it depends on the negotiation
@@ -502,47 +484,71 @@ public class ReplicationServerHandler extends ServerHandler
         session.stopEncryption();
       }
 
+      if (!lockCurrentHandshake(configurationIsCurrent))
+      {
+        abortStart(null);
+        return false;
+      }
+
+      final boolean advertisePeerGeneration = localGenerationId < 0 && generationId > 0;
+      boolean refreshTopology = false;
       if (getProtocolVersion() > ProtocolVersion.REPLICATION_PROTOCOL_V1)
       {
-        /*
-        Only protocol version above V1 has a phase 2 handshake
-        NOW PROCEED WITH SECOND PHASE OF HANDSHAKE:
-        TopologyMsg then TopologyMsg (with a RS)
+        // Advertise the peer's generation when ours is unset (OpenDJ-121).
+        // It becomes live only once the peer completes the topology exchange.
+        final long advertisedGenerationId = advertisePeerGeneration ? generationId : localGenerationId;
+        final long topologyVersion;
+        final TopologyMsg outTopoMsg;
+        try
+        {
+          topologyVersion = replicationServerDomain.getRSTopologyVersion();
+          outTopoMsg = replicationServerDomain.createTopologyMsgForRS(advertisedGenerationId);
+        }
+        finally
+        {
+          releaseDomainLock();
+        }
 
-        Send our own TopologyMsg to remote RS
-        */
-        TopologyMsg outTopoMsg =
-            replicationServerDomain.createTopologyMsgForRS();
         sendTopoInfo(outTopoMsg);
-
-        // wait and process Topo from remote RS
-        TopologyMsg inTopoMsg = waitAndProcessTopoFromRemoteRS();
+        final TopologyMsg inTopoMsg = waitForTopoFromRemoteRS();
         if (inTopoMsg == null)
         {
-          // Simultaneous cross connect.
           abortStart(null);
           return false;
         }
 
         logTopoHandshakeSNDandRCV(outTopoMsg, inTopoMsg);
+        if (!lockCurrentHandshake(configurationIsCurrent))
+        {
+          abortStart(null);
+          return false;
+        }
 
-        /*
-        FIXME: i think this should be done for all protocol version !!
-        not only those > V1
-        */
-        replicationServerDomain.register(this);
-
-        /*
-        Process TopologyMsg sent by remote RS: store matching new info
-        (this will also warn our connected DSs of the new received info)
-        */
+        final long committedGenerationId = generationIdAfterHandshake();
+        refreshTopology = topologyVersion != replicationServerDomain.getRSTopologyVersion()
+            || advertisedGenerationId != committedGenerationId;
+        checkGenerationId();
+        if (!registerCurrentHandshake(configurationIsCurrent, committedGenerationId))
+        {
+          abortStart(null);
+          return false;
+        }
         replicationServerDomain.receiveTopoInfoFromRS(inTopoMsg, this, false);
+      }
+      else if (advertisePeerGeneration)
+      {
+        // V1 has no topology exchange or registration on this side of the handshake.
+        setDomainGenerationIdOnStart(generationId);
       }
 
       logger.debug(INFO_REPLICATION_SERVER_CONNECTION_TO_RS, getReplicationServerId(), getServerId(),
           replicationServerDomain.getBaseDN(), session.getReadableRemoteAddress());
 
       super.finalizeStart();
+      if (refreshTopology)
+      {
+        replicationServerDomain.enqueueRSTopologyAfterHandshake();
+      }
       return true;
     }
     catch (PacketTooLargeException e)
@@ -590,6 +596,11 @@ public class ReplicationServerHandler extends ServerHandler
    */
   public void startFromRemoteRS(ReplServerStartMsg inReplServerStartMsg)
   {
+    startFromRemoteRS(inReplServerStartMsg, replicationServer.getHandshakeConfiguration());
+  }
+
+  void startFromRemoteRS(ReplServerStartMsg inReplServerStartMsg, ReplicationServerCfg handshakeConfiguration)
+  {
     localGenerationId = -1;
     ReentrantLock peerLock = null;
     try
@@ -605,15 +616,39 @@ public class ReplicationServerHandler extends ServerHandler
         return;
       }
 
-      if (replicationServerDomain.isAlreadyConnectedToRS(this))
+      final ReplServerStartMsg outReplServerStartMsg;
+      final long committedGenerationId;
+      final long topologyVersion;
+      final TopologyMsg outTopoMsg;
+      try
+      {
+        if (replicationServerDomain.isAlreadyConnectedToRS(this))
+        {
+          releaseDomainLock();
+          abortStart(null);
+          return;
+        }
+
+        localGenerationId = replicationServerDomain.getGenerationId();
+        outReplServerStartMsg = createReplServerStartMsg();
+        committedGenerationId = generationIdAfterHandshake();
+        topologyVersion = replicationServerDomain.getRSTopologyVersion();
+        outTopoMsg = getProtocolVersion() > ProtocolVersion.REPLICATION_PROTOCOL_V1
+            ? replicationServerDomain.createTopologyMsgForRS(committedGenerationId) : null;
+      }
+      finally
+      {
+        releaseDomainLock();
+      }
+
+      final BooleanSupplier configurationIsCurrent = () -> !replicationServer.incomingHandshakesStopped()
+          && replicationServer.getHandshakeConfiguration() == handshakeConfiguration;
+      if (!configurationIsCurrent.getAsBoolean())
       {
         abortStart(null);
         return;
       }
-
-      this.localGenerationId = replicationServerDomain.getGenerationId();
-      ReplServerStartMsg outReplServerStartMsg = sendStartToRemote();
-
+      send(outReplServerStartMsg);
       logStartHandshakeRCVandSND(inReplServerStartMsg, outReplServerStartMsg);
 
       /*
@@ -626,63 +661,48 @@ public class ReplicationServerHandler extends ServerHandler
       }
 
       TopologyMsg inTopoMsg = null;
-      if (getProtocolVersion() > ProtocolVersion.REPLICATION_PROTOCOL_V1)
+      if (outTopoMsg != null)
       {
-        /*
-        Only protocol version above V1 has a phase 2 handshake
-        NOW PROCEED WITH SECOND PHASE OF HANDSHAKE:
-        TopologyMsg then TopologyMsg (with a RS)
-        wait and process Topo from remote RS
-        */
-        inTopoMsg = waitAndProcessTopoFromRemoteRS();
-        if (inTopoMsg == null)
+        // The initiator sends the first TopologyMsg. Neither wire operation needs the domain lock.
+        inTopoMsg = waitForTopoFromRemoteRS();
+        if (inTopoMsg == null || !isHandshakeStateCurrent(configurationIsCurrent, localGenerationId))
         {
-          // Simultaneous cross connect.
           abortStart(null);
           return;
         }
 
-        // send our own TopologyMsg to remote RS
-        TopologyMsg outTopoMsg = replicationServerDomain
-            .createTopologyMsgForRS();
         sendTopoInfo(outTopoMsg);
-
         logTopoHandshakeRCVandSND(inTopoMsg, outTopoMsg);
       }
-      else
-      {
-        // Terminate connection from a V1 RS
 
-        // if the remote RS and the local RS have the same genID
-        // then it's ok and nothing else to do
-        if (generationId == localGenerationId)
-        {
-          if (logger.isTraceEnabled())
-          {
-            logger.trace("In " + replicationServer.getMonitorInstanceName()
-                + " " + this + " RS V1 with serverID=" + serverId
-                + " is connected with the right generation ID");
-          }
-        } else
-        {
-          checkGenerationId();
-        }
-        /*
-        Note: the supported scenario for V1->V2 upgrade is to upgrade 1 by 1
-        all the servers of the topology. We prefer not not send a TopologyMsg
-        for giving partial/false information to the V2 servers as for
-        instance we don't have the connected DS of the V1 RS...When the V1
-        RS will be upgraded in his turn, topo info will be sent and accurate.
-        That way, there is  no risk to have false/incomplete information in
-        other servers.
-        */
+      if (!lockCurrentHandshake(configurationIsCurrent))
+      {
+        abortStart(null);
+        return;
       }
 
-      replicationServerDomain.register(this);
+      final boolean refreshTopology = inTopoMsg != null
+          && topologyVersion != replicationServerDomain.getRSTopologyVersion();
+      if (inTopoMsg != null || generationId != localGenerationId)
+      {
+        checkGenerationId();
+      }
+      else if (logger.isTraceEnabled())
+      {
+        logger.trace("In " + replicationServer.getMonitorInstanceName()
+            + " " + this + " RS V1 with serverID=" + serverId
+            + " is connected with the right generation ID");
+      }
+
+      if (!registerCurrentHandshake(configurationIsCurrent, committedGenerationId))
+      {
+        abortStart(null);
+        return;
+      }
 
       // Process TopologyMsg sent by remote RS: store matching new info
       // (this will also warn our connected DSs of the new received info)
-      if (inTopoMsg!=null)
+      if (inTopoMsg != null)
       {
         replicationServerDomain.receiveTopoInfoFromRS(inTopoMsg, this, false);
       }
@@ -691,6 +711,10 @@ public class ReplicationServerHandler extends ServerHandler
           replicationServerDomain.getBaseDN(), session.getReadableRemoteAddress());
 
       super.finalizeStart();
+      if (refreshTopology)
+      {
+        replicationServerDomain.enqueueRSTopologyAfterHandshake();
+      }
     }
     catch (PacketTooLargeException e)
     {
@@ -737,15 +761,58 @@ public class ReplicationServerHandler extends ServerHandler
         && replicationServerDomain.tryLock(Math.max(0, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())));
   }
 
+  /** Locks the domain only if this handshake still describes the current state. */
+  private boolean lockCurrentHandshake(BooleanSupplier configurationIsCurrent)
+      throws DirectoryException, InterruptedException
+  {
+    lockDomainNoTimeout();
+    boolean current = false;
+    try
+    {
+      current = isHandshakeStateCurrent(configurationIsCurrent, localGenerationId)
+          && !replicationServerDomain.isAlreadyConnectedToRS(this);
+      return current;
+    }
+    finally
+    {
+      if (!current)
+      {
+        releaseDomainLock();
+      }
+    }
+  }
+
+  private boolean isHandshakeStateCurrent(BooleanSupplier configurationIsCurrent, long expectedGenerationId)
+  {
+    return replicationServerDomain.getGenerationId() == expectedGenerationId && configurationIsCurrent.getAsBoolean();
+  }
+
+  private boolean registerCurrentHandshake(BooleanSupplier configurationIsCurrent, long committedGenerationId)
+  {
+    if (!isHandshakeStateCurrent(configurationIsCurrent, committedGenerationId))
+    {
+      return false;
+    }
+    replicationServerDomain.register(this);
+    // A configuration change can scan the registered handlers without the domain lock.
+    return isHandshakeStateCurrent(configurationIsCurrent, committedGenerationId);
+  }
+
+  private long generationIdAfterHandshake()
+  {
+    // Match setDomainGenerationIdOnStart(), which rejects invalid wire values below -1.
+    return localGenerationId <= 0 && generationId >= -1 ? generationId : localGenerationId;
+  }
+
   /**
-   * Wait receiving the TopologyMsg from the remote RS and process it.
+   * Wait for the TopologyMsg from the remote RS.
    * @return the topologyMsg received or {@code null} if stop was received.
    * @throws DirectoryException
    * @throws IOException
    *           If the session failed, which the caller reports as it does a
    *           failure of the session in the first phase of the handshake.
    */
-  private TopologyMsg waitAndProcessTopoFromRemoteRS()
+  private TopologyMsg waitForTopoFromRemoteRS()
       throws DirectoryException, IOException
   {
     ReplicationMsg msg;
@@ -790,10 +857,12 @@ public class ReplicationServerHandler extends ServerHandler
       weight = rsInfo.getWeight();
     }
 
-    /*
-    if the remote RS and the local RS have the same genID
-    then it's ok and nothing else to do
-    */
+    return inTopoMsg;
+  }
+
+  /** Applies a generation learned during the handshake or warns about incompatible generations. */
+  private void checkGenerationId()
+  {
     if (generationId == localGenerationId)
     {
       if (logger.isTraceEnabled())
@@ -803,34 +872,17 @@ public class ReplicationServerHandler extends ServerHandler
             + " is connected with the right generation ID, same as local ="
             + generationId);
       }
+      return;
     }
-    else
-    {
-      checkGenerationId();
-    }
-
-    return inTopoMsg;
-  }
-
-  /**
-   * Checks local generation ID against the remote RS one,
-   * and logs Warning messages if needed.
-   */
-  private void checkGenerationId()
-  {
     if (localGenerationId <= 0)
     {
-      // The local RS is not initialized - take the one received
-      // WARNING: Must be done before computing topo message to send to peer
-      // server as topo message must embed valid generation id for our server
+      // The handshake already advertised this generation where the protocol requires it.
       setDomainGenerationIdOnStart(generationId);
       return;
     }
 
     // the local RS is initialized
-    if (generationId > 0
-        // the remote RS is initialized. If not, there's nothing to do anyway.
-        && generationId != localGenerationId)
+    if (generationId > 0)
     {
       /* Either:
        *
@@ -1101,7 +1153,7 @@ public class ReplicationServerHandler extends ServerHandler
    * {@link HostPort#equals(Object)} does with it: {@link HostPort#isEquivalentTo(HostPort)}
    * resolves both hosts and answers {@code false} for a name it cannot resolve, even
    * against that same name. The peer which names one is the peer of the fall back of
-   * {@code ReplicationServer.setServerURL()}, whose own host name the rest of the topology
+   * {@code ReplicationServer.serverURLFor()}, whose own host name the rest of the topology
    * has no reason to resolve, and it is the peer the addresses are there for. What that
    * gives up is two servers which share a server id and both name one unresolvable name on
    * one port: they are read as one, as two servers which name the same resolvable address

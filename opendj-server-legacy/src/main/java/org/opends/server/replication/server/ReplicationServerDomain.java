@@ -276,6 +276,8 @@ public class ReplicationServerDomain extends MonitorProvider<MonitorProviderCfg>
   }
 
   private final Object pendingStatusMessagesLock = new Object();
+  @GuardedBy("pendingStatusMessagesLock")
+  private long rsTopologyVersion;
 
   /** Changes accepted directly from DSs, which this RS owes to every peer in the mesh. */
   private final ServerState directUpdates = new ServerState();
@@ -1418,7 +1420,7 @@ public class ReplicationServerDomain extends MonitorProvider<MonitorProviderCfg>
         {
           // Update the remote replication servers with our list
           // of connected LDAP servers
-          pendingStatusMessages.enqueueTopoInfoToAllRSs();
+          enqueueRSTopologyChange();
         }
         // Warn our DSs that a RS or DS has quit (does not use this
         // handler as already removed from list)
@@ -1505,7 +1507,7 @@ public class ReplicationServerDomain extends MonitorProvider<MonitorProviderCfg>
       {
         // Update the remote replication servers with our list
         // of connected LDAP servers
-        pendingStatusMessages.enqueueTopoInfoToAllRSs();
+        enqueueRSTopologyChange();
       }
       // Warn our DSs that a RS or DS has quit (does not use this
       // handler as already removed from list)
@@ -2064,6 +2066,12 @@ public class ReplicationServerDomain extends MonitorProvider<MonitorProviderCfg>
    */
   public TopologyMsg createTopologyMsgForRS()
   {
+    return createTopologyMsgForRS(generationId);
+  }
+
+  /** Builds a handshake snapshot with the generation to advertise on the wire. */
+  TopologyMsg createTopologyMsgForRS(long advertisedGenerationId)
+  {
     List<DSInfo> dsInfos = new ArrayList<>();
     for (DataServerHandler dsHandler : connectedDSs.values())
     {
@@ -2071,7 +2079,7 @@ public class ReplicationServerDomain extends MonitorProvider<MonitorProviderCfg>
     }
 
     // Create info for the local RS
-    List<RSInfo> rsInfos = newArrayList(toRSInfo(localReplicationServer, generationId));
+    List<RSInfo> rsInfos = newArrayList(toRSInfo(localReplicationServer, advertisedGenerationId));
 
     return new TopologyMsg(dsInfos, rsInfos);
   }
@@ -2482,6 +2490,32 @@ public class ReplicationServerDomain extends MonitorProvider<MonitorProviderCfg>
     synchronized (pendingStatusMessagesLock)
     {
       pendingStatusMessages.enqueueTopoInfoToAllDSsExcept(dsHandler);
+      enqueueRSTopologyChange();
+    }
+    statusAnalyzer.notifyPendingStatusMessage();
+  }
+
+  /** Called with pendingStatusMessagesLock held when the advertised topology changes. */
+  private void enqueueRSTopologyChange()
+  {
+    rsTopologyVersion++;
+    pendingStatusMessages.enqueueTopoInfoToAllRSs();
+  }
+
+  /** Returns the current version of the topology advertised to peer replication servers. */
+  long getRSTopologyVersion()
+  {
+    synchronized (pendingStatusMessagesLock)
+    {
+      return rsTopologyVersion;
+    }
+  }
+
+  /** The status analyzer may have broadcast a change before this peer was registered. */
+  void enqueueRSTopologyAfterHandshake()
+  {
+    synchronized (pendingStatusMessagesLock)
+    {
       pendingStatusMessages.enqueueTopoInfoToAllRSs();
     }
     statusAnalyzer.notifyPendingStatusMessage();

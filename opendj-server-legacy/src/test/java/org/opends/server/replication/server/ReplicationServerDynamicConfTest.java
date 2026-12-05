@@ -26,6 +26,7 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -35,6 +36,11 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.SortedSet;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -48,10 +54,12 @@ import org.opends.server.core.DirectoryServer;
 import org.opends.server.replication.ReplicationTestCase;
 import org.opends.server.replication.common.CSNGenerator;
 import org.opends.server.replication.protocol.DeleteMsg;
+import org.opends.server.replication.protocol.Session;
 import org.opends.server.replication.server.changelog.api.ChangelogException;
 import org.opends.server.replication.service.ReplicationBroker;
 import org.opends.server.types.VirtualAttributeRule;
 import org.forgerock.opendj.ldap.DN;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -449,78 +457,101 @@ public class ReplicationServerDynamicConfTest extends ReplicationTestCase
     assertNothingLeftBehind(rsServerId);
   }
 
-  /**
-   * Tests that a port change whose wait for the previous listen thread is interrupted still
-   * leaves this replication server listening: the new port is served before the previous one
-   * is released, so an interrupt can only cut short the wait for a thread which is already
-   * stopping, never leave the replication server with no listener at all.
-   * <p>
-   * A connection which is accepted and then says nothing keeps the previous listen thread in
-   * its handshake instead of at {@code accept()}, so closing its socket does not stop it
-   * before the wait even begins: {@code Thread.join()} only throws while the thread it waits
-   * for is alive, so without that connection this test would pass over the interruption
-   * instead of exercising it. {@code interruptedListenThreadStops} tells the two apart.
-   * <p>
-   * That the connection is accepted is waited for on both sides of it, see
-   * {@link #waitForListenThread(int, int, boolean)}: connecting only proves the port is bound.
-   */
-  @Test
-  public void replServerKeepsListeningWhenAPortChangeIsInterrupted() throws Exception
+  @DataProvider
+  public Object[][] portChangeInterruptStatus()
+  {
+    return new Object[][] { { false }, { true } };
+  }
+
+  @Test(dataProvider = "portChangeInterruptStatus")
+  public void replServerChangesPortsWhileAnAcceptedHandshakeIsPending(boolean interrupted) throws Exception
   {
     TestCaseUtils.startServer();
-
-    ReplicationServer replicationServer = null;
-    try
+    final int[] ports = TestCaseUtils.findFreePorts(2);
+    final String dbDirName = "replServerChangesPortsWithHandshakePendingDb";
+    final ReplicationServer rs = new ReplicationServer(
+        new ReplServerFakeConfiguration(ports[0], dbDirName, 0, 1, 0, 0, null));
+    final ExecutorService configuration = Executors.newSingleThreadExecutor();
+    ReplicationBroker broker = null;
+    try (Socket socket = new Socket("127.0.0.1", ports[0]);
+         Session pending = getReplSessionSecurity().createClientSession(socket, 10000))
     {
-      final int[] ports = TestCaseUtils.findFreePorts(2);
-      final String dbDirName = "replServerKeepsListeningWhenAPortChangeIsInterruptedDb";
-      replicationServer = new ReplicationServer(
-          new ReplServerFakeConfiguration(ports[0], dbDirName, 0, 1, 0, 0, null));
-      assertTrue(replicationServer.isListening());
+      assertTrue(pending.isEncrypted());
+      final ConfigChangeResult ccr = configuration.submit(() -> {
+        if (interrupted)
+        {
+          Thread.currentThread().interrupt();
+        }
+        try
+        {
+          return rs.applyConfigurationChange(
+              new ReplServerFakeConfiguration(ports[1], dbDirName, 0, 1, 0, 0, null));
+        }
+        finally
+        {
+          assertEquals(Thread.interrupted(), interrupted, "the port change should preserve interrupt status");
+        }
+      }).get(8, TimeUnit.SECONDS);
 
-      final int interruptsBefore = ReplicationServer.interruptedListenThreadStops.get();
-      final ConfigChangeResult ccr;
-      try (Socket silent = new Socket())
-      {
-        // The listen thread has to be inside accept() before the connection is made, and to
-        // have left it afterwards: a connection completes against the listen backlog of the
-        // kernel, so it does not prove that the thread which serves it ever ran.
-        final int serverId = replicationServer.getServerId();
-        waitForListenThread(serverId, ports[0], true);
-        silent.connect(new InetSocketAddress("127.0.0.1", ports[0]), 5000);
-        waitForListenThread(serverId, ports[0], false);
-
-        // Thread.join() throws InterruptedException at once when the interrupt status is
-        // already set, i.e. this interrupts the port change in its wait for the listen thread.
-        // What runs until that wait — binding the new port, resolving the server URL, starting
-        // the new listen thread — has to fit in the handshake timeout of the silent connection,
-        // MultimasterReplication.getConnectionTimeoutMS(), 5s by default: that handshake is
-        // what keeps the previous listen thread alive, hence what makes the wait for it block.
-        Thread.currentThread().interrupt();
-        ccr = replicationServer.applyConfigurationChange(
-            new ReplServerFakeConfiguration(ports[1], dbDirName, 0, 1, 0, 0, null));
-      }
-      // Cleared for the rest of this test, and for whatever runs next in this thread.
-      final boolean interrupted = Thread.interrupted();
-
-      assertEquals(ReplicationServer.interruptedListenThreadStops.get(), interruptsBefore + 1,
-          "the port change should have been interrupted in its wait for the previous listen"
-              + " thread, otherwise this test does not test that interruption");
-      assertTrue(interrupted, "the interrupted port change should have restored the interrupt status");
       assertEquals(ccr.getResultCode(), ResultCode.SUCCESS);
-      assertEquals(replicationServer.getReplicationPort(), ports[1],
-          "the replication server should have switched to the new listen port");
-      assertTrue(replicationServer.isListening(),
-          "an interrupted port change must not leave the replication server without a listener");
-
-      // and it must be usable on the new port.
-      ReplicationBroker broker = openReplicationSession(
-          DN.valueOf(TEST_ROOT_DN_STRING), 1, 10, ports[1], 1000);
-      assertTrue(broker.getCurrentSendWindow() != 0);
+      assertEquals(rs.getReplicationPort(), ports[1]);
+      broker = openReplicationSession(DN.valueOf(TEST_ROOT_DN_STRING), 1, 10, ports[1], 1000);
+      assertTrue(broker.isConnected());
     }
     finally
     {
-      remove(replicationServer);
+      configuration.shutdownNow();
+      stop(broker);
+      remove(rs);
+    }
+  }
+
+  @Test
+  public void shutdownReleasesANewPortBoundByAnInFlightConfigurationChange() throws Exception
+  {
+    TestCaseUtils.startServer();
+    final int[] ports = TestCaseUtils.findFreePorts(2);
+    final String db = "shutdownDuringPortChangeDb";
+    final ReplicationServer rs = new ReplicationServer(new ReplServerFakeConfiguration(ports[0], db, 0, 1, 0, 0, null));
+    final CountDownLatch boundNewPort = new CountDownLatch(1);
+    final CountDownLatch finishPortChange = new CountDownLatch(1);
+    final ExecutorService configuration = Executors.newSingleThreadExecutor();
+    try
+    {
+      final Future<ConfigChangeResult> change = configuration.submit(() -> rs.applyConfigurationChange(
+          new ReplServerFakeConfiguration(ports[1], db, 0, 1, 0, 0, null)
+          {
+            @Override
+            public SortedSet<String> getReplicationServer()
+            {
+              boundNewPort.countDown();
+              try
+              {
+                assertTrue(finishPortChange.await(10, TimeUnit.SECONDS));
+              }
+              catch (InterruptedException e)
+              {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+              }
+              return super.getReplicationServer();
+            }
+          }));
+      assertTrue(boundNewPort.await(10, TimeUnit.SECONDS), "the port switch should have bound the replacement socket");
+      rs.shutdown();
+      finishPortChange.countDown();
+      final ConfigChangeResult result = change.get(10, TimeUnit.SECONDS);
+      try (ServerSocket replacement = new ServerSocket(ports[1]))
+      {
+        assertTrue(replacement.isBound());
+      }
+      assertEquals(result.getResultCode(), ResultCode.UNAVAILABLE);
+    }
+    finally
+    {
+      finishPortChange.countDown();
+      configuration.shutdownNow();
+      remove(rs);
     }
   }
 
@@ -679,10 +710,8 @@ public class ReplicationServerDynamicConfTest extends ReplicationTestCase
    * pinned here rather than left to the comment above it.
    * <p>
    * The connection served is one no session can be built on, which is the other half of
-   * what the listen loop reports: the accepted socket is closed, so setting its options
-   * fails at once where a socket connected to nothing would spend the whole connection
-   * timeout inside the SSL handshake. It was connected before it was closed, so it still
-   * names the peer the report is about, which is what the report is read for here.
+   * what the listen loop reports: setting options on the accepted socket fails before
+   * the TLS handshake. The connected socket supplies the address named in the report.
    */
   @Test
   public void listenThreadDoesNotWaitAfterAFailureWhichFollowedAConnection() throws Exception
@@ -699,10 +728,9 @@ public class ReplicationServerDynamicConfTest extends ReplicationTestCase
       final ReplicationServer listeningServer = replicationServer;
 
       connectedTo = new ServerSocket(0);
-      final Socket served = new Socket();
-      served.connect(new InetSocketAddress("127.0.0.1", connectedTo.getLocalPort()), 10000);
+      final CountDownLatch handled = new CountDownLatch(1);
+      final Socket served = servedConnectionTo(connectedTo.getLocalPort(), handled);
       final String servedAddress = served.getRemoteSocketAddress().toString();
-      served.close();
 
       final int attempts = 4;
       final String acceptFailure = "accept() fails the way it fails without a file descriptor left";
@@ -739,6 +767,7 @@ public class ReplicationServerDynamicConfTest extends ReplicationTestCase
         try
         {
           listeningServer.runListen(failingSocket);
+          assertTrue(handled.await(5, TimeUnit.SECONDS), "the worker should finish failed session setup");
         }
         finally
         {
@@ -833,9 +862,10 @@ public class ReplicationServerDynamicConfTest extends ReplicationTestCase
            * one warning, the first failure of a fresh throttle being a warning either way,
            * so the call site would be pinned by nothing.
            */
-          final Socket reported = servedConnectionTo(connectedToPort);
-          peers.add(reported.getRemoteSocketAddress().toString());
-          final Socket suppressed = servedConnectionTo(connectedToPort);
+          final CountDownLatch handled = new CountDownLatch(2);
+          final Socket first = servedConnectionTo(connectedToPort, handled);
+          peers.add(first.getRemoteSocketAddress().toString());
+          final Socket second = servedConnectionTo(connectedToPort, handled);
 
           final AtomicInteger accepts = new AtomicInteger();
           /*
@@ -854,11 +884,11 @@ public class ReplicationServerDynamicConfTest extends ReplicationTestCase
               final int attempt = accepts.incrementAndGet();
               if (attempt == 1)
               {
-                return reported;
+                return first;
               }
               if (attempt == 2)
               {
-                return suppressed;
+                return second;
               }
               if (attempt >= 4)
               {
@@ -871,6 +901,7 @@ public class ReplicationServerDynamicConfTest extends ReplicationTestCase
           try
           {
             listeningServer.runListen(failingSocket);
+            assertTrue(handled.await(5, TimeUnit.SECONDS), "both workers should finish failed session setup");
           }
           finally
           {
@@ -913,17 +944,25 @@ public class ReplicationServerDynamicConfTest extends ReplicationTestCase
     }
   }
 
-  /**
-   * Returns a socket connected to the provided port and closed, which is a connection no
-   * replication session can be started on: setting the options of a closed socket fails at
-   * once, where a socket connected to nothing would spend the whole connection timeout
-   * inside the SSL handshake.
-   */
-  private Socket servedConnectionTo(int port) throws IOException
+  /** Creates an accepted socket which reports when the worker finishes a failed setup. */
+  private Socket servedConnectionTo(int port, CountDownLatch closed) throws IOException
   {
-    final Socket socket = new Socket();
+    final Socket socket = new Socket()
+    {
+      @Override
+      public void setTcpNoDelay(boolean on) throws SocketException
+      {
+        throw new SocketException("synthetic session setup failure");
+      }
+
+      @Override
+      public void close() throws IOException
+      {
+        super.close();
+        closed.countDown();
+      }
+    };
     socket.connect(new InetSocketAddress("127.0.0.1", port), 10000);
-    socket.close();
     return socket;
   }
 
@@ -939,66 +978,6 @@ public class ReplicationServerDynamicConfTest extends ReplicationTestCase
       }
     }
     return warnings;
-  }
-
-  /**
-   * Waits for the listen thread of the provided replication server and port to be inside
-   * {@code accept()}, or to have left it.
-   * <p>
-   * A connection completes against the listen backlog of the kernel, and
-   * {@code isListening()} only tells that the socket is bound — the listen thread is
-   * started after it — so neither of them proves that thread ever ran. Waiting for it to be
-   * inside {@code accept()} before connecting is what makes the second wait conclusive: the
-   * thread can then only have left {@code accept()} for the connection this test made. That
-   * rests on it being the only connection the port ever gets — a stale broker of an earlier
-   * test reconnecting to a recycled port would satisfy the second wait spuriously.
-   * <p>
-   * Having left {@code accept()} does not mean the connection is served yet — the thread is
-   * typically still warming up towards its handshake. What the second wait establishes is
-   * that the thread is off {@code accept()} and cannot terminate until its socket is
-   * closed, which is what stopping it does.
-   *
-   * @param serverId
-   *          the server id of the replication server whose listen thread is waited for
-   * @param port
-   *          the port that listen thread listens on
-   * @param accepting
-   *          {@code true} to wait for that thread to be inside {@code accept()},
-   *          {@code false} to wait for it to have left it
-   */
-  private void waitForListenThread(int serverId, int port, boolean accepting) throws Exception
-  {
-    final String listenThread =
-        "replication server rs(" + serverId + ") connection listener on port " + port;
-    final long deadline = System.currentTimeMillis() + 60000;
-    while (System.currentTimeMillis() < deadline)
-    {
-      for (Map.Entry<Thread, StackTraceElement[]> entry : Thread.getAllStackTraces().entrySet())
-      {
-        if (entry.getKey().getName().toLowerCase(Locale.ROOT).equals(listenThread)
-            && isAccepting(entry.getValue()) == accepting)
-        {
-          return;
-        }
-      }
-      // Each iteration is a full VM thread dump: poll slowly enough for the failure path
-      // not to be dominated by them, the passing case returns within an iteration or two.
-      Thread.sleep(50);
-    }
-    fail("the listen thread on port " + port
-        + (accepting ? " never reached accept()" : " never accepted the connection made to it"));
-  }
-
-  private boolean isAccepting(StackTraceElement[] stackTrace)
-  {
-    for (StackTraceElement frame : stackTrace)
-    {
-      if ("java.net.ServerSocket".equals(frame.getClassName()) && frame.getMethodName().contains("accept"))
-      {
-        return true;
-      }
-    }
-    return false;
   }
 
   /**
