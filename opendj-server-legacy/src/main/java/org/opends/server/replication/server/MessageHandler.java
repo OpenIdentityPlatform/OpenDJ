@@ -34,7 +34,6 @@ import org.opends.server.replication.common.CSN;
 import org.opends.server.replication.common.ServerState;
 import org.opends.server.replication.protocol.UpdateMsg;
 import org.opends.server.replication.server.changelog.api.ChangelogException;
-import org.opends.server.replication.server.changelog.api.DBCursor;
 import org.opends.server.types.DirectoryException;
 import org.opends.server.types.InitializationException;
 
@@ -653,23 +652,18 @@ class MessageHandler extends MonitorProvider<MonitorProviderCfg>
    */
   private boolean fillLateQueue() throws ChangelogException
   {
-    boolean contributesToDomainState = false;
-    try (DBCursor<UpdateMsg> cursor = replicationServerDomain.getCursorFrom(serverState);)
-    {
+    return replicationServerDomain.readChangelog(serverState, false, cursor -> {
+      boolean contributesToDomainState = false;
       while (cursor.next() && isLateQueueBelowThreshold())
       {
         UpdateMsg msg = cursor.getRecord();
         lateQueue.add(msg);
         contributesToDomainState |= msg.contributesToDomainState();
       }
-    }
 
-    // If we stopped because we filled the queue, set contributesToDomainState to true
-    if (!contributesToDomainState && !isLateQueueBelowThreshold())
-    {
-      contributesToDomainState = true;
-    }
-    return contributesToDomainState;
+      // A full queue may have more changes from the domain waiting in the database.
+      return contributesToDomainState || !isLateQueueBelowThreshold();
+    });
   }
 
   private boolean isLateQueueBelowThreshold()
@@ -717,17 +711,19 @@ class MessageHandler extends MonitorProvider<MonitorProviderCfg>
 
   private CSN findOldestCSNFromReplicaDBs()
   {
-    try (DBCursor<UpdateMsg> cursor = replicationServerDomain.getCursorFrom(serverState))
+    try
     {
-      while (cursor.next())
-      {
-        final UpdateMsg record = cursor.getRecord();
-        if (record.contributesToDomainState())
+      return replicationServerDomain.readChangelog(serverState, null, cursor -> {
+        while (cursor.next())
         {
-          return record.getCSN();
+          final UpdateMsg record = cursor.getRecord();
+          if (record.contributesToDomainState())
+          {
+            return record.getCSN();
+          }
         }
-      }
-      return null;
+        return null;
+      });
     }
     catch (ChangelogException e)
     {
