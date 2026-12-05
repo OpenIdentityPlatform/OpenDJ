@@ -532,11 +532,6 @@ public class ReplicationServer
     }
   }
 
-  boolean isShuttingDown()
-  {
-    return shutdown.get();
-  }
-
   boolean incomingHandshakesStopped()
   {
     return incomingHandshakeExecutor.isShutdown();
