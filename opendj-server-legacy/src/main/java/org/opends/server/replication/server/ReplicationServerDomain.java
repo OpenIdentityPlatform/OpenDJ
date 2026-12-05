@@ -129,6 +129,11 @@ public class ReplicationServerDomain extends MonitorProvider<MonitorProviderCfg>
   private final Map<Integer, ReplicationServerHandler> connectedRSs = new ConcurrentHashMap<>();
 
   private final ReplicationDomainDB domainDB;
+  /** Covers catch-up and monitoring reads, including those of handlers already unregistered. */
+  private final ReentrantReadWriteLock changelogReadLock = new ReentrantReadWriteLock(true);
+  @GuardedBy("changelogReadLock")
+  private boolean acceptChangelogReads = true;
+
   /** The ReplicationServer that created the current instance. */
   private final ReplicationServer localReplicationServer;
 
@@ -1645,6 +1650,33 @@ public class ReplicationServerDomain extends MonitorProvider<MonitorProviderCfg>
     return domainDB.getCursorFrom(baseDN, startAfterServerState, options);
   }
 
+  @FunctionalInterface
+  interface ChangelogRead<T>
+  {
+    T read(DBCursor<UpdateMsg> cursor) throws ChangelogException;
+  }
+
+  /** Reads and closes the cursor on its owning thread before releasing the shutdown barrier. */
+  <T> T readChangelog(ServerState startState, T resultWhenStopped, ChangelogRead<T> read) throws ChangelogException
+  {
+    changelogReadLock.readLock().lock();
+    try
+    {
+      if (!acceptChangelogReads)
+      {
+        return resultWhenStopped;
+      }
+      try (DBCursor<UpdateMsg> cursor = getCursorFrom(startState))
+      {
+        return read.read(cursor);
+      }
+    }
+    finally
+    {
+      changelogReadLock.readLock().unlock();
+    }
+  }
+
   /**
    * Get the baseDN.
    *
@@ -2025,6 +2057,18 @@ public class ReplicationServerDomain extends MonitorProvider<MonitorProviderCfg>
 
     stopAllServers(true);
     statusAnalyzer.shutdown();
+
+    // Connection teardown can unregister a handler before its reader or writer exits.
+    // The changelog must stay open until even those untracked reads have closed their cursors.
+    changelogReadLock.writeLock().lock();
+    try
+    {
+      acceptChangelogReads = false;
+    }
+    finally
+    {
+      changelogReadLock.writeLock().unlock();
+    }
   }
 
   /**
