@@ -1959,22 +1959,20 @@ public class ReplicationServer
       }
     }
 
-    // Changed the group id ?
-    if (config.getGroupId() != oldConfig.getGroupId())
+    final boolean groupIdChanged = config.getGroupId() != oldConfig.getGroupId();
+    if (groupIdChanged)
     {
-      // Have a new group id: Disconnect every servers.
       for (ReplicationServerDomain domain : getReplicationServerDomains())
       {
         domain.stopAllServers(true);
       }
     }
 
-    // Set a potential new weight
-    if (oldConfig.getWeight() != config.getWeight())
+    if (groupIdChanged || oldConfig.getWeight() != config.getWeight())
     {
-      // Broadcast the new weight the the whole topology. This will make some
-      // DSs reconnect (if needed) to other RSs according to the new weight of
-      // this RS.
+      // A handshake using the new group may have captured the topology before
+      // stopAllServers removed the old DSs. Invalidate that snapshot and notify
+      // peers that have already registered.
       broadcastConfigChange();
     }
 

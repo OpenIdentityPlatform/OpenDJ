@@ -525,14 +525,16 @@ public class ReplicationServerHandler extends ServerHandler
         }
 
         final long committedGenerationId = generationIdAfterHandshake();
-        refreshTopology = topologyVersion != replicationServerDomain.getRSTopologyVersion()
-            || advertisedGenerationId != committedGenerationId;
         checkGenerationId();
         if (!registerCurrentHandshake(configurationIsCurrent, committedGenerationId))
         {
           abortStart(null);
           return false;
         }
+        // A live configuration change can broadcast without taking the domain lock.
+        // Compare after registration so a broadcast cannot miss the peer after this check.
+        refreshTopology = topologyVersion != replicationServerDomain.getRSTopologyVersion()
+            || advertisedGenerationId != committedGenerationId;
         replicationServerDomain.receiveTopoInfoFromRS(inTopoMsg, this, false);
       }
       else if (advertisePeerGeneration)
@@ -681,8 +683,6 @@ public class ReplicationServerHandler extends ServerHandler
         return;
       }
 
-      final boolean refreshTopology = inTopoMsg != null
-          && topologyVersion != replicationServerDomain.getRSTopologyVersion();
       if (inTopoMsg != null || generationId != localGenerationId)
       {
         checkGenerationId();
@@ -699,6 +699,10 @@ public class ReplicationServerHandler extends ServerHandler
         abortStart(null);
         return;
       }
+
+      // Compare after registration because a configuration broadcast does not take the domain lock.
+      final boolean refreshTopology = inTopoMsg != null
+          && topologyVersion != replicationServerDomain.getRSTopologyVersion();
 
       // Process TopologyMsg sent by remote RS: store matching new info
       // (this will also warn our connected DSs of the new received info)
