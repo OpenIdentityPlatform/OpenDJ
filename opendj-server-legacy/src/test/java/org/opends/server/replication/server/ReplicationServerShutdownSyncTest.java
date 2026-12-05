@@ -96,7 +96,7 @@ import org.testng.annotations.Test;
  * {@link #thePeerWhoseHandshakeIsInFlightIsStillToldTheReplicaWentOffline()} and
  * {@link #theShutdownWaitsForEveryPeerToBeToldTheReplicaWentOffline()} pin the outcome those
  * waits exist for, on peers connected through the real handshake, and
- * {@link #thePeerWhoseHandshakeCompletesAfterTheShutdownIsStoppedNotServed()} pins what the
+ * {@link #thePendingPeerHandshakeIsClosedByShutdown()} pins what the
  * shutdown still does to a handshake which outlasts the wait.
  */
 @SuppressWarnings("javadoc")
@@ -1912,8 +1912,7 @@ public class ReplicationServerShutdownSyncTest extends ReplicationTestCase
 
   /**
    * A peer replication server whose handshake is in flight when the shutdown starts must live
-   * long enough to be told: it is one of the servers the ReplicaOfflineMsg is forwarded to, and
-   * the handshake runs in the very listen thread the shutdown interrupts.
+   * long enough to receive the ReplicaOfflineMsg before shutdown cancels pending handshakes.
    */
   @Test
   public void thePeerWhoseHandshakeIsInFlightIsStillToldTheReplicaWentOffline() throws Exception
@@ -1947,10 +1946,8 @@ public class ReplicationServerShutdownSyncTest extends ReplicationTestCase
       waitForConnectedReplicationServer(domain, REMOTE_RS_ID);
 
       /*
-       * The second peer stops between the two phases of its handshake, which leaves the listen
-       * thread blocked in the receive of the TopologyMsg it owes, the peer not yet registered on
-       * the domain - the state in which the shutdown used to send the interrupt which, once the
-       * handshake got to the startup of its session, tore the peer down. A message nobody can
+       * The second peer withholds its TopologyMsg, so its worker is waiting and the peer is not
+       * yet registered in the domain. A message nobody can
        * forward holds the shutdown in its wait meanwhile, so what the connected peer does with
        * the message published below cannot end the wait before this one has been served.
        * <p>
@@ -2022,7 +2019,7 @@ public class ReplicationServerShutdownSyncTest extends ReplicationTestCase
    * removed from the configuration.
    */
   @Test
-  public void thePeerWhoseHandshakeCompletesAfterTheShutdownIsStoppedNotServed() throws Exception
+  public void thePendingPeerHandshakeIsClosedByShutdown() throws Exception
   {
     final DN baseDN = DN.valueOf(TEST_ROOT_DN_STRING);
     ReplicationServer replicationServer = null;
@@ -2037,44 +2034,12 @@ public class ReplicationServerShutdownSyncTest extends ReplicationTestCase
       handshakingPeer = FakePeerReplicationServer.handshaking(
           replicationPort, HANDSHAKING_RS_ID, baseDN, EMPTY_DN_GENID);
 
-      /*
-       * Nothing is pending, so the wait returns at once and the interrupt lands on the handshake
-       * in flight - on a receive it does not break, where the flag survives until the startup of
-       * the session. The handshake is completed once the shutdown has returned, inside the
-       * connection timeout which bounds that receive: past it the replication server gives the
-       * peer up on its own, without a StopMsg, and completeHandshake() fails on a closed session
-       * rather than letting the case pass for the wrong reason.
-       */
       replicationServer.shutdown();
 
-      handshakingPeer.completeHandshake();
-      final Future<StopMsg> stopped = handshakingPeer.receive(StopMsg.class);
-      StopMsg stopMsg = null;
-      try
-      {
-        stopMsg = stopped.get(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS);
-      }
-      catch (TimeoutException e)
-      {
-        // A served peer keeps receiving heartbeats: its read neither ends nor yields a StopMsg.
-      }
-      assertThat(stopMsg)
-          .as("the peer whose handshake completed after the shutdown was served instead of "
-              + "stopped: no StopMsg within %s ms, its read ended with: %s",
-              SOCKET_TIMEOUT_MS, handshakingPeer.failure())
-          .isNotNull();
-
-      // abortStart() sends the StopMsg when it closes the session, and unregisters the peer after
-      newConnectionTimer().repeatUntilSuccess(new TestTimer.CallableVoid()
-      {
-        @Override
-        public void call() throws Exception
-        {
-          assertThat(domain.getConnectedRSs())
-              .as("the peer whose handshake was aborted by the shutdown stayed registered")
-              .doesNotContainKey(HANDSHAKING_RS_ID);
-        }
-      });
+      // The peer still owes its topology reply, but shutdown has already closed the socket.
+      assertThat(handshakingPeer.receive(StopMsg.class).get(5, TimeUnit.SECONDS)).isNull();
+      assertThat(handshakingPeer.failure()).isInstanceOf(IOException.class);
+      assertThat(domain.getConnectedRSs()).doesNotContainKey(HANDSHAKING_RS_ID);
     }
     finally
     {
@@ -3073,20 +3038,15 @@ public class ReplicationServerShutdownSyncTest extends ReplicationTestCase
    * <p>
    * The registration is not the end of the handshake: {@code startFromRemoteRS()} puts the
    * handler in {@code connectedRSs} before it calls {@code finalizeStart()}, which is what
-   * starts the reader and the writer, and the whole handshake runs in the listen thread of the
-   * replication server. {@link ReplicationServer#shutdown()} interrupts that thread once it is
-   * done waiting for the ReplicaOfflineMsgs, so a handshake which is still in
+   * starts the reader and the writer. {@link ReplicationServer#shutdown()} cancels pending
+   * handshakes once it is done waiting for the ReplicaOfflineMsgs, so a handshake still in
    * {@code Session.waitForStartup()} by then is aborted: the session is closed and the handler
    * unregistered, and the peer is gone before the message could be queued for it, let alone
    * forwarded. Issue #821 recorded that same window, from the dead handler it used to leave
    * behind; {@link #thePeerWhoseHandshakeIsInFlightIsStillToldTheReplicaWentOffline()} pins the
    * part of it the wait now covers, and
-   * {@link #thePeerWhoseHandshakeCompletesAfterTheShutdownIsStoppedNotServed()} the part the
+   * {@link #thePendingPeerHandshakeIsClosedByShutdown()} the part the
    * shutdown still aborts.
-   * <p>
-   * The listen thread serves one handshake at a time, so a peer which is past that window also
-   * puts every connection accepted before it - the collocated directory server of these tests
-   * among them - past it.
    */
   private void waitForConnectedReplicationServer(
       final ReplicationServerDomain domain, final int serverId) throws Exception
@@ -3161,7 +3121,7 @@ public class ReplicationServerShutdownSyncTest extends ReplicationTestCase
 
   /**
    * Whether the handshake of the handler is over, so that the interrupt
-   * {@link ReplicationServer#shutdown()} sends to its listen thread can no longer abort it:
+   * {@link ReplicationServer#shutdown()} sends to its handshake workers can no longer abort it:
    * {@code ServerHandler.finalizeStart()} registers the handler as a monitor provider by its
    * last statement, after the reader and the writer have been started.
    */
