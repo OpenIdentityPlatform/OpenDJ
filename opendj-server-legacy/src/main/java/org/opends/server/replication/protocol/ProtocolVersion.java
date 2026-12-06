@@ -95,16 +95,13 @@ public class ProtocolVersion
    */
   public static final short REPLICATION_PROTOCOL_V8 = 8;
 
-  /** Correlates import preparation acknowledgements and refusals with their initialization headers. */
+  /** Correlates initialization replies and adds optional peer changelog coverage. */
   public static final short REPLICATION_PROTOCOL_V9 = 9;
-
-  /** Adds changelog coverage requests and replies between replication servers. */
-  public static final short REPLICATION_PROTOCOL_V10 = 10;
 
   /**
    * The replication protocol version used by the instance of RS/DS in this VM.
    */
-  private static final short CURRENT_VERSION = REPLICATION_PROTOCOL_V10;
+  private static final short CURRENT_VERSION = REPLICATION_PROTOCOL_V9;
 
   /**
    * Gets the current version of the replication protocol.

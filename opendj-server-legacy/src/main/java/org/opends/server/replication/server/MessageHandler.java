@@ -190,8 +190,14 @@ class MessageHandler extends MonitorProvider<MonitorProviderCfg>
     return null;
   }
 
-  /** Attempts to skip the changelog interval after the peer confirms that it holds it. */
-  void trySkipChangelogHistory(CSN after, CSN through)
+  /** Starts an optional changelog coverage check without delaying ordered catch-up. */
+  void requestChangelogCoverage(CSN after, CSN through)
+  {
+    // Consumers other than a peer RS cannot confirm an interval.
+  }
+
+  /** Applies a completed check if it can still avoid replay. */
+  void applyChangelogCoverage()
   {
     // Consumers other than a peer RS cannot confirm an interval.
   }
@@ -405,9 +411,13 @@ class MessageHandler extends MonitorProvider<MonitorProviderCfg>
     {
       if (verifyHistoryThrough != null)
       {
-        // The coverage check reads the changelog and waits for the peer outside the queue lock.
-        trySkipChangelogHistory(serverState.getCSN(verifyHistoryThrough.getServerId()), verifyHistoryThrough);
+        requestChangelogCoverage(serverState.getCSN(verifyHistoryThrough.getServerId()), verifyHistoryThrough);
         verifyHistoryThrough = null;
+      }
+      if (lateQueue.isEmpty())
+      {
+        // Finish a prefetched batch before advancing the cursor, so its records retain their order.
+        applyChangelogCoverage();
       }
       if (!following)
       {

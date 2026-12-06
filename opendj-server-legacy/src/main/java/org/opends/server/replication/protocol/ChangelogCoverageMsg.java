@@ -15,7 +15,7 @@
  */
 package org.opends.server.replication.protocol;
 
-import static org.opends.server.replication.protocol.ProtocolVersion.REPLICATION_PROTOCOL_V10;
+import static org.opends.server.replication.protocol.ProtocolVersion.REPLICATION_PROTOCOL_V9;
 
 import java.util.zip.DataFormatException;
 
@@ -58,7 +58,7 @@ public final class ChangelogCoverageMsg extends ReplicationMsg
   ChangelogCoverageMsg(byte[] in, short version) throws DataFormatException
   {
     final ByteArrayScanner scanner = new ByteArrayScanner(in);
-    if (version < REPLICATION_PROTOCOL_V10 || scanner.nextByte() != MSG_TYPE_CHANGELOG_COVERAGE)
+    if (version < REPLICATION_PROTOCOL_V9 || scanner.nextByte() != MSG_TYPE_CHANGELOG_COVERAGE)
     {
       throw new DataFormatException("Unsupported changelog coverage message");
     }
@@ -134,7 +134,7 @@ public final class ChangelogCoverageMsg extends ReplicationMsg
   @Override
   public boolean isEncodableFor(short protocolVersion)
   {
-    return protocolVersion >= REPLICATION_PROTOCOL_V10;
+    return protocolVersion >= REPLICATION_PROTOCOL_V9;
   }
 
   @Override

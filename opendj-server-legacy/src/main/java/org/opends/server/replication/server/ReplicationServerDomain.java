@@ -2205,7 +2205,7 @@ public class ReplicationServerDomain extends MonitorProvider<MonitorProviderCfg>
     // Create info for the local RS
     List<RSInfo> rsInfos = newArrayList(toRSInfo(localReplicationServer, advertisedGenerationId));
 
-    return new TopologyMsg(dsInfos, rsInfos);
+    return new TopologyMsg(dsInfos, rsInfos, true);
   }
 
   /**

@@ -84,7 +84,7 @@ public abstract class ReplicationMsg
 
   /** @since {@link ProtocolVersion#REPLICATION_PROTOCOL_V8} */
   static final byte MSG_TYPE_REPLICA_OFFLINE = 37;
-  /** @since {@link ProtocolVersion#REPLICATION_PROTOCOL_V10} */
+  /** @since {@link ProtocolVersion#REPLICATION_PROTOCOL_V9} */
   static final byte MSG_TYPE_CHANGELOG_COVERAGE = 38;
 
   // Adding a new type of message here probably requires to
