@@ -42,6 +42,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -158,6 +159,28 @@ public class ReplicationServer
         worker.setDaemon(true);
         return worker;
       });
+
+  /** Coverage checks are optional and cannot delay a reader or consume the handshake workers. */
+  private final ThreadPoolExecutor changelogCoverageExecutor = new ThreadPoolExecutor(
+      0, 4, 30, TimeUnit.SECONDS, new SynchronousQueue<>(), task -> {
+        final Thread worker = new DirectoryThread(task, "Replication server RS(" + getServerId() + ") changelog reader");
+        worker.setDaemon(true);
+        return worker;
+      });
+
+  /** Schedules a coverage check if a worker is available. */
+  boolean tryCheckChangelogCoverage(Runnable task)
+  {
+    try
+    {
+      changelogCoverageExecutor.execute(task);
+      return true;
+    }
+    catch (RejectedExecutionException e)
+    {
+      return false;
+    }
+  }
 
   private static final LocalizedLogger logger = LocalizedLogger.getLoggerForThisClass();
 
@@ -1766,6 +1789,15 @@ public class ReplicationServer
     // Stop accepting connections. Closing the socket is what ends the accept() of the listen
     // thread, and the loop of that thread already stops on its closed socket.
     close(socket);
+
+    changelogCoverageExecutor.shutdownNow();
+    for (ReplicationServerDomain domain : getReplicationServerDomains())
+    {
+      for (ReplicationServerHandler peer : domain.getConnectedRSs().values())
+      {
+        peer.cancelChangelogCoverage();
+      }
+    }
 
     /*
      * Let the ReplicaOfflineMsgs a collocated DS sent be forwarded while every handler is still

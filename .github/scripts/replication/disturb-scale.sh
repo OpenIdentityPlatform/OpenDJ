@@ -455,10 +455,15 @@ scale_capture_offline_states() { # <phase> <RS>...
       echo domains.state
       cat domains.state
       for file in *.dom/*.server/offline.state; do
-        [ -f "$file" ] || continue
-        printf "%s " "$file"
-        cat "$file"
-        echo
+        # A returning replica can remove this file. dd distinguishes open and read errors.
+        if csn=$(LC_ALL=C dd if="$file" status=none 2>&1); then
+          printf "%s %s\n" "$file" "$csn"
+        else
+          case $csn in
+            "dd: failed to open "*": No such file or directory") continue ;;
+            *) printf "%s\n" "$csn" >&2; exit 1 ;;
+          esac
+        fi
       done
     ' >>"$target.partial" || { fail "could not save offline states of $node after $phase"; return 1; }
     mv "$target.partial" "$target" || return 1

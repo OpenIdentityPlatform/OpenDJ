@@ -42,6 +42,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -61,6 +62,8 @@ import org.opends.server.replication.common.CSNGenerator;
 import org.opends.server.replication.common.RSInfo;
 import org.opends.server.replication.common.ServerState;
 import org.opends.server.replication.plugin.DummyReplicationDomain;
+import org.opends.server.replication.protocol.AckMsg;
+import org.opends.server.replication.protocol.ChangelogCoverageMsg;
 import org.opends.server.replication.protocol.DeleteMsg;
 import org.opends.server.replication.protocol.ModifyMsg;
 import org.opends.server.replication.protocol.ProtocolVersion;
@@ -1110,12 +1113,18 @@ public class ReplicationServerShutdownSyncTest extends ReplicationTestCase
   @DataProvider
   public Object[][] directWriteOrigins()
   {
-    return new Object[][] { { true, false }, { false, false }, { true, true } };
+    return new Object[][] {
+        { true, false, ProtocolVersion.REPLICATION_PROTOCOL_V8 },
+        { false, false, ProtocolVersion.REPLICATION_PROTOCOL_V8 },
+        { true, true, ProtocolVersion.REPLICATION_PROTOCOL_V8 },
+        { true, false, ProtocolVersion.REPLICATION_PROTOCOL_V9 },
+    };
   }
 
   /** A new direct write must not overtake history of its replica received through another RS. */
   @Test(dataProvider = "directWriteOrigins")
-  public void directWriteAfterPeerHistoryPreservesTheOutgoingPrefix(boolean sameOrigin, boolean newerPeerUpdate) throws Exception
+  public void directWriteAfterPeerHistoryPreservesTheOutgoingPrefix(
+      boolean sameOrigin, boolean newerPeerUpdate, short protocolVersion) throws Exception
   {
     final DN baseDN = DN.valueOf(TEST_ROOT_DN_STRING);
     ReplicationServer server = null;
@@ -1128,7 +1137,8 @@ public class ReplicationServerShutdownSyncTest extends ReplicationTestCase
       server = newReplicationServer(new DSRSShutdownSync(), "peerHistoryPrefixDb", 8254, port);
       broker = openReplicationSession(baseDN, REMOTE_DS_ID, 100, port, 5000, EMPTY_DN_GENID);
       source = FakePeerReplicationServer.connected(port, REMOTE_RS_ID, baseDN, EMPTY_DN_GENID);
-      target = FakePeerReplicationServer.connected(port, HELD_BACK_RS_ID, baseDN, EMPTY_DN_GENID);
+      target = FakePeerReplicationServer.connected(port, HELD_BACK_RS_ID, baseDN, EMPTY_DN_GENID,
+          PEER_WINDOW, protocolVersion);
       final ReplicationServerDomain domain = server.getReplicationServerDomain(baseDN, true);
       waitForConnectedReplicationServer(domain, REMOTE_RS_ID);
       waitForConnectedReplicationServer(domain, HELD_BACK_RS_ID);
@@ -1181,8 +1191,10 @@ public class ReplicationServerShutdownSyncTest extends ReplicationTestCase
       assertThat(targetHandler.awaitPublished(delivered, System.nanoTime() + TimeUnit.SECONDS.toNanos(5)))
           .as("the last peer update is written before shutdown, which only drains direct updates").isTrue();
       server.shutdown();
+      final List<ReplicationMsg> frames = received.get(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+      assertThat(frames).noneMatch(ChangelogCoverageMsg.class::isInstance);
       final List<CSN> actual = new ArrayList<>();
-      for (ReplicationMsg msg : received.get(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS))
+      for (ReplicationMsg msg : frames)
       {
         if (msg instanceof DeleteMsg)
         {
@@ -1201,6 +1213,244 @@ public class ReplicationServerShutdownSyncTest extends ReplicationTestCase
         broker.stop();
       }
       removeQuietly(server);
+    }
+  }
+
+  @Test
+  public void missingCoverageReplyDoesNotDelayCatchUpOrAssuredAck() throws Exception
+  {
+    final DN baseDN = DN.valueOf(TEST_ROOT_DN_STRING);
+    final DN entryDN = DN.valueOf("uid=coverage-without-reply," + baseDN);
+    final int port = TestCaseUtils.findFreePort();
+    final long assuredTimeoutMillis = 1000;
+    final ReplicationServer server = new ReplicationServer(new ReplServerFakeConfiguration(
+        port, "missingCoverageReplyDb", 0, 8258, 0, 100, new TreeSet<>(),
+        DEFAULT_GROUP_ID, assuredTimeoutMillis, 100), new DSRSShutdownSync());
+    ReplicationBroker firstOrigin = null;
+    ReplicationBroker secondOrigin = null;
+    FakePeerReplicationServer source = null;
+    FakePeerReplicationServer target = null;
+    try
+    {
+      firstOrigin = new ReplicationBroker(new DummyReplicationDomain(EMPTY_DN_GENID), new ServerState(),
+          newFakeCfg(baseDN, REMOTE_DS_ID, port, DEFAULT_GROUP_ID), getReplSessionSecurity());
+      connect(firstOrigin, 5000);
+      secondOrigin = openReplicationSession(baseDN, LOCAL_DS_ID, 100, port, 5000, EMPTY_DN_GENID);
+      final ReplicationServerDomain domain = server.getReplicationServerDomain(baseDN, true);
+      source = FakePeerReplicationServer.connected(port, REMOTE_RS_ID, baseDN, EMPTY_DN_GENID);
+      target = new FakePeerReplicationServer(
+          port, HELD_BACK_RS_ID, baseDN, EMPTY_DN_GENID, 1, ProtocolVersion.getCurrentVersion());
+      target.completeHandshake(true);
+      waitForConnectedReplicationServer(domain, REMOTE_RS_ID);
+      waitForConnectedReplicationServer(domain, HELD_BACK_RS_ID);
+
+      final long now = System.currentTimeMillis();
+      final CSN first = new CSN(now, 1, REMOTE_DS_ID);
+      final CSN second = new CSN(now, 2, REMOTE_DS_ID);
+      final CSN third = new CSN(now, 3, REMOTE_DS_ID);
+      final CSN fourth = new CSN(now, 4, REMOTE_DS_ID);
+      final CSN other = new CSN(now, 5, LOCAL_DS_ID);
+      final String uuid = "22222222-2222-2222-2222-222222222222";
+      final Future<DeleteMsg> seed = target.receive(DeleteMsg.class);
+      publishBeforeMigration(firstOrigin, baseDN, Collections.singletonList(first));
+      assertThat(seed.get(5, TimeUnit.SECONDS).getCSN()).isEqualTo(first);
+      waitForFollowing(domain, HELD_BACK_RS_ID);
+
+      source.session.publish(new DeleteMsg(entryDN, second, uuid));
+      source.session.publish(new DeleteMsg(entryDN, third, uuid));
+      newConnectionTimer().repeatUntilSuccess(() ->
+          assertThat(domain.getLatestServerState().getCSN(REMOTE_DS_ID)).isEqualTo(third));
+      // Leave only one RS eligible for the level-two acknowledgment.
+      closeQuietly(source);
+      source = null;
+      newConnectionTimer().repeatUntilSuccess(() ->
+          assertThat(domain.getConnectedRSs()).doesNotContainKey(REMOTE_RS_ID));
+
+      final FakePeerReplicationServer peer = target;
+      final Future<List<CSN>> received = peer.reader.submit(() -> {
+        final List<CSN> updates = new ArrayList<>();
+        boolean sawCoverageRequest = false;
+        while (updates.size() < 4 || !sawCoverageRequest)
+        {
+          final ReplicationMsg frame = peer.session.receive();
+          if (frame instanceof ChangelogCoverageMsg)
+          {
+            sawCoverageRequest = ((ChangelogCoverageMsg) frame).isRequest();
+            // Keep the seed's spent credit until the request reaches the peer, then unblock the updates.
+            // There is deliberately no coverage reply.
+            peer.session.publish(new WindowMsg(4));
+          }
+          else if (frame instanceof DeleteMsg)
+          {
+            final DeleteMsg update = (DeleteMsg) frame;
+            updates.add(update.getCSN());
+            if (update.getCSN().equals(fourth) && update.isAssured())
+            {
+              peer.session.publish(new AckMsg(fourth));
+            }
+          }
+        }
+        return updates;
+      });
+
+      final DeleteMsg assured = new DeleteMsg(entryDN, fourth, uuid);
+      assured.setAssured(true);
+      assured.setAssuredMode(AssuredMode.SAFE_DATA_MODE);
+      assured.setSafeDataLevel((byte) 2);
+      final Field queueField = MessageHandler.class.getDeclaredField("msgQueue");
+      queueField.setAccessible(true);
+      synchronized (queueField.get(domain.getConnectedRSs().get(HELD_BACK_RS_ID)))
+      {
+        domain.put(assured, domain.getConnectedDSs().get(REMOTE_DS_ID));
+        domain.put(new DeleteMsg(entryDN, other, uuid), domain.getConnectedDSs().get(LOCAL_DS_ID));
+      }
+
+      ReplicationMsg ack;
+      do
+      {
+        ack = firstOrigin.receive();
+      }
+      while (ack instanceof UpdateMsg);
+      assertThat(ack).isInstanceOf(AckMsg.class);
+      assertThat(((AckMsg) ack).getCSN()).isEqualTo(fourth);
+      assertThat(((AckMsg) ack).hasTimeout())
+          .as("the Safe Data ACK arrives within the configured budget while the coverage reply is missing")
+          .isFalse();
+      assertThat(received.get(5, TimeUnit.SECONDS)).containsExactly(second, third, fourth, other);
+    }
+    finally
+    {
+      closeQuietly(source);
+      closeQuietly(target);
+      if (firstOrigin != null)
+      {
+        firstOrigin.stop();
+      }
+      if (secondOrigin != null)
+      {
+        secondOrigin.stop();
+      }
+      removeQuietly(server);
+    }
+  }
+
+  @DataProvider
+  public Object[][] independentlyReceivedHistory()
+  {
+    return new Object[][] { { true }, { false } };
+  }
+
+  @Test(dataProvider = "independentlyReceivedHistory")
+  public void directWriteOnlyResendsHistoryWithoutConfirmedCoverage(boolean completeHistory) throws Exception
+  {
+    final DN baseDN = DN.valueOf(TEST_ROOT_DN_STRING);
+    final int writerId = 8256;
+    final int receiverId = 8257;
+    final int writerPort = TestCaseUtils.findFreePort();
+    final int receiverPort = TestCaseUtils.findFreePort();
+    ReplicationServer writer = null;
+    ReplicationServer receiver = null;
+    ReplicationBroker broker = null;
+    FakePeerReplicationServer historyAtWriter = null;
+    FakePeerReplicationServer historyAtReceiver = null;
+    try
+    {
+      receiver = newReplicationServer(new DSRSShutdownSync(), "coverageReceiverDb", receiverId, receiverPort);
+      writer = new ReplicationServer(new ReplServerFakeConfiguration(
+          writerPort, "coverageWriterDb", 0, writerId, 0, 100,
+          new TreeSet<>(Collections.singleton("127.0.0.1:" + receiverPort))), new DSRSShutdownSync());
+      broker = openReplicationSession(baseDN, REMOTE_DS_ID, 100, writerPort, 5000, EMPTY_DN_GENID);
+      final ReplicationServerDomain writerDomain = writer.getReplicationServerDomain(baseDN, true);
+      final ReplicationServerDomain receiverDomain = receiver.getReplicationServerDomain(baseDN, true);
+      waitForConnectedReplicationServer(writerDomain, receiverId);
+      waitForConnectedReplicationServer(receiverDomain, writerId);
+      historyAtWriter = FakePeerReplicationServer.connected(writerPort, REMOTE_RS_ID, baseDN, EMPTY_DN_GENID);
+      historyAtReceiver = FakePeerReplicationServer.connected(receiverPort, REMOTE_RS_ID, baseDN, EMPTY_DN_GENID);
+      waitForConnectedReplicationServer(writerDomain, REMOTE_RS_ID);
+      waitForConnectedReplicationServer(receiverDomain, REMOTE_RS_ID);
+
+      final long now = System.currentTimeMillis();
+      final CSN first = new CSN(now, 1, REMOTE_DS_ID);
+      final int historySize = 250;
+      final CSN lastHistorical = new CSN(now, historySize + 1, REMOTE_DS_ID);
+      final CSN newDirect = new CSN(now, historySize + 2, REMOTE_DS_ID);
+      publishBeforeMigration(broker, baseDN, Collections.singletonList(first));
+      newConnectionTimer().repeatUntilSuccess(() ->
+          assertThat(receiverDomain.getLatestServerState().getCSN(REMOTE_DS_ID)).isEqualTo(first));
+      waitForFollowing(writerDomain, receiverId);
+      final ReplicationServerHandler fromWriter = receiverDomain.getConnectedRSs().get(writerId);
+      final int beforeHandoff = fromWriter.getInCount();
+
+      final DN entryDN = DN.valueOf("uid=peer-history," + baseDN);
+      for (int seq = 2; seq <= historySize + 1; seq++)
+      {
+        final DeleteMsg historical = new DeleteMsg(entryDN, new CSN(now, seq, REMOTE_DS_ID),
+            "22222222-2222-2222-2222-222222222222");
+        historyAtWriter.session.publish(historical);
+        if (completeHistory || seq != historySize)
+        {
+          historyAtReceiver.session.publish(historical);
+        }
+      }
+      newConnectionTimer().repeatUntilSuccess(() -> {
+        assertThat(writerDomain.getLatestServerState().getCSN(REMOTE_DS_ID)).isEqualTo(lastHistorical);
+        assertThat(receiverDomain.getLatestServerState().getCSN(REMOTE_DS_ID)).isEqualTo(lastHistorical);
+      });
+      assertThat(fromWriter.getInCount()).as("the histories arrived independently").isEqualTo(beforeHandoff);
+
+      // Pause ordinary sends while the two real RSs exchange the digest. The writer may select a batch first.
+      final ReplicationServerHandler toReceiver = writerDomain.getConnectedRSs().get(receiverId);
+      final Field windowField = ServerHandler.class.getDeclaredField("sendWindow");
+      windowField.setAccessible(true);
+      final Semaphore sendWindow = (Semaphore) windowField.get(toReceiver);
+      final int heldCredits = sendWindow.drainPermits();
+      try
+      {
+        publishBeforeMigration(broker, baseDN, Collections.singletonList(newDirect));
+        final Field pendingField = ReplicationServerHandler.class.getDeclaredField("pendingChangelogCoverage");
+        pendingField.setAccessible(true);
+        newConnectionTimer().repeatUntilSuccess(() -> {
+          final Object pending = pendingField.get(toReceiver);
+          if (pending == null)
+          {
+            assertThat(toReceiver.getServerState().cover(lastHistorical)).isTrue();
+          }
+          else
+          {
+            final Field resultField = pending.getClass().getDeclaredField("verifiedRevision");
+            resultField.setAccessible(true);
+            assertThat(((Future<?>) resultField.get(pending)).isDone()).isTrue();
+          }
+          return null;
+        });
+      }
+      finally
+      {
+        sendWindow.release(heldCredits);
+      }
+
+      newConnectionTimer().repeatUntilSuccess(() ->
+          assertThat(receiverDomain.getLatestServerState().getCSN(REMOTE_DS_ID)).isEqualTo(newDirect));
+      final int sent = fromWriter.getInCount() - beforeHandoff;
+      if (completeHistory)
+      {
+        assertThat(sent).as("a proof skips the remaining prefix after any prefetched batch").isLessThan(historySize + 1);
+      }
+      else
+      {
+        assertThat(sent).as("an interior gap requires ordinary replay").isEqualTo(historySize + 1);
+      }
+    }
+    finally
+    {
+      closeQuietly(historyAtWriter);
+      closeQuietly(historyAtReceiver);
+      if (broker != null)
+      {
+        broker.stop();
+      }
+      removeQuietly(writer);
+      removeQuietly(receiver);
     }
   }
 
@@ -4118,8 +4368,13 @@ public class ReplicationServerShutdownSyncTest extends ReplicationTestCase
      */
     void completeHandshake() throws Exception
     {
+      completeHandshake(false);
+    }
+
+    void completeHandshake(boolean supportsCoverage) throws Exception
+    {
       session.publish(new TopologyMsg(null,
-          newArrayList(new RSInfo(serverId, serverURL, generationId, GROUP_ID, 1))));
+          newArrayList(new RSInfo(serverId, serverURL, generationId, GROUP_ID, 1)), supportsCoverage));
       waitForSpecificMsg(session, TopologyMsg.class);
     }
 

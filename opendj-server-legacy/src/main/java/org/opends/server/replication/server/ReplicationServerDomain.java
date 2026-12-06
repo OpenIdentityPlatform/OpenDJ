@@ -18,6 +18,8 @@
 package org.opends.server.replication.server;
 
 import java.io.IOException;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -32,6 +34,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BooleanSupplier;
 
 import net.jcip.annotations.GuardedBy;
 
@@ -142,6 +145,10 @@ public class ReplicationServerDomain extends MonitorProvider<MonitorProviderCfg>
    * computed by hashing the first 1000 entries in the DB.
    */
   private volatile long generationId = -1;
+
+  /** Identifies the changelog even when a reset is followed by adoption of the same generation ID. */
+  @GuardedBy("generationIDLock")
+  private long changelogRevision;
   /**
    * JNR, this is legacy code, hard to follow logic. I think what this field
    * tries to say is: "is the generationId in use anywhere?", i.e. is there a
@@ -1679,6 +1686,79 @@ public class ReplicationServerDomain extends MonitorProvider<MonitorProviderCfg>
     }
   }
 
+  /** Returns the current changelog revision if it belongs to the expected generation. */
+  long getChangelogRevision(long expectedGenerationId)
+  {
+    synchronized (generationIDLock)
+    {
+      return expectedGenerationId >= 0 && generationId == expectedGenerationId ? changelogRevision : -1;
+    }
+  }
+
+  /** Applies a verified result while a reset cannot replace the changelog it covers. */
+  boolean withCurrentChangelog(long expectedGenerationId, long revision, BooleanSupplier action)
+  {
+    synchronized (generationIDLock)
+    {
+      return revision >= 0 && generationId == expectedGenerationId && changelogRevision == revision
+          && action.getAsBoolean();
+    }
+  }
+
+  /**
+   * Digests the persisted changes of an origin from after the lower bound through the exact
+   * upper bound. Offline notices are not persisted updates and do not advance the replay cursor.
+   */
+  byte[] digestChangelogInterval(CSN after, CSN through, long deadline, BooleanSupplier checkActive)
+      throws ChangelogException
+  {
+    if (!changelogReadLock.readLock().tryLock())
+    {
+      return null;
+    }
+
+    byte[] result = null;
+    try
+    {
+      if (!acceptChangelogReads || System.nanoTime() - deadline >= 0 || !checkActive.getAsBoolean())
+      {
+        return null;
+      }
+      final MessageDigest digest = MessageDigest.getInstance("SHA-256");
+      final CursorOptions options = new CursorOptions(GREATER_THAN_OR_EQUAL_TO_KEY, ON_MATCHING_KEY);
+      try (DBCursor<UpdateMsg> cursor = domainDB.getCursorFrom(baseDN, through.getServerId(), after, options))
+      {
+        while (System.nanoTime() - deadline < 0 && checkActive.getAsBoolean() && cursor.next())
+        {
+          final UpdateMsg update = cursor.getRecord();
+          final CSN csn = update.getCSN();
+          if (csn.isNewerThan(through))
+          {
+            break;
+          }
+          if (update.contributesToDomainState() && (after == null || csn.isNewerThan(after)))
+          {
+            digest.update(csn.toByteString().toByteArray());
+            if (csn.equals(through))
+            {
+              result = digest.digest();
+              break;
+            }
+          }
+        }
+      }
+    }
+    catch (NoSuchAlgorithmException e)
+    {
+      throw new IllegalStateException(e);
+    }
+    finally
+    {
+      changelogReadLock.readLock().unlock();
+    }
+    return result;
+  }
+
   /**
    * Get the baseDN.
    *
@@ -2125,7 +2205,7 @@ public class ReplicationServerDomain extends MonitorProvider<MonitorProviderCfg>
     // Create info for the local RS
     List<RSInfo> rsInfos = newArrayList(toRSInfo(localReplicationServer, advertisedGenerationId));
 
-    return new TopologyMsg(dsInfos, rsInfos);
+    return new TopologyMsg(dsInfos, rsInfos, true);
   }
 
   /**
@@ -2568,6 +2648,7 @@ public class ReplicationServerDomain extends MonitorProvider<MonitorProviderCfg>
   /** Clears the Db associated with that domain. */
   private void clearDbs()
   {
+    changelogRevision++;
     try
     {
       domainDB.removeDomain(baseDN);
