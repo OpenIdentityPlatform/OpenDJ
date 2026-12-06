@@ -800,6 +800,25 @@ public final class Session extends DirectoryThread implements Closeable
     return false;
   }
 
+  /**
+   * Attempts to queue an optional message on a running session without waiting for space,
+   * touching the socket, or competing with the closing drain.
+   *
+   * @param msg
+   *          the optional message
+   * @return whether the message was queued
+   */
+  public boolean tryPublish(ReplicationMsg msg)
+  {
+    final byte[] buffer = msg.getBytes(protocolVersion);
+    synchronized (stateLock)
+    {
+      // The stop exchange also sets its fence under stateLock before draining the queue.
+      return buffer != null && isRunning.get() && !closeInitiated && !peerStopReceived
+          && sendQueue.offer(new Outgoing(buffer, null));
+    }
+  }
+
   private boolean enqueue(final Outgoing outgoing)
   {
     boolean interrupted = false;

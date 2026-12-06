@@ -117,6 +117,10 @@ public class ServerReader extends DirectoryThread
           {
             handler.processMonitorMsg((MonitorMsg) msg);
           }
+          else if (msg instanceof ChangelogCoverageMsg && handler instanceof ReplicationServerHandler)
+          {
+            ((ReplicationServerHandler) handler).receiveChangelogCoverage((ChangelogCoverageMsg) msg);
+          }
           else if (msg instanceof RoutableMsg)
           {
             /*

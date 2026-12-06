@@ -20,6 +20,7 @@ package org.opends.server.replication.server;
 import static org.opends.messages.ReplicationMessages.*;
 
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 
 import org.forgerock.i18n.LocalizableMessage;
 import org.forgerock.i18n.slf4j.LocalizedLogger;
@@ -187,6 +188,26 @@ class MessageHandler extends MonitorProvider<MonitorProviderCfg>
   protected CSN getLatestUnqueuedUpdate(int serverId)
   {
     return null;
+  }
+
+  /** Attempts to skip the changelog interval after the peer confirms that it holds it. */
+  void trySkipChangelogHistory(CSN after, CSN through)
+  {
+    // Consumers other than a peer RS cannot confirm an interval.
+  }
+
+  /** Applies a confirmed interval only if it cannot overtake the live queue. */
+  final void resumeAfterConfirmedHistory(CSN through, BooleanSupplier advanceCursor)
+  {
+    synchronized (msgQueue)
+    {
+      if ((msgQueue.isEmpty() || msgQueue.first().getCSN().isNewerThan(through)) && advanceCursor.getAsBoolean()
+          && consumerHasWhatTheQueueLacks(replicationServerDomain.getLatestServerState()))
+      {
+        // Stay on the live path. Reading all the replica logs here would replay unrelated peer history.
+        following = true;
+      }
+    }
   }
 
   /**
@@ -379,8 +400,15 @@ class MessageHandler extends MonitorProvider<MonitorProviderCfg>
    */
   protected UpdateMsg getNextMessage() throws ChangelogException
   {
+    CSN verifyHistoryThrough = null;
     while (activeConsumer)
     {
+      if (verifyHistoryThrough != null)
+      {
+        // The coverage check reads the changelog and waits for the peer outside the queue lock.
+        trySkipChangelogHistory(serverState.getCSN(verifyHistoryThrough.getServerId()), verifyHistoryThrough);
+        verifyHistoryThrough = null;
+      }
       if (!following)
       {
         /* this server is late with regard to some other masters
@@ -553,12 +581,17 @@ class MessageHandler extends MonitorProvider<MonitorProviderCfg>
           // A replica may have written through a peer since this queue was last used.
           // Its next direct write must not advance our cursor past that unqueued prefix.
           // Other replicas keep following normally: an RS does not relay idle peer traffic.
-          final CSN next = msgQueue.first().getCSN();
+          final UpdateMsg first = msgQueue.first();
+          final CSN next = first.getCSN();
           final CSN unqueued = getLatestUnqueuedUpdate(next.getServerId());
           if (unqueued != null && !serverState.cover(next) && !serverState.cover(unqueued)
               && consumerLacksFromTheChangelog(unqueued, replicationServerDomain.getLatestServerState()))
           {
             following = false;
+            if (first.contributesToDomainState() && next.isNewerThan(unqueued))
+            {
+              verifyHistoryThrough = unqueued;
+            }
             continue;
           }
           UpdateMsg msg = msgQueue.removeFirst();

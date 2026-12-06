@@ -29,9 +29,12 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -46,6 +49,7 @@ import org.opends.server.replication.common.CSN;
 import org.opends.server.replication.common.RSInfo;
 import org.opends.server.replication.common.ServerState;
 import org.opends.server.replication.common.ServerStatus;
+import org.opends.server.replication.protocol.ChangelogCoverageMsg;
 import org.opends.server.replication.protocol.PacketTooLargeException;
 import org.opends.server.replication.protocol.ProtocolVersion;
 import org.opends.server.replication.protocol.ReplServerStartMsg;
@@ -54,6 +58,7 @@ import org.opends.server.replication.protocol.Session;
 import org.opends.server.replication.protocol.StopMsg;
 import org.opends.server.replication.protocol.TopologyMsg;
 import org.opends.server.replication.protocol.UpdateMsg;
+import org.opends.server.replication.server.changelog.api.ChangelogException;
 import org.opends.server.types.DirectoryException;
 import org.opends.server.types.HostPort;
 
@@ -64,6 +69,22 @@ import org.opends.server.types.HostPort;
 public class ReplicationServerHandler extends ServerHandler
 {
   private static final LocalizedLogger logger = LocalizedLogger.getLoggerForThisClass();
+  private static final long CHANGELOG_COVERAGE_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(15);
+
+  private static final class PendingChangelogCoverage
+  {
+    private final int requestId;
+    private final CompletableFuture<byte[]> reply = new CompletableFuture<>();
+
+    private PendingChangelogCoverage(int requestId)
+    {
+      this.requestId = requestId;
+    }
+  }
+
+  /** One check can be pending per outgoing writer. The session reader delivers the reply. */
+  private volatile PendingChangelogCoverage pendingChangelogCoverage;
+  private int nextChangelogCoverageId;
 
   /** Properties filled only if remote server is a RS. */
   private String serverAddressURL;
@@ -136,6 +157,140 @@ public class ReplicationServerHandler extends ServerHandler
   protected CSN getLatestUnqueuedUpdate(int serverId)
   {
     return replicationServerDomain.getLatestPeerUpdate(serverId);
+  }
+
+  @Override
+  void trySkipChangelogHistory(CSN after, CSN through)
+  {
+    if (session == null || getProtocolVersion() < REPLICATION_PROTOCOL_V10 || !canCheckChangelogCoverage())
+    {
+      return;
+    }
+
+    final long generation = getGenerationId();
+    final long revision = replicationServerDomain.getChangelogRevision(generation);
+    if (revision < 0)
+    {
+      return;
+    }
+
+    final long deadline = System.nanoTime() + CHANGELOG_COVERAGE_TIMEOUT_NANOS;
+    final PendingChangelogCoverage pending = new PendingChangelogCoverage(++nextChangelogCoverageId);
+    synchronized (publishedState)
+    {
+      if (getGenerationId() != generation || !canCheckChangelogCoverage())
+      {
+        return;
+      }
+      pendingChangelogCoverage = pending;
+    }
+    try
+    {
+      if (!session.tryPublish(new ChangelogCoverageMsg(pending.requestId, generation, after, through)))
+      {
+        return;
+      }
+      final byte[] localDigest = replicationServerDomain.digestChangelogInterval(after, through, deadline,
+          () -> pendingChangelogCoverage == pending && canCheckChangelogCoverage());
+      if (localDigest != null && Arrays.equals(localDigest,
+          pending.reply.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)))
+      {
+        resumeAfterConfirmedHistory(through, () -> replicationServerDomain.withCurrentChangelog(
+            generation, revision, () -> System.nanoTime() - deadline < 0 && advanceConfirmedHistory(pending, through)));
+      }
+    }
+    catch (InterruptedException e)
+    {
+      Thread.currentThread().interrupt();
+    }
+    catch (ChangelogException | TimeoutException | ExecutionException e)
+    {
+      logger.traceException(e);
+    }
+    finally
+    {
+      pendingChangelogCoverage = null;
+    }
+  }
+
+  private boolean advanceConfirmedHistory(PendingChangelogCoverage pending, CSN through)
+  {
+    synchronized (publishedState)
+    {
+      if (pendingChangelogCoverage != pending || !canCheckChangelogCoverage())
+      {
+        return false;
+      }
+      super.getServerState().update(through);
+      publishedState.notifyAll();
+      return true;
+    }
+  }
+
+  void receiveChangelogCoverage(ChangelogCoverageMsg msg)
+  {
+    if (msg.isRequest())
+    {
+      final long deadline = System.nanoTime() + CHANGELOG_COVERAGE_TIMEOUT_NANOS;
+      if (!canCheckChangelogCoverage() || getGenerationId() != msg.getGenerationId()
+          || !replicationServer.tryCheckChangelogCoverage(() -> sendChangelogCoverage(msg, deadline)))
+      {
+        session.tryPublish(new ChangelogCoverageMsg(msg.getRequestId(), null));
+      }
+    }
+    else
+    {
+      final PendingChangelogCoverage pending = pendingChangelogCoverage;
+      if (pending != null && pending.requestId == msg.getRequestId())
+      {
+        pending.reply.complete(msg.getDigest());
+      }
+    }
+  }
+
+  private void sendChangelogCoverage(ChangelogCoverageMsg request, long deadline)
+  {
+    final long generation = request.getGenerationId();
+    final long revision = replicationServerDomain.getChangelogRevision(generation);
+    if (revision >= 0)
+    {
+      try
+      {
+        final byte[] digest = replicationServerDomain.digestChangelogInterval(
+            request.getAfter(), request.getThrough(), deadline,
+            () -> canCheckChangelogCoverage() && !Thread.currentThread().isInterrupted());
+        if (digest != null && replicationServerDomain.withCurrentChangelog(generation, revision,
+            () -> System.nanoTime() - deadline < 0 && canCheckChangelogCoverage()
+                && getGenerationId() == generation
+                && session.tryPublish(new ChangelogCoverageMsg(request.getRequestId(), digest))))
+        {
+          return;
+        }
+      }
+      catch (ChangelogException e)
+      {
+        logger.traceException(e);
+      }
+    }
+    session.tryPublish(new ChangelogCoverageMsg(request.getRequestId(), null));
+  }
+
+  private boolean canCheckChangelogCoverage()
+  {
+    return !shuttingDown() && !replicationServer.isShuttingDown();
+  }
+
+  void cancelChangelogCoverage()
+  {
+    synchronized (publishedState)
+    {
+      final PendingChangelogCoverage pending = pendingChangelogCoverage;
+      if (pending != null)
+      {
+        pendingChangelogCoverage = null;
+        pending.reply.complete(null);
+      }
+    }
   }
 
   @Override
@@ -317,6 +472,7 @@ public class ReplicationServerHandler extends ServerHandler
     {
       if (this.generationId != generationId)
       {
+        cancelChangelogCoverage();
         receivedUpdates.clear();
         receivedState.clear();
         // Changing only the peer's generation does not deliver previously filtered history.
@@ -947,6 +1103,7 @@ public class ReplicationServerHandler extends ServerHandler
   void shutdownWithoutWaiting()
   {
     super.shutdownWithoutWaiting();
+    cancelChangelogCoverage();
     // These monitors share their names with a replacement session's monitors.
     // Remove them while the domain lock still excludes that replacement.
     clearRemoteLSHandlers();
