@@ -95,7 +95,7 @@ public class ProtocolVersion
    */
   public static final short REPLICATION_PROTOCOL_V8 = 8;
 
-  /** Correlates import preparation acknowledgements and refusals with their initialization headers. */
+  /** Correlates initialization replies and adds optional peer changelog coverage. */
   public static final short REPLICATION_PROTOCOL_V9 = 9;
 
   /**

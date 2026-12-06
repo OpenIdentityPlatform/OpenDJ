@@ -30,9 +30,11 @@ import static org.testng.Assert.*;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.zip.DataFormatException;
 
 import org.assertj.core.api.Assertions;
 import org.forgerock.i18n.LocalizableMessage;
@@ -865,8 +867,7 @@ public class ProtocolCompatibilityTest extends ReplicationTestCase {
     assertEquals(msg.getServerId(), serverId);
     assertEquals(msg.getBaseDN(), DN.valueOf(dn));
     assertEquals(msg.getGroupId(), groupId);
-    BigInteger bi = new BigInteger(msg.getBytes(getCurrentVersion()));
-    assertEquals(bi.toString(16), oldPdu);
+    assertEquals(msg.getBytes(getCurrentVersion()), hexStringToByteArray(oldPdu));
   }
 
   @DataProvider(name = "createOldReplServerStartData")
@@ -1138,6 +1139,49 @@ public class ProtocolCompatibilityTest extends ReplicationTestCase {
     {
       { sender, dest, baseDN, initWindow },
     };
+  }
+
+  @Test
+  public void replicationTopologyAdvertisesChangelogCoverageOnlyToV9() throws Exception
+  {
+    final TopologyMsg legacy = new TopologyMsg(null, List.of());
+    final TopologyMsg capable = new TopologyMsg(null, List.of(), true);
+    assertFalse(new TopologyMsg(legacy.getBytes(REPLICATION_PROTOCOL_V9), REPLICATION_PROTOCOL_V9)
+        .supportsChangelogCoverage());
+    assertTrue(new TopologyMsg(capable.getBytes(REPLICATION_PROTOCOL_V9), REPLICATION_PROTOCOL_V9)
+        .supportsChangelogCoverage());
+    assertEquals(capable.getBytes(REPLICATION_PROTOCOL_V8), legacy.getBytes(REPLICATION_PROTOCOL_V8));
+  }
+
+  @Test
+  public void changelogCoverageRequiresV9AndRetainsItsIntervalAndReply() throws Exception
+  {
+    final CSN after = new CSN(10, 1, 21);
+    final CSN through = new CSN(10, 5, 21);
+    final ChangelogCoverageMsg request = new ChangelogCoverageMsg(3, 5L, after, through);
+    final byte[] bytes = request.getBytes(REPLICATION_PROTOCOL_V9);
+    assertNotNull(bytes);
+    final ChangelogCoverageMsg decoded = (ChangelogCoverageMsg) ReplicationMsg.generateMsg(
+        bytes, REPLICATION_PROTOCOL_V9);
+    assertTrue(decoded.isRequest());
+    assertEquals(decoded.getRequestId(), 3);
+    assertEquals(decoded.getGenerationId(), 5L);
+    assertEquals(decoded.getAfter(), after);
+    assertEquals(decoded.getThrough(), through);
+    assertNull(request.getBytes(REPLICATION_PROTOCOL_V8));
+    assertThatThrownBy(() -> ReplicationMsg.generateMsg(bytes, REPLICATION_PROTOCOL_V8))
+        .isInstanceOf(DataFormatException.class);
+
+    final byte[] digest = new byte[32];
+    digest[0] = 17;
+    final byte[] reply = new ChangelogCoverageMsg(3, digest).getBytes(REPLICATION_PROTOCOL_V9);
+    final ChangelogCoverageMsg decodedReply = (ChangelogCoverageMsg) ReplicationMsg.generateMsg(
+        reply, REPLICATION_PROTOCOL_V9);
+    assertFalse(decodedReply.isRequest());
+    assertEquals(decodedReply.getRequestId(), 3);
+    assertThat(decodedReply.getDigest()).containsExactly(digest);
+    assertThatThrownBy(() -> ReplicationMsg.generateMsg(Arrays.copyOf(reply, reply.length - 1),
+        REPLICATION_PROTOCOL_V9)).isInstanceOf(DataFormatException.class);
   }
 
   @Test

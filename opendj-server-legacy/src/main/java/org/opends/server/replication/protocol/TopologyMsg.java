@@ -49,6 +49,7 @@ public class TopologyMsg extends ReplicationMsg
   private final Map<Integer, DSInfo> replicaInfos;
   /** Information for the RSs known in the topology. */
   private final List<RSInfo> rsInfos;
+  private final boolean changelogCoverageSupported;
 
   /**
    * Creates a new changelogInfo message from its encoded form.
@@ -89,6 +90,8 @@ public class TopologyMsg extends ReplicationMsg
 
     this.replicaInfos = Collections.unmodifiableMap(newReplicaInfos);
     this.rsInfos = Collections.unmodifiableList(newRsInfos);
+    // Early V9 builds omit the extension and ignore it when receiving the topology.
+    this.changelogCoverageSupported = version >= REPLICATION_PROTOCOL_V9 && !scanner.isEmpty() && scanner.nextBoolean();
   }
 
   private DSInfo nextDSInfo(ByteArrayScanner scanner, short version)
@@ -159,6 +162,19 @@ public class TopologyMsg extends ReplicationMsg
    */
   public TopologyMsg(Collection<DSInfo> dsInfos, List<RSInfo> rsInfos)
   {
+    this(dsInfos, rsInfos, false);
+  }
+
+  /**
+   * Creates a topology message with the sending RS's optional changelog coverage support.
+   *
+   * @param dsInfos the known directory servers
+   * @param rsInfos the known replication servers
+   * @param changelogCoverageSupported whether the sender can verify changelog ranges
+   */
+  public TopologyMsg(Collection<DSInfo> dsInfos, List<RSInfo> rsInfos, boolean changelogCoverageSupported)
+  {
+    this.changelogCoverageSupported = changelogCoverageSupported;
     if (dsInfos == null || dsInfos.isEmpty())
     {
       this.replicaInfos = Collections.emptyMap();
@@ -245,6 +261,10 @@ public class TopologyMsg extends ReplicationMsg
       }
     }
 
+    if (version >= REPLICATION_PROTOCOL_V9 && changelogCoverageSupported)
+    {
+      builder.appendBoolean(true);
+    }
     return builder.toByteArray();
   }
 
@@ -283,6 +303,12 @@ public class TopologyMsg extends ReplicationMsg
   public Map<Integer, DSInfo> getReplicaInfos()
   {
     return replicaInfos;
+  }
+
+  /** Returns whether the sending RS advertises changelog coverage support. */
+  public boolean supportsChangelogCoverage()
+  {
+    return changelogCoverageSupported;
   }
 
   /**

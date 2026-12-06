@@ -84,6 +84,8 @@ public abstract class ReplicationMsg
 
   /** @since {@link ProtocolVersion#REPLICATION_PROTOCOL_V8} */
   static final byte MSG_TYPE_REPLICA_OFFLINE = 37;
+  /** @since {@link ProtocolVersion#REPLICATION_PROTOCOL_V9} */
+  static final byte MSG_TYPE_CHANGELOG_COVERAGE = 38;
 
   // Adding a new type of message here probably requires to
   // change accordingly generateMsg method below
@@ -222,6 +224,8 @@ public abstract class ReplicationMsg
       return new InitializeRcvAckMsg(buffer, protocolVersion);
     case MSG_TYPE_REPLICA_OFFLINE:
       return new ReplicaOfflineMsg(buffer);
+    case MSG_TYPE_CHANGELOG_COVERAGE:
+      return new ChangelogCoverageMsg(buffer, protocolVersion);
     default:
       throw new DataFormatException("received message with unknown type");
     }
