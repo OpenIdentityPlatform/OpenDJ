@@ -854,4 +854,43 @@ LDIF
   grep -F 'query_exit=124 compare_exit=not-run' "$history" >/dev/null || { echo 'fence failure status missing' >&2; exit 1; }
   [ -s "$OUT/scale-checkpoint/fence-d1/attempt-0001.ldif" ] && [ -s "$OUT/scale-checkpoint/fence-d1/attempt-0002.ldif" ] || { echo 'fence snapshots overwritten' >&2; exit 1; }
 )
+# Exercise the container-side reader with a file removed after glob expansion.
+(
+  OUT="$OUT/offline-snapshot"
+  state="$OUT/changelogDb"
+  mkdir -p "$OUT/scale-checkpoint" "$state/1.dom/"{1,2}.server
+  TOPOLOGY=combined SCALE_VOLUME=empty DS_NODES='d0 d1' RS_NODES=$DS_NODES RS_ONLY=
+  ALL_NODES=$DS_NODES PEERS=d0,d1
+  . "$HERE/disturb-scale.sh"
+  fail() { echo "$*" >&2; return 1; }
+  docker() {
+    [ "$1 $2 $3 $4" = 'exec d0 sh -c' ] || return 1
+    SNAPSHOT_DB="$state" sh -c '
+      cd() { command cd "$SNAPSHOT_DB"; }
+      remove_before_open() {
+        case "$*" in *1.dom/1.server/offline.state*) rm -f 1.dom/1.server/offline.state ;; esac
+      }
+      cat() { remove_before_open "$@"; command cat "$@"; }
+      dd() { remove_before_open "$@"; command dd "$@"; }
+    '"$5"
+  }
+  printf '1:dc=example,dc=com\n' >"$state/domains.state"
+  printf '%s' 0000000000000001000100000001 >"$state/1.dom/1.server/offline.state"
+  printf '%s' 0000000000000001000200000001 >"$state/1.dom/2.server/offline.state"
+  scale_capture_offline_states up d0 || { echo 'a vanished offline state aborted the snapshot' >&2; exit 1; }
+  sed '1d' "$OUT/scale-checkpoint/offline-up-d0.txt" >"$OUT/snapshot"
+  diff -u "$OUT/snapshot" - <<'SNAPSHOT'
+domains.state
+1:dc=example,dc=com
+1.dom/2.server/offline.state 0000000000000001000200000001
+SNAPSHOT
+  rm "$state/1.dom/2.server/offline.state"
+  scale_capture_offline_states empty d0
+  mkdir "$state/1.dom/2.server/offline.state"
+  if scale_capture_offline_states invalid d0 2>"$OUT/error"; then
+    echo 'an unreadable offline state was accepted' >&2; exit 1
+  fi
+  grep -F 'Is a directory' "$OUT/error" >/dev/null
+  [ ! -e "$OUT/scale-checkpoint/offline-invalid-d0.txt" ]
+)
 echo 'scale lifecycle cases passed'
