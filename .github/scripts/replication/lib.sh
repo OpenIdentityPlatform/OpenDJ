@@ -42,8 +42,8 @@ case $DISTURBANCE in
 esac
 # users the first directory server imports; the others get them from its initialize
 SAMPLE_DATA=${SAMPLE_DATA:-2000}
-# Let the server JVM size its heap by default and cap the concurrent load clients.
-SERVER_JAVA_ARGS=${SERVER_JAVA_ARGS:--server}
+# Cap each server and load client heap on the shared runner.
+SERVER_JAVA_ARGS=${SERVER_JAVA_ARGS:--server -Xmx2g}
 CLIENT_JAVA_ARGS=${CLIENT_JAVA_ARGS:--Xmx256m}
 # seconds the whole topology is given to come up: the joins take their turns one at a time
 UP_TIMEOUT=${UP_TIMEOUT:-3600}
