@@ -1286,7 +1286,9 @@ jobs:
           STALL_JDK: ${{ steps.stall-jdk.outputs.path }}
           TOPOLOGY: ${{ matrix.topology }}
           DISTURBANCE: ${{ matrix.disturbance }}
-          CSN_TRACE: "${{ (startsWith(matrix.disturbance, 'scale-') || matrix.disturbance == 'empty-rs') && '1' || '0' }}"
+          CSN_TRACE: >-
+            ${{ (startsWith(matrix.disturbance, 'scale-') || matrix.disturbance == 'empty-rs'
+              || (matrix.topology == 'combined' && matrix.disturbance == 'restart-ds')) && '1' || '0' }}
           # Scale stops after verified post-scale writes, subject to this 45-minute ceiling.
           DURATION: "${{ startsWith(matrix.disturbance, 'scale-') && '2700' || '900' }}"
           # the replicas fall behind during the load and catch up after it: 900 s at 325 and 65

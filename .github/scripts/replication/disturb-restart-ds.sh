@@ -38,6 +38,9 @@ DISTURB_STEPS=1
 disturb() {
   local from served
   echo "    [$SECONDS s] restarting $DISTURBED"
+  if [ "${CSN_TRACE:-0}" = 1 ]; then
+    expect_csn_trace_restart "$DISTURBED" || return 1
+  fi
   case " $RS_NODES " in
     *" $DISTURBED "*) window_open "dns:$DISTURBED" ;;
     *) window_open ;;

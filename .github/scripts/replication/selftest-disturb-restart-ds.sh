@@ -28,7 +28,7 @@
 set -eE -o pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-DISTURB_TIMEOUT=900
+DISTURB_TIMEOUT=900 CSN_TRACE=0
 OUT=$(mktemp -d)
 trap 'rm -rf "$OUT"' EXIT
 date() { echo $now; }
@@ -37,6 +37,10 @@ docker() { calls="$calls docker $*"; now=$((now + 5)); }
 wait_until() { calls="$calls wait_until $1 [$2] ${*:3}"; now=$((now + 30)); }
 window_open() { calls="$calls window_open${*:+ $*}"; }
 window_close() { calls="$calls window_close"; }
+expect_csn_trace_restart() {
+  calls="$calls expect_csn_trace_restart $1"
+  [ "${FAIL_TRACE_RESTART:-0}" != 1 ]
+}
 
 failed=0
 check() { # <what> <got> <want>
@@ -61,6 +65,17 @@ for TOPOLOGY in rs534 combined similar-host; do
   check "$TOPOLOGY settle called" "$calls" " wait_until 900 [the join of $target ends] bootstrap_ended $target"
 done
 
+CSN_TRACE=1 DISTURBED=c1 RS_NODES="c0 c1"
+now=100 calls=
+disturb >/dev/null
+check "disturb registers the new trace before restarting" "$calls" \
+  " expect_csn_trace_restart c1 window_open dns:c1 docker restart -t 120 c1 wait_until 900 [c1 serves again] started_since c1 100 sleep 10 window_close"
+
+FAIL_TRACE_RESTART=1 calls= status=0
+disturb >/dev/null || status=$?
+check "disturb returns the failed trace registration" "$status" "1"
+check "failed trace registration stops the restart" "$calls" " expect_csn_trace_restart c1"
+
 # run_load stops the clients of the disturbed server at DISTURB_AT, waits for them to end before
 # it disturbs, and has clients of its own write to it for the rest of the load. SECONDS without
 # its special properties, so that run_load reads the clock of the stubs: the restart takes 200 s
@@ -75,5 +90,5 @@ run_load
 check "run_load called" "$calls" \
   " clients d0 1 900 clients d1 1 300 docker wait load-mod-d1 load-add-d1 disturb clients d1 2 700"
 
-echo "disturb-restart-ds: $((10 - failed)) checks passed, $failed failed"
+echo "disturb-restart-ds: $((13 - failed)) checks passed, $failed failed"
 [ "$failed" -eq 0 ]
