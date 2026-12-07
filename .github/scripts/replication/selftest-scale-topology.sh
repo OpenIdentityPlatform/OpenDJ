@@ -46,7 +46,7 @@ done
   OUT=$(mktemp -d); trap 'rm -rf "$OUT"' EXIT
   . "$HERE/topology-up.sh"
   docker() { printf '%s\n' "$*" >>"$OUT/calls"; }
-  NETWORK=test ROOT_PASSWORD=password SERVER_JAVA_ARGS=-Xmx1g IMAGE=test PEERS=d0,d1
+  NETWORK=test ROOT_PASSWORD=password SERVER_JAVA_ARGS=-server IMAGE=test PEERS=d0,d1
   DISTURBANCE=scale-kept; start_server d0 combined
   grep -F -- '-p 127.0.0.1::4444' "$OUT/calls" >/dev/null || { echo 'scale admin port is not loopback-published' >&2; exit 1; }
   grep -F -- '-e JOIN_TIMING=1' "$OUT/calls" >/dev/null || { echo 'scale bootstrap timing is not enabled' >&2; exit 1; }

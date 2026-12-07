@@ -16,7 +16,7 @@
 set -e -o pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$(mktemp -d); trap 'rm -rf "$OUT"' EXIT
-NETWORK=test ROOT_PASSWORD=password SERVER_JAVA_ARGS=-Xmx1g IMAGE=test PEERS=d0,r0 DISTURBANCE=empty-rs
+NETWORK=test ROOT_PASSWORD=password SERVER_JAVA_ARGS=-server IMAGE=test PEERS=d0,r0 DISTURBANCE=empty-rs
 CSN_TRACE=1 DS_NODES=d0 RS_NODES=r0
 . "$HERE/topology-up.sh"
 . "$HERE/collect.sh"

@@ -12,6 +12,7 @@
  * information: "Portions Copyright [year] [name of copyright owner]".
  *
  * Copyright 2013-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.replication.server.changelog.file;
 
@@ -206,6 +207,104 @@ public class CompositeDBCursorTest extends DirectoryServerTestCase
         of(msg4, baseDN2),
         of(msg5, baseDN2),
         of(msg6, baseDN1));
+  }
+
+  private static final class TrackingCursor extends SequentialDBCursor
+  {
+    private int reads;
+    private int closes;
+    private int failingRead;
+    private OutOfMemoryError readFailure;
+
+    TrackingCursor(UpdateMsg... messages)
+    {
+      super(messages);
+    }
+
+    void failOnRead(int read, OutOfMemoryError failure)
+    {
+      failingRead = read;
+      readFailure = failure;
+    }
+
+    @Override
+    public boolean next()
+    {
+      if (++reads == failingRead)
+      {
+        throw readFailure;
+      }
+      return super.next();
+    }
+
+    @Override
+    public void close()
+    {
+      closes++;
+    }
+  }
+
+  @Test
+  public void closesAllCursorsAfterExhaustedCursorReadFails() throws ChangelogException
+  {
+    final OutOfMemoryError failure = new OutOfMemoryError("Injected changelog read failure");
+    final TrackingCursor active = new TrackingCursor(msg1);
+    final TrackingCursor exhausted1 = new TrackingCursor();
+    final TrackingCursor exhausted2 = new TrackingCursor();
+    exhausted1.failOnRead(3, failure);
+    exhausted2.failOnRead(3, failure);
+
+    try (CompositeDBCursor<String> cursor = new ConcreteCompositeDBCursor())
+    {
+      cursor.addCursor(active, baseDN1);
+      cursor.addCursor(exhausted1, baseDN1);
+      cursor.addCursor(exhausted2, baseDN2);
+      assertNextRecord(cursor, of(msg1, baseDN1));
+      assertSame(expectThrows(OutOfMemoryError.class, cursor::next), failure);
+    }
+
+    assertEquals(active.closes, 1, "The active cursor detached before recycling");
+    assertEquals(exhausted1.closes, 1);
+    assertEquals(exhausted2.closes, 1);
+  }
+
+  @Test
+  public void closesCursorWhenItsFirstReadFails()
+  {
+    final OutOfMemoryError failure = new OutOfMemoryError("Injected changelog read failure");
+    final TrackingCursor added = new TrackingCursor();
+    added.failOnRead(1, failure);
+
+    try (CompositeDBCursor<String> cursor = new ConcreteCompositeDBCursor())
+    {
+      assertSame(expectThrows(OutOfMemoryError.class, () -> cursor.addCursor(added, baseDN1)), failure);
+    }
+
+    assertEquals(added.closes, 1);
+  }
+
+  @Test
+  public void removesDetachedCursorsOfOneDomainAfterReadFails() throws ChangelogException
+  {
+    final OutOfMemoryError failure = new OutOfMemoryError("Injected changelog read failure");
+    final TrackingCursor active = new TrackingCursor(msg1);
+    final TrackingCursor exhausted = new TrackingCursor();
+    exhausted.failOnRead(3, failure);
+
+    try (CompositeDBCursor<String> cursor = new ConcreteCompositeDBCursor())
+    {
+      cursor.addCursor(active, baseDN1);
+      cursor.addCursor(exhausted, baseDN2);
+      assertNextRecord(cursor, of(msg1, baseDN1));
+      assertSame(expectThrows(OutOfMemoryError.class, cursor::next), failure);
+
+      cursor.removeCursor(baseDN2);
+      assertEquals(exhausted.closes, 1);
+      assertEquals(active.closes, 0);
+    }
+
+    assertEquals(exhausted.closes, 1);
+    assertEquals(active.closes, 1);
   }
 
   private CompositeDBCursor<String> newCompositeDBCursor(
