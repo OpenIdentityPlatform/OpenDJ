@@ -12,11 +12,13 @@
  * information: "Portions Copyright [year] [name of copyright owner]".
  *
  * Copyright 2013-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.replication.server.changelog.file;
 
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -47,6 +49,9 @@ abstract class CompositeDBCursor<T> implements DBCursor<UpdateMsg>
 
   /** The state of this cursor. One of {@link #UNINITIALIZED}, {@link #READY} or {@link #CLOSED} */
   private byte state = UNINITIALIZED;
+
+  /** Owns each child cursor even while iteration removes it from the ordering maps. */
+  private final Map<DBCursor<UpdateMsg>, T> openCursors = new IdentityHashMap<>();
 
   /**
    * These cursors are considered exhausted because they had no new changes the
@@ -107,7 +112,7 @@ abstract class CompositeDBCursor<T> implements DBCursor<UpdateMsg>
     recycleExhaustedCursors();
     if (cursorToAdvance != null)
     {
-      addCursor(cursorToAdvance.getKey(), cursorToAdvance.getValue());
+      advanceCursor(cursorToAdvance.getKey(), cursorToAdvance.getValue());
     }
 
     incorporateNewCursors();
@@ -123,7 +128,7 @@ abstract class CompositeDBCursor<T> implements DBCursor<UpdateMsg>
       exhaustedCursors.clear();
       for (Entry<DBCursor<UpdateMsg>, T> entry : copy.entrySet())
       {
-        addCursor(entry.getKey(), entry.getValue());
+        advanceCursor(entry.getKey(), entry.getValue());
       }
     }
   }
@@ -136,14 +141,10 @@ abstract class CompositeDBCursor<T> implements DBCursor<UpdateMsg>
    */
   protected void removeCursor(final T dataToFind)
   {
-    removeCursor(this.cursors, dataToFind);
-    removeCursor(this.exhaustedCursors, dataToFind);
-  }
-
-  private void removeCursor(Map<DBCursor<UpdateMsg>, T> cursors, T dataToFind)
-  {
+    cursors.values().removeIf(dataToFind::equals);
+    exhaustedCursors.values().removeIf(dataToFind::equals);
     for (Iterator<Entry<DBCursor<UpdateMsg>, T>> cursorIter =
-        cursors.entrySet().iterator(); cursorIter.hasNext();)
+        openCursors.entrySet().iterator(); cursorIter.hasNext();)
     {
       final Entry<DBCursor<UpdateMsg>, T> entry = cursorIter.next();
       if (dataToFind.equals(entry.getValue()))
@@ -166,6 +167,12 @@ abstract class CompositeDBCursor<T> implements DBCursor<UpdateMsg>
    *           if a database problem occurred
    */
   protected void addCursor(final DBCursor<UpdateMsg> cursor, final T data) throws ChangelogException
+  {
+    openCursors.put(cursor, data);
+    advanceCursor(cursor, data);
+  }
+
+  private void advanceCursor(final DBCursor<UpdateMsg> cursor, final T data) throws ChangelogException
   {
     if (cursor.next())
     {
@@ -220,8 +227,8 @@ abstract class CompositeDBCursor<T> implements DBCursor<UpdateMsg>
   public void close()
   {
     state = CLOSED;
-    StaticUtils.close(cursors.keySet());
-    StaticUtils.close(exhaustedCursors.keySet());
+    StaticUtils.close(openCursors.keySet());
+    openCursors.clear();
     cursors.clear();
     exhaustedCursors.clear();
   }

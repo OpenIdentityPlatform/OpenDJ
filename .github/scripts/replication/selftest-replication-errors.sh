@@ -56,6 +56,8 @@ E45='[t] category=SYNC severity=ERROR msgID=45 msg=an id that ends like one a wi
 E106ID='[t] category=SYNC severity=ERROR msgID=106 msg=Replication server 32179 lost its connection'
 N62='[t] category=SYNC severity=NOTICE msgID=62 msg=Directory server DS(1) has connected'
 CORE178='[t] category=CORE severity=ERROR msgID=178 msg=not a replication error'
+CORE_HEAP_OOM='[t] category=CORE severity=ERROR msgID=140 msg=An uncaught exception during processing for thread Replication server RS(20889) writing to Replication server RS(1967) has caused it to terminate abnormally. The stack trace for that exception is: OutOfMemoryError: Java heap space (ByteString.java:426 ...)'
+CORE_OTHER_FAILURE=${CORE_HEAP_OOM/OutOfMemoryError: Java heap space/IllegalStateException: read failed}
 # What an RS disturbance can leave behind, and ids like its allowances.
 E180='[t] category=SYNC severity=ERROR msgID=180 msg=Directory server DS(13411) encountered an error while receiving changes for domain "dc=example,dc=com" from replication server RS(23837) at cv-r0:8989. The connection will be closed, and this directory server will now try to connect to another replication server'
 E181='[t] category=SYNC severity=ERROR msgID=181 msg=The connection from this replication server RS(31531) to replication server RS(23837) at cv-r0:8989 for domain "dc=example,dc=com" has failed'
@@ -141,6 +143,9 @@ case_ another-error-in-a-window  1 0 '[' "$E106" ']'
 case_ ids-like-expected-ones     2 0 '[' "$E1450" "$E45" ']'
 case_ an-id-in-the-message       1 0 '[' "$E106ID" ']'
 case_ another-category           0 0 '[' "$CORE178" ']'
+case_ uncaught-heap-oom          1 0 "$CORE_HEAP_OOM"
+case_ heap-oom-in-window         1 1 '[ 140 178' "$CORE_HEAP_OOM" "$E178" ']'
+case_ other-uncaught-exception   0 0 "$CORE_OTHER_FAILURE"
 case_ a-notice                   0 0     "$N62"
 case_ before-a-window            1 1     "$E178" '[' "$E178" ']'
 case_ after-a-window             1 1 '[' "$N62" "$E178" ']' "$E178"

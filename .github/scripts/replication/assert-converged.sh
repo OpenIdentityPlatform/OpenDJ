@@ -328,9 +328,12 @@ replication_errors() { # <node>
         }
       }
     }
-    !/category=SYNC severity=ERROR|SSLHandshakeException|bad_certificate/ { next }
     {
+      heap_oom = /category=CORE severity=ERROR msgID=140 .*OutOfMemoryError: Java heap space( |$)/
+      if (!heap_oom && $0 !~ /category=SYNC severity=ERROR|SSLHandshakeException|bad_certificate/) next
       records[NR] = $0; order[++recordCount] = NR
+      # JVM heap exhaustion is fatal even during a disturbance.
+      if (heap_oom) next
       line = first + NR - 1
       handshake = /category=SYNC severity=ERROR msgID=(145|178|179) / \
                   || /category=SYNC severity=WARNING .*SSLHandshakeException\(Remote host terminated the handshake\)/
