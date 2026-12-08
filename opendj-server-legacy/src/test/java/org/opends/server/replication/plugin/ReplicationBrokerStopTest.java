@@ -93,6 +93,7 @@ import org.opends.server.replication.service.DSRSShutdownSync;
 import org.opends.server.replication.service.ReplicationBroker;
 import org.opends.server.replication.service.ReplicationDomain;
 import org.opends.server.types.OperationType;
+import org.opends.server.util.CronExecutorService;
 import org.opends.server.util.TestTimer;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -1233,7 +1234,9 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
   {
     RETURNS,
     STOPPED,
-    INITIAL_FALLBACK_HANDSHAKE_FAILS
+    INITIAL_FALLBACK_HANDSHAKE_FAILS,
+    PREFERRED_HANDSHAKE_FAILS,
+    SCHEDULER_STOPS
   }
 
   @DataProvider
@@ -1242,7 +1245,9 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
     return new Object[][] {
         { PreferredServerRetry.RETURNS },
         { PreferredServerRetry.STOPPED },
-        { PreferredServerRetry.INITIAL_FALLBACK_HANDSHAKE_FAILS }
+        { PreferredServerRetry.INITIAL_FALLBACK_HANDSHAKE_FAILS },
+        { PreferredServerRetry.PREFERRED_HANDSHAKE_FAILS },
+        { PreferredServerRetry.SCHEDULER_STOPS }
     };
   }
 
@@ -1251,7 +1256,8 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
   {
     TestCaseUtils.initializeTestBackend(true);
     final WithholdingReplicationServer preferred = new WithholdingReplicationServer(LARGE_WINDOW);
-    final WithholdingReplicationServer fallback = new WithholdingReplicationServer(LARGE_WINDOW, 4);
+    final WithholdingReplicationServer fallback =
+        new WithholdingReplicationServer(scenario == PreferredServerRetry.SCHEDULER_STOPS ? 1 : LARGE_WINDOW, 4);
     final AtomicBoolean available = new AtomicBoolean();
     final AtomicInteger probes = new AtomicInteger();
     final CountDownLatch retry = new CountDownLatch(1);
@@ -1260,6 +1266,8 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
     final CountDownLatch sendMonitor = new CountDownLatch(1);
     final CountDownLatch probeAfterStop = new CountDownLatch(1);
     final AtomicBoolean stopped = new AtomicBoolean();
+    final AtomicBoolean refuseFirstRestore = new AtomicBoolean(true);
+    final AtomicReference<Thread> writer = new AtomicReference<>();
     try
     {
       setConnectionTimeout(LONG_CONNECTION_TIMEOUT_MS);
@@ -1269,7 +1277,7 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
       {
         fallback.readInsteadOfSendingTopology.set(new CompletableFuture<>());
       }
-      if (scenario == PreferredServerRetry.RETURNS)
+      if (scenario == PreferredServerRetry.RETURNS || scenario == PreferredServerRetry.SCHEDULER_STOPS)
       {
         fallback.beforeMonitorReply = () -> {
           monitorRequested.countDown();
@@ -1316,18 +1324,53 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
       {
         // Pretend the preferred server received the change through a peer so this test isolates server selection.
         preferred.state.update(onFallback);
-        available.set(true);
-        if (scenario == PreferredServerRetry.RETURNS)
+        if (scenario == PreferredServerRetry.PREFERRED_HANDSHAKE_FAILS)
         {
+          // Both servers answer discovery. Only the preferred server fails to complete phase two.
+          preferred.withholdTopology = true;
+          setConnectionTimeout(0);
+          fallback.beforeStartReply = () -> {
+            if (preferred.sessionsStarted() > 1 && refuseFirstRestore.getAndSet(false))
+            {
+              throw new IOException("the previous fallback session is still being deregistered");
+            }
+            return null;
+          };
+        }
+        available.set(true);
+        switch (scenario)
+        {
+        case PREFERRED_HANDSHAKE_FAILS:
+          newTimer().repeatUntilSuccess(() -> assertTrue(preferred.sessionsStarted() > 1,
+              "the preferred server did not receive StartSessionMsg"));
+          newTimer().repeatUntilSuccess(() -> {
+            assertTrue(fallback.sessionsStarted() > 1, "the failed handover did not restore the fallback");
+            assertEquals(domain.getRsServerId(), fallback.serverId);
+            assertTrue(domain.isConnected());
+          });
+          assertFalse(refuseFirstRestore.get(), "the first attempt to restore the fallback was not exercised");
+          assertEquals(replaceDescription("published after the preferred handshake failed"), ResultCode.SUCCESS);
+          fallback.waitForUpdates(2);
+          assertEquals(fallback.receivedUpdateCSNs(), List.of(onFallback, domain.getLastLocalChange()));
+          assertEquals(preferred.sessionsStarted(), 2, "the failed preferred session should only be attempted once");
+          break;
+        case SCHEDULER_STOPS:
+          await(monitorRequested);
+          verifyWindowCreditAfterSchedulerShutdown(domain, fallback, sendMonitor, writer);
+          break;
+        case RETURNS:
           await(monitorRequested);
           // Discovery succeeded. The receiver can process its result after the discovery deadline.
           Thread.sleep(LONG_CONNECTION_TIMEOUT_MS);
           assertEquals(domain.getRsServerId(), fallback.serverId);
           sendMonitor.countDown();
+          // Fall through and verify the preferred session.
+        default:
+          newTimer().repeatUntilSuccess(() -> assertEquals(domain.getRsServerId(), preferred.serverId));
+          assertEquals(replaceDescription("published after returning to the preferred server"), ResultCode.SUCCESS);
+          preferred.waitForUpdates(1);
+          break;
         }
-        newTimer().repeatUntilSuccess(() -> assertEquals(domain.getRsServerId(), preferred.serverId));
-        assertEquals(replaceDescription("published after returning to the preferred server"), ResultCode.SUCCESS);
-        preferred.waitForUpdates(1);
       }
       else
       {
@@ -1349,13 +1392,56 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
       {
         try
         {
-          cleanUp(preferred);
+          cleanUp(preferred, writer.get());
         }
         finally
         {
           setConnectionTimeout(SHORT_CONNECTION_TIMEOUT_MS);
         }
       }
+    }
+  }
+
+  private void verifyWindowCreditAfterSchedulerShutdown(LDAPReplicationDomain domain,
+      WithholdingReplicationServer fallback, CountDownLatch sendMonitor, AtomicReference<Thread> writer)
+      throws Exception
+  {
+    final ReplicationBroker broker = brokerOf(domain);
+    final Session session = broker.getSession();
+    final AtomicReference<ResultCode> result = new AtomicReference<>();
+    writer.set(startThread("write awaiting fallback credit", () ->
+        result.set(replaceDescription("published with the scheduler stopped"))));
+    newTimer().repeatUntilSuccess(() -> assertTrue(isIn(writer.get(), ReplicationBroker.class, "publish"),
+        "the write did not reach the broker"));
+    assertEquals(broker.getCurrentSendWindow(), 0);
+    assertNull(result.get(), "the write should still be waiting for window credit");
+
+    final DirectoryServer server = DirectoryServer.getInstance();
+    final Field cron = DirectoryServer.class.getDeclaredField("cronExecutorService");
+    cron.setAccessible(true);
+    final Object original = cron.get(server);
+    final CronExecutorService stoppedCron = new CronExecutorService();
+    stoppedCron.shutdownNow();
+    cron.set(server, stoppedCron);
+    try
+    {
+      // The fallback puts the credit after the delayed monitor reply on the same connection.
+      fallback.monitorReplyCredit = 1;
+      sendMonitor.countDown();
+      fallback.waitForUpdates(2);
+      writer.get().join(10000);
+      assertEquals(result.get(), ResultCode.SUCCESS);
+      assertSame(broker.getSession(), session, "the skipped switch must keep reading the fallback session");
+      assertEquals(fallback.count(StopMsg.class), 0);
+
+      fallback.giveCredit(1);
+      domain.disable();
+      fallback.waitForTheSessionToEnd();
+      assertNotNull(fallback.lastOffline, "normal teardown did not publish the offline change");
+    }
+    finally
+    {
+      cron.set(server, original);
     }
   }
 
@@ -2823,6 +2909,7 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
     private volatile boolean closeListenerAfterNextAccept;
     private volatile Callable<Void> beforeStartReply;
     private volatile Callable<Void> beforeMonitorReply;
+    private volatile int monitorReplyCredit;
     private final AtomicReference<CountDownLatch> waitForClientCloseOnStart = new AtomicReference<>();
     private volatile Callable<Void> onFirstWindowProbe;
     /** If set, read from the next session after StartSessionMsg instead of sending its topology. */
@@ -3022,6 +3109,10 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
             final MonitorMsg monitor = new MonitorMsg(serverId, DS_ID);
             monitor.setReplServerDbState(state.duplicate());
             s.publish(monitor);
+            if (monitorReplyCredit > 0)
+            {
+              s.publish(new WindowMsg(monitorReplyCredit));
+            }
           }
           else if (msg instanceof StopMsg && cooperateWithRebalance)
           {

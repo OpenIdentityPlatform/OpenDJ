@@ -389,12 +389,15 @@ public class ReplicationBroker
   private static final class PlannedSwitch
   {
     private final Session session;
+    /** The working RS to restore if a switch started by a preferred-server retry fails. */
+    private final String fallbackURL;
     private final AtomicBoolean completed = new AtomicBoolean();
-    private ScheduledFuture<?> deadline;
+    private DirectoryThread watchdog;
 
-    PlannedSwitch(Session session)
+    PlannedSwitch(Session session, String fallbackURL)
     {
       this.session = session;
+      this.fallbackURL = fallbackURL;
     }
   }
 
@@ -459,7 +462,7 @@ public class ReplicationBroker
       stopping = null;
       this.rcvWindow = getMaxRcvWindow();
       preferredServerAwaitingConnection = preferredServerOnRestart.getAndSet(null);
-      connectAsDataServer(null, false);
+      connectAsDataServer(null, false, null);
     }
   }
 
@@ -899,6 +902,13 @@ public class ReplicationBroker
     }
   }
 
+  private static long preferredServerDeadline()
+  {
+    final int timeoutMillis = MultimasterReplication.getConnectionTimeoutMS();
+    return System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis == 0
+        ? DEFAULT_DISCOVERY_TIMEOUT_MILLIS : Math.min(timeoutMillis, DEFAULT_DISCOVERY_TIMEOUT_MILLIS));
+  }
+
   /** Probes the former preferred RS while the replacement session remains available for replication. */
   private final class PreferredServerRetry implements Runnable
   {
@@ -916,9 +926,7 @@ public class ReplicationBroker
     {
       this.preferred = preferred;
       this.fallback = fallback;
-      final int timeoutMillis = MultimasterReplication.getConnectionTimeoutMS();
-      deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis == 0
-          ? DEFAULT_DISCOVERY_TIMEOUT_MILLIS : Math.min(timeoutMillis, DEFAULT_DISCOVERY_TIMEOUT_MILLIS));
+      deadline = preferredServerDeadline();
     }
 
     @Override
@@ -1031,7 +1039,7 @@ public class ReplicationBroker
     }
   }
 
-  private boolean takePreferredServerRetry(Session session)
+  private String takePreferredServerRetry(Session session)
   {
     synchronized (startStopLock)
     {
@@ -1039,9 +1047,9 @@ public class ReplicationBroker
       if (retry != null && retry.ready && retry.fallback.session == session && retry.isCurrent())
       {
         cancelPreferredServerRetry();
-        return true;
+        return retry.fallback.rsInfo.getServerURL();
       }
-      return false;
+      return null;
     }
   }
 
@@ -1275,10 +1283,11 @@ public class ReplicationBroker
    *
    * @param previousRS the RS whose established session just ended, or null outside the first failover attempt
    * @param planned whether monitoring initiated the switch from that session
+   * @param fallbackURL the RS to restore after a failed preferred-server handover, or null for ordinary elections
    * @throws NumberFormatException address was invalid
    */
   @GuardedBy("startStopLock")
-  private void connectAsDataServer(String previousRS, boolean planned)
+  private void connectAsDataServer(String previousRS, boolean planned, String fallbackURL)
   {
     /*
      * If a first connect or a connection failure occur, we go through here.
@@ -1320,7 +1329,13 @@ public class ReplicationBroker
         final boolean canRetry = previousRS != null && canRetryFailover();
         final boolean hasReplies = !rsInfos.isEmpty();
         String electedURL = null;
-        if (hasReplies)
+        if (fallbackURL != null && previousRS == null && rsInfos.values().stream()
+            .anyMatch(info -> fallbackURL.equals(info.getServerURL()) && hasCompatibleGeneration(info)))
+        {
+          // A previous round failed to restore this session. Give it first choice as soon as it answers.
+          electedURL = fallbackURL;
+        }
+        else if (hasReplies)
         {
           final RSEvaluations evals = computeBestReplicationServer(true, -1, state,
               rsInfos, serverId, getGroupId(), getGenerationID());
@@ -1337,7 +1352,12 @@ public class ReplicationBroker
           electedURL = discovery.timedOutServer(previousRS);
         }
 
-        if (electedURL == null)
+        if (fallbackURL != null)
+        {
+          discovery.close();
+          connectAfterPreferredRetry(electedURL, fallbackURL, rsInfos);
+        }
+        else if (electedURL == null)
         {
           setConnectedRS(ConnectedRS.noConnectedRS());
         }
@@ -1474,25 +1494,99 @@ public class ReplicationBroker
     return pendingStopRequests.get() == 0 && stopping == null && !permanentlyStopped;
   }
 
+  private void connectAfterPreferredRetry(String electedURL, String fallbackURL,
+      Map<Integer, ReplicationServerInfo> rsInfos)
+  {
+    // A stop may need this connection for the offline marker. Go straight back to the working RS.
+    final String firstURL = electedURL != null && canRetryFailover() ? electedURL : fallbackURL;
+    if (connectWithHandshakeDeadline(firstURL, rsInfos))
+    {
+      return;
+    }
+
+    // The failed election may have taken the only working session away. Restore that RS before another election.
+    if (!fallbackURL.equals(firstURL) && connectWithHandshakeDeadline(fallbackURL, rsInfos))
+    {
+      return;
+    }
+
+    final ReplicationServerInfo alternative = selectDiscoveryResponder(rsInfos, firstURL, fallbackURL);
+    if (alternative != null)
+    {
+      connectWithHandshakeDeadline(alternative.getServerURL(), rsInfos);
+    }
+  }
+
+  /** Bounds both handshake phases, including writes, while an optional switch restores a working session. */
+  private boolean connectWithHandshakeDeadline(String url, Map<Integer, ReplicationServerInfo> rsInfos)
+  {
+    if (gaveUpForTheStop() || permanentlyStopped || !getReplicationServerUrls().contains(url))
+    {
+      return false;
+    }
+    final long deadline = preferredServerDeadline();
+    final StopInProgress stop = stopping;
+    final DiscoveryProbe attempt = new DiscoveryProbe(url,
+        stop != null && stop.bounded && stop.writeDeadline - deadline < 0 ? stop.writeDeadline : deadline);
+    final AtomicBoolean socketPending = new AtomicBoolean(true);
+    final DirectoryThread watchdog = startSwitchWatchdog(attempt.deadline, "handshake", () -> {
+      if (socketPending.compareAndSet(true, false))
+      {
+        close(attempt.socket);
+      }
+    });
+
+    boolean connected = false;
+    try
+    {
+      final ConnectedRS electedRS = performPhaseOneHandshake(url, true, false, attempt.socket, attempt);
+      if (electedRS.rsInfo != null && !gaveUpForTheStop() && !permanentlyStopped)
+      {
+        finishElectedConnection(electedRS, rsInfos, attempt, socketPending);
+        connected = connectedRS.get() == electedRS;
+      }
+      else if (attempt.failure != null)
+      {
+        logPhaseOneHandshakeFailure(attempt.failure, true, false);
+      }
+      return connected;
+    }
+    finally
+    {
+      watchdog.interrupt();
+      if (!connected)
+      {
+        close(attempt.socket);
+      }
+    }
+  }
+
   /** Opens the selected RS session using the fresh state returned by its start reply. */
   private void finishElectedConnection(ConnectedRS electedRS, Map<Integer, ReplicationServerInfo> rsInfos)
+  {
+    finishElectedConnection(electedRS, rsInfos, null, null);
+  }
+
+  private void finishElectedConnection(ConnectedRS electedRS, Map<Integer, ReplicationServerInfo> rsInfos,
+      DiscoveryProbe attempt, AtomicBoolean socketPending)
   {
     final ReplicationServerInfo info = electedRS.rsInfo;
     rsInfos.put(info.getServerId(), info);
     final ServerStatus status = computeInitialServerStatus(info.getGenerationId(), info.getServerState(),
         info.getDegradedStatusThreshold(), getGenerationID());
-    final TopologyMsg topologyMsg = performPhaseTwoHandshake(electedRS, status);
+    final TopologyMsg topologyMsg = performPhaseTwoHandshake(electedRS, status, attempt, socketPending);
     if (topologyMsg != null)
     {
       connectToReplicationServer(electedRS, status, topologyMsg);
     }
   }
 
-  /** Selects a compatible discovery responder other than the replication server already tried. */
-  private ReplicationServerInfo selectDiscoveryResponder(Map<Integer, ReplicationServerInfo> rsInfos, String triedURL)
+  /** Selects a compatible discovery responder that has not already been tried. */
+  private ReplicationServerInfo selectDiscoveryResponder(Map<Integer, ReplicationServerInfo> rsInfos, String... triedURLs)
   {
+    final List<String> tried = List.of(triedURLs);
     final Map<Integer, ReplicationServerInfo> candidates = new TreeMap<>(rsInfos);
-    candidates.values().removeIf(info -> triedURL.equals(info.getServerURL()) || !hasCompatibleGeneration(info));
+    candidates.values().removeIf(info -> tried.contains(info.getServerURL()) || !hasCompatibleGeneration(info));
     if (candidates.isEmpty())
     {
       return null;
@@ -1956,11 +2050,12 @@ public class ReplicationBroker
    *
    * @param electedRS Server we are connecting with.
    * @param initStatus The status we are starting with
-   * @return The ReplServerStartMsg the server replied. Null if could not
-   *         get an answer.
+   * @param attempt the optional handshake deadline
+   * @param socketPending whether the watchdog still owns the provisional socket
+   * @return The server's topology, or null if the handshake failed.
    */
   private TopologyMsg performPhaseTwoHandshake(ConnectedRS electedRS,
-    ServerStatus initStatus)
+      ServerStatus initStatus, DiscoveryProbe attempt, AtomicBoolean socketPending)
   {
     try
     {
@@ -1976,6 +2071,10 @@ public class ReplicationBroker
           domain.getEclIncludes(domain.getServerId()),
           domain.getEclIncludesForDeletes(domain.getServerId()));
       final Session session = electedRS.session;
+      if (attempt != null)
+      {
+        session.setSoTimeout(attempt.remainingTimeoutMillis());
+      }
       session.publish(startSessionMsg);
 
       // Read the TopologyMsg that should come back.
@@ -1989,6 +2088,12 @@ public class ReplicationBroker
 
       // Alright set the timeout to the desired value
       session.setSoTimeout(timeout);
+      if (attempt != null && (gaveUpForTheStop() || permanentlyStopped || attempt.deadline - System.nanoTime() <= 0
+          || !socketPending.compareAndSet(true, false)))
+      {
+        close(session);
+        return null;
+      }
       setConnectedRS(electedRS);
       return topologyMsg;
     }
@@ -2915,10 +3020,10 @@ public class ReplicationBroker
    */
   private void reStart(Session failingSession, boolean infiniteTry)
   {
-    reStart(failingSession, infiniteTry, false);
+    reStart(failingSession, infiniteTry, null);
   }
 
-  private void reStart(Session failingSession, boolean infiniteTry, boolean planned)
+  private void reStart(Session failingSession, boolean infiniteTry, PlannedSwitch planned)
   {
     if (failingSession != null)
     {
@@ -2929,6 +3034,7 @@ public class ReplicationBroker
     ConnectedRS rs = connectedRS.get();
     String previousRS = infiniteTry && failingSession != null && failingSession == rs.session && !connectionError
         ? rs.rsInfo.getServerURL() : null;
+    final String fallbackURL = planned != null ? planned.fallbackURL : null;
     if (failingSession == rs.session && !rs.equals(ConnectedRS.noConnectedRS()))
     {
       rs = setConnectedRS(ConnectedRS.noConnectedRS());
@@ -2963,7 +3069,7 @@ public class ReplicationBroker
           {
             final String failedRS = previousRS;
             previousRS = null;
-            connectAsDataServer(failedRS, planned && failedRS != null);
+            connectAsDataServer(failedRS, planned != null && failedRS != null, fallbackURL);
             rs = connectedRS.get();
           }
           catch (Exception e)
@@ -3365,11 +3471,14 @@ public class ReplicationBroker
       {
         finishPlannedSwitch(plannedSwitch.session);
       }
-      if (reconnectToTheBestRS && plannedSwitch == null && preferredServerRetry != null
-          && takePreferredServerRetry(session))
+      if (reconnectToTheBestRS && plannedSwitch == null && preferredServerRetry != null)
       {
-        switchReplicationServer(session);
-        continue;
+        final String fallbackURL = takePreferredServerRetry(session);
+        if (fallbackURL != null)
+        {
+          switchReplicationServer(session, fallbackURL);
+          continue;
+        }
       }
       if (session == null)
       {
@@ -3429,15 +3538,15 @@ public class ReplicationBroker
         }
         else if (msg instanceof StopMsg)
         {
-          final boolean wasSwitching = finishPlannedSwitch(session);
-          if (!wasSwitching)
+          final PlannedSwitch completed = finishPlannedSwitch(session);
+          if (completed == null)
           {
             logger.warn(WARN_REPLICATION_SERVER_PROPERLY_DISCONNECTED, previousRsServerID, rs.replicationServer,
                 serverId, baseDN);
           }
 
           // Try to find a suitable RS
-          reStart(session, true, wasSwitching);
+          reStart(session, true, completed);
         }
         else if (msg instanceof MonitorMsg)
         {
@@ -3513,7 +3622,7 @@ public class ReplicationBroker
                 {
                   debugInfo("best replication servers evaluation results: " + evals);
                 }
-                switchReplicationServer(session);
+                switchReplicationServer(session, null);
               }
 
               // Reset wait time before next computation of best server
@@ -3533,14 +3642,15 @@ public class ReplicationBroker
       }
       catch (SocketTimeoutException e)
       {
-        if (!finishPlannedSwitch(session))
+        final PlannedSwitch completed = finishPlannedSwitch(session);
+        if (completed == null)
         {
           throw e;
         }
         abortPlannedSwitch(session, e);
         if (reconnectOnFailure)
         {
-          reStart(session, true, true);
+          reStart(session, true, completed);
         }
         else
         {
@@ -3549,12 +3659,12 @@ public class ReplicationBroker
       }
       catch (Exception e)
       {
-        final boolean wasSwitching = finishPlannedSwitch(session);
+        final PlannedSwitch completed = finishPlannedSwitch(session);
         logger.traceException(e);
 
         if (!shutdown)
         {
-          final boolean locallyClosed = wasSwitching ? session.isSocketCloseRequested() : session.closeInitiated();
+          final boolean locallyClosed = completed != null ? session.isSocketCloseRequested() : session.closeInitiated();
           if (!locallyClosed)
           {
             // We did not initiate the close on our side, log an error message.
@@ -3567,7 +3677,7 @@ public class ReplicationBroker
             break; // does not seem necessary to explicitly disconnect ..
           }
 
-          reStart(session, true, wasSwitching);
+          reStart(session, true, completed);
         }
       }
     }
@@ -3578,48 +3688,89 @@ public class ReplicationBroker
     return null;
   }
 
-  private void switchReplicationServer(Session session)
+  private void switchReplicationServer(Session session, String fallbackURL)
   {
+    final PlannedSwitch pending = new PlannedSwitch(session, fallbackURL);
     if (session.getProtocolVersion() < REPLICATION_PROTOCOL_V4)
     {
-      reStart(session, true, true);
+      if (canStartPlannedSwitch(fallbackURL))
+      {
+        reStart(session, true, pending);
+      }
       return;
     }
 
     final long timeout = Session.plannedSwitchTimeoutMillis(MultimasterReplication.getConnectionTimeoutMS());
-    final PlannedSwitch pending = new PlannedSwitch(session);
-    pending.deadline = DirectoryServer.getInstance().getServerContext().getCronExecutorService().schedule(() -> {
-      if (pending.completed.compareAndSet(false, true))
-      {
-        abortPlannedSwitch(session, new SocketTimeoutException("Timed out closing the old replication session"));
-      }
-    }, timeout, TimeUnit.MILLISECONDS);
-    plannedSwitch = pending;
-
-    // The old RS can be writing to this DS while it reads our final StopMsg.
-    // Keep the receiver running even if writing the StopMsg blocks.
-    if (!session.closeForSwitch(send -> {
-      final DirectoryThread sender = new DirectoryThread(send,
-          "Replication switch from " + session.getReadableRemoteAddress());
-      sender.setDaemon(true);
-      sender.start();
-    }))
+    synchronized (startStopLock)
     {
+      // Order an optional switch against a domain stop, which may need to publish on this session.
+      if (!canStartPlannedSwitch(fallbackURL))
+      {
+        return;
+      }
+      pending.watchdog = startSwitchWatchdog(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout), "stop", () -> {
+        if (pending.completed.compareAndSet(false, true))
+        {
+          abortPlannedSwitch(session, new SocketTimeoutException("Timed out closing the old replication session"));
+        }
+      });
+      plannedSwitch = pending;
+
+      // The old RS can be writing to this DS while it reads our final StopMsg.
+      // Keep the receiver running even if writing the StopMsg blocks.
+      if (session.closeForSwitch(send -> {
+        final DirectoryThread sender = new DirectoryThread(send,
+            "Replication switch from " + session.getReadableRemoteAddress());
+        sender.setDaemon(true);
+        sender.start();
+      }))
+      {
+        return;
+      }
       finishPlannedSwitch(session);
-      reStart(session, true, true);
     }
+
+    reStart(session, true, pending);
   }
 
-  private boolean finishPlannedSwitch(Session session)
+  private boolean canStartPlannedSwitch(String fallbackURL)
   {
-    if (plannedSwitch == null || plannedSwitch.session != session)
+    final DirectoryServer server = DirectoryServer.getInstance();
+    return !server.isShuttingDown() && !server.getServerContext().getCronExecutorService().isShutdown()
+        && (fallbackURL == null || canRetryFailover());
+  }
+
+  private DirectoryThread startSwitchWatchdog(long deadline, String stage, Runnable onTimeout)
+  {
+    // Both the old stop exchange and the provisional handshake can outlive cron during shutdown.
+    final DirectoryThread watchdog = new DirectoryThread(() -> {
+      try
+      {
+        TimeUnit.NANOSECONDS.sleep(deadline - System.nanoTime());
+      }
+      catch (InterruptedException e)
+      {
+        Thread.currentThread().interrupt();
+        return;
+      }
+      onTimeout.run();
+    }, "Replica DS(" + getServerId() + ") watchdog of the switch " + stage + " for " + getBaseDN());
+    watchdog.setDaemon(true);
+    watchdog.start();
+    return watchdog;
+  }
+
+  private PlannedSwitch finishPlannedSwitch(Session session)
+  {
+    final PlannedSwitch completed = plannedSwitch;
+    if (completed == null || completed.session != session)
     {
-      return false;
+      return null;
     }
-    plannedSwitch.completed.set(true);
-    plannedSwitch.deadline.cancel(false);
+    completed.completed.set(true);
+    completed.watchdog.interrupt();
     plannedSwitch = null;
-    return true;
+    return completed;
   }
 
   private void abortPlannedSwitch(Session session, SocketTimeoutException cause)
