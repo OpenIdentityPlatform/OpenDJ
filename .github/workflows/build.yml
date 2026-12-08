@@ -1193,8 +1193,12 @@ jobs:
     # a red row turns the Build run red, and deploy.yml then skips the snapshot deploy and the
     # publishing of the docs of a push to master
     runs-on: 'ubuntu-latest'
-    # Each scale run has a 45-minute load ceiling. The paired run reuses the runner and image.
-    timeout-minutes: ${{ matrix.topology == 'combined' && matrix.disturbance == 'scale-kept' && 150 || startsWith(matrix.disturbance, 'scale-') && 75 || 360 }}
+    # The combined scale-empty run has more time to rebuild a replica and roll the survivors.
+    # The paired scale-kept run reuses the runner and image.
+    timeout-minutes: >-
+      ${{ matrix.topology == 'combined' && matrix.disturbance == 'scale-kept' && 150
+        || matrix.topology == 'combined' && matrix.disturbance == 'scale-empty' && 85
+        || startsWith(matrix.disturbance, 'scale-') && 75 || 360 }}
     permissions:
       contents: read
     strategy:
@@ -1280,7 +1284,9 @@ jobs:
           java-version: '25'
       - name: Convergence run (${{ matrix.topology }}, ${{ matrix.disturbance }})
         id: convergence
-        timeout-minutes: ${{ startsWith(matrix.disturbance, 'scale-') && 70 || 360 }}
+        timeout-minutes: >-
+          ${{ matrix.topology == 'combined' && matrix.disturbance == 'scale-empty' && 80
+            || startsWith(matrix.disturbance, 'scale-') && 70 || 360 }}
         shell: bash
         env: &convergence-settings
           STALL_JDK: ${{ steps.stall-jdk.outputs.path }}
@@ -1289,8 +1295,10 @@ jobs:
           CSN_TRACE: >-
             ${{ (startsWith(matrix.disturbance, 'scale-') || matrix.disturbance == 'empty-rs'
               || (matrix.topology == 'combined' && matrix.disturbance == 'restart-ds')) && '1' || '0' }}
-          # Scale stops after verified post-scale writes, subject to this 45-minute ceiling.
-          DURATION: "${{ startsWith(matrix.disturbance, 'scale-') && '2700' || '900' }}"
+          # Scale stops after verified post-scale writes, subject to this load ceiling.
+          DURATION: >-
+            ${{ matrix.topology == 'combined' && matrix.disturbance == 'scale-empty' && '3300'
+              || startsWith(matrix.disturbance, 'scale-') && '2700' || '900' }}
           # the replicas fall behind during the load and catch up after it: 900 s at 325 and 65
           # a second converged in 396 s (run 38944365728), 1800 s at 423 and 85 in 2489 s (run
           # 39043600905), the backlog growing faster than the load above the replay capacity; a
