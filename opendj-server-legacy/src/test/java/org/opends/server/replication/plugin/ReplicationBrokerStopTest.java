@@ -1236,6 +1236,7 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
     STOPPED,
     INITIAL_FALLBACK_HANDSHAKE_FAILS,
     PREFERRED_HANDSHAKE_FAILS,
+    SLOW_TOPOLOGY_REPLY,
     SCHEDULER_STOPS
   }
 
@@ -1247,6 +1248,7 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
         { PreferredServerRetry.STOPPED },
         { PreferredServerRetry.INITIAL_FALLBACK_HANDSHAKE_FAILS },
         { PreferredServerRetry.PREFERRED_HANDSHAKE_FAILS },
+        { PreferredServerRetry.SLOW_TOPOLOGY_REPLY },
         { PreferredServerRetry.SCHEDULER_STOPS }
     };
   }
@@ -1337,6 +1339,12 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
             return null;
           };
         }
+        else if (scenario == PreferredServerRetry.SLOW_TOPOLOGY_REPLY)
+        {
+          setConnectionTimeout(SECONDS.toMillis(15));
+          preferred.topologyReplyDelayMillis = SECONDS.toMillis(6);
+          fallback.topologyReplyDelayMillis = preferred.topologyReplyDelayMillis;
+        }
         available.set(true);
         switch (scenario)
         {
@@ -1365,10 +1373,16 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
           assertEquals(domain.getRsServerId(), fallback.serverId);
           sendMonitor.countDown();
           // Fall through and verify the preferred session.
+        case SLOW_TOPOLOGY_REPLY:
+          newTimer().repeatUntilSuccess(() -> assertTrue(preferred.sessionsStarted() > 1,
+              "the preferred server did not receive StartSessionMsg"));
+          // Fall through and verify publication after the delayed topology reply.
         default:
-          newTimer().repeatUntilSuccess(() -> assertEquals(domain.getRsServerId(), preferred.serverId));
+          newTimer().repeatUntilSuccess(() -> assertEquals(domain.getRsServerId(), preferred.serverId,
+              "the replication session did not return to the preferred server"));
           assertEquals(replaceDescription("published after returning to the preferred server"), ResultCode.SUCCESS);
           preferred.waitForUpdates(1);
+          assertEquals(preferred.receivedUpdateCSNs(), List.of(domain.getLastLocalChange()));
           break;
         }
       }
@@ -2897,6 +2911,7 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
     private volatile boolean differentGroup;
     private volatile boolean cooperateWithRebalance;
     private volatile boolean withholdTopology;
+    private volatile long topologyReplyDelayMillis;
     private volatile Long generationOverride;
     private final ServerState state = new ServerState();
     /** Guards {@link #reading} and the changes of {@link #away}. */
@@ -3074,6 +3089,7 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
         }
         if (!withholdTopology)
         {
+          MILLISECONDS.sleep(topologyReplyDelayMillis);
           s.publish(new TopologyMsg(new ArrayList<DSInfo>(), Collections.singletonList(
               new RSInfo(serverId, url, start.getGenerationId(), groupId, 1))));
           s.setSoTimeout(0);

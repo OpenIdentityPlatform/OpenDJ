@@ -902,7 +902,7 @@ public class ReplicationBroker
     }
   }
 
-  private static long preferredServerDeadline()
+  private static long preferredServerProbeDeadline()
   {
     final int timeoutMillis = MultimasterReplication.getConnectionTimeoutMS();
     return System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis == 0
@@ -926,7 +926,7 @@ public class ReplicationBroker
     {
       this.preferred = preferred;
       this.fallback = fallback;
-      deadline = preferredServerDeadline();
+      deadline = preferredServerProbeDeadline();
     }
 
     @Override
@@ -1524,7 +1524,9 @@ public class ReplicationBroker
     {
       return false;
     }
-    final long deadline = preferredServerDeadline();
+    final int timeoutMillis = MultimasterReplication.getConnectionTimeoutMS();
+    final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(
+        timeoutMillis == 0 ? DEFAULT_DISCOVERY_TIMEOUT_MILLIS : timeoutMillis);
     final StopInProgress stop = stopping;
     final DiscoveryProbe attempt = new DiscoveryProbe(url,
         stop != null && stop.bounded && stop.writeDeadline - deadline < 0 ? stop.writeDeadline : deadline);
