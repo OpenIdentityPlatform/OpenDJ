@@ -18,6 +18,7 @@ package org.opends.server.replication.plugin;
 import static java.util.concurrent.TimeUnit.*;
 
 import static org.forgerock.opendj.ldap.ModificationType.*;
+import static org.opends.messages.ReplicationMessages.ERR_INIT_REJECTED_SESSION_STOPPING;
 import static org.opends.messages.ReplicationMessages.WARN_HEARTBEAT_FAILURE;
 import static org.opends.messages.ReplicationMessages.WARN_REPLICATION_SERVER_BADLY_DISCONNECTED;
 import static org.opends.messages.ReplicationMessages.WARN_TIMEOUT_CONNECTING_TO_RS;
@@ -57,8 +58,10 @@ import java.util.function.BooleanSupplier;
 import org.forgerock.opendj.ldap.DN;
 import org.forgerock.opendj.ldap.ResultCode;
 import org.opends.server.TestCaseUtils;
+import org.opends.server.api.LocalBackend;
 import org.opends.server.core.DirectoryServer;
 import org.opends.server.plugins.PausePreParsePlugin;
+import org.opends.server.plugins.ShortCircuitPlugin;
 import org.opends.server.replication.ReplicationTestCase;
 import org.opends.server.replication.common.AssuredMode;
 import org.opends.server.replication.common.CSN;
@@ -93,6 +96,7 @@ import org.opends.server.replication.service.DSRSShutdownSync;
 import org.opends.server.replication.service.ReplicationBroker;
 import org.opends.server.replication.service.ReplicationDomain;
 import org.opends.server.types.OperationType;
+import org.opends.server.types.operation.PreParseModifyOperation;
 import org.opends.server.util.CronExecutorService;
 import org.opends.server.util.TestTimer;
 import org.testng.annotations.AfterClass;
@@ -535,6 +539,115 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
       finally
       {
         other.shutdown();
+      }
+    }
+  }
+
+  @Test(timeOut = 120_000)
+  public void configurationRestartRefusesDispatchedRemoteInitialization() throws Exception
+  {
+    final DN importBaseDN = DN.valueOf("o=restart-import");
+    final DN entryDN = DN.valueOf("cn=before-restart," + importBaseDN);
+    final String backendId = "restartImport";
+    final DN backendConfig = DN.valueOf("ds-cfg-backend-id=" + backendId + ",cn=Backends,cn=config");
+    final DN domainConfig = DN.valueOf("cn=restart-import,cn=domains," + PROVIDER_DN);
+    final Path ldifFile = Path.of(TestCaseUtils.createTempFile(
+        "dn: " + importBaseDN, "objectClass: top", "objectClass: organization", "o: restart-import", ""));
+    final WithholdingReplicationServer rs = new WithholdingReplicationServer(LARGE_WINDOW);
+    final CountDownLatch listenerHeld = new CountDownLatch(1);
+    final CountDownLatch releaseListener = new CountDownLatch(1);
+    final AtomicReference<Thread> oldListener = new AtomicReference<>();
+    final AtomicReference<ResultCode> result = new AtomicReference<>();
+    LDAPReplicationDomain domain = null;
+    Thread restarting = null;
+    try
+    {
+      setConnectionTimeout(LONG_CONNECTION_TIMEOUT_MS);
+      TestCaseUtils.addEntry("dn: " + backendConfig, "objectClass: top", "objectClass: ds-cfg-backend",
+          "objectClass: ds-cfg-local-backend", "objectClass: ds-cfg-ldif-backend", "ds-cfg-backend-id: " + backendId,
+          "ds-cfg-enabled: true", "ds-cfg-java-class: org.opends.server.backends.LDIFBackend",
+          "ds-cfg-writability-mode: enabled", "ds-cfg-base-dn: " + importBaseDN, "ds-cfg-ldif-file: " + ldifFile);
+      TestCaseUtils.addEntry("dn: " + entryDN, "objectClass: person", "cn: before-restart", "sn: before-restart");
+      final String entryUUID = getEntryUUID(entryDN);
+      final LocalBackend<?> backend = getServerContext().getBackendConfigManager().getLocalBackendById(backendId);
+      rs.start();
+      addSynchroServerEntry("dn: " + domainConfig + "\n"
+          + "objectClass: top\n"
+          + "objectClass: ds-cfg-replication-domain\n"
+          + "cn: restart-import\n"
+          + "ds-cfg-base-dn: " + importBaseDN + "\n"
+          + "ds-cfg-replication-server: " + rs.getAddress() + "\n"
+          + "ds-cfg-server-id: " + DS_ID + "\n"
+          + "ds-cfg-heartbeat-interval: 100000 ms\n");
+      domain = MultimasterReplication.findDomain(importBaseDN, null);
+      waitForConnection(domain);
+      domain.setImportClaimHook(() -> {
+        oldListener.set(Thread.currentThread());
+        listenerHeld.countDown();
+        await(releaseListener);
+      });
+
+      // If the import reaches backend preparation, fail its internal modify before it can
+      // deadlock the test process on the configuration lock held by the restart.
+      ShortCircuitPlugin.registerShortCircuit(OperationType.MODIFY, "PreParse", ResultCode.UNAVAILABLE.intValue(),
+          0, 2, operation -> backendConfig.equals(DN.valueOf(
+              ((PreParseModifyOperation) operation).getRawEntryDN().toString())));
+      final String refused = "msgID=" + ERR_INIT_REJECTED_SESSION_STOPPING.ordinal() + " ";
+      final long refusals = ERROR_TEXT_WRITER.getMessages().stream().filter(line -> line.contains(refused)).count();
+      rs.session.get().publish(new InitializeTargetMsg(importBaseDN, OTHER_DS_ID, DS_ID, OTHER_DS_ID, 1, 4));
+      await(listenerHeld);
+
+      restarting = startThread("modify the replication domain configuration", () -> result.set(getRootConnection()
+          .processModify(modifyRequest(domainConfig, REPLACE, "ds-cfg-heartbeat-interval", "10000 ms")).getResultCode()));
+      final Session retiring = rs.stopReceived.get(10, SECONDS);
+      releaseListener.countDown();
+      newTimer().repeatUntilSuccess(() -> assertTrue(
+          ShortCircuitPlugin.getShortCircuitCount(OperationType.MODIFY, "PreParse") > 0
+              || ERROR_TEXT_WRITER.getMessages().stream().filter(line -> line.contains(refused)).count() > refusals,
+          "the import was neither refused nor allowed into backend preparation"));
+      assertEquals(ShortCircuitPlugin.getShortCircuitCount(OperationType.MODIFY, "PreParse"), 0,
+          "the dispatched import tried to disable the backend during the stop exchange");
+      retiring.publish(new StopMsg());
+
+      restarting.join(10000);
+      assertFalse(restarting.isAlive(), "the configuration modify is still waiting for the old listener");
+      assertEquals(result.get(), ResultCode.SUCCESS);
+      assertFalse(oldListener.get().isAlive());
+      assertSame(getServerContext().getBackendConfigManager().getLocalBackendById(backendId), backend);
+      assertEquals(getEntryUUID(entryDN), entryUUID);
+      waitForConnection(domain);
+      assertEquals(rs.sessionsStarted(), 2);
+    }
+    finally
+    {
+      releaseListener.countDown();
+      if (domain != null)
+      {
+        domain.setImportClaimHook(null);
+      }
+      try
+      {
+        rs.shutdown();
+        if (restarting != null)
+        {
+          restarting.join(10000);
+        }
+        ShortCircuitPlugin.deregisterShortCircuit(OperationType.MODIFY, "PreParse");
+        if (configEntriesToCleanup.contains(domainConfig))
+        {
+          deleteEntry(domainConfig);
+          configEntriesToCleanup.remove(domainConfig);
+        }
+        if (DirectoryServer.getEntry(backendConfig) != null)
+        {
+          deleteEntry(backendConfig);
+        }
+      }
+      finally
+      {
+        ShortCircuitPlugin.deregisterShortCircuit(OperationType.MODIFY, "PreParse");
+        setConnectionTimeout(SHORT_CONNECTION_TIMEOUT_MS);
+        Files.deleteIfExists(ldifFile);
       }
     }
   }
