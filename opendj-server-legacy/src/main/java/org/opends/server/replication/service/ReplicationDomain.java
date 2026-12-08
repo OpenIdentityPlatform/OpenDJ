@@ -3623,6 +3623,11 @@ public abstract class ReplicationDomain
    */
   public final void disableService()
   {
+    disableService(false);
+  }
+
+  private void disableService(boolean restarting)
+  {
     synchronized (serviceStateLock)
     {
       synchronized (sessionLock)
@@ -3637,20 +3642,39 @@ public abstract class ReplicationDomain
          */
         if (broker != null)
         {
-          broker.stop();
+          if (restarting && listenerThread != null && listenerThread.isAlive()
+              && listenerThread != Thread.currentThread())
+          {
+            broker.stopForRestart();
+          }
+          else
+          {
+            broker.stop();
+          }
         }
 
         // Stop the listener thread
         if (listenerThread != null)
         {
           listenerThread.initiateShutdown();
-          try
+          boolean interrupted = false;
+          do
           {
-            listenerThread.join();
+            try
+            {
+              listenerThread.join();
+              break;
+            }
+            catch (InterruptedException e)
+            {
+              interrupted = true;
+            }
           }
-          catch (InterruptedException e)
+          while (restarting);
+          // A restart must not install a new listener while the old one can still read.
+          if (restarting && interrupted)
           {
-            // Give up waiting.
+            Thread.currentThread().interrupt();
           }
           listenerThread = null;
         }
@@ -3884,8 +3908,19 @@ public abstract class ReplicationDomain
   {
     synchronized (serviceStateLock)
     {
-      disableService();
-      enableService();
+      disableService(true);
+      final boolean interrupted = Thread.interrupted();
+      try
+      {
+        enableService();
+      }
+      finally
+      {
+        if (interrupted)
+        {
+          Thread.currentThread().interrupt();
+        }
+      }
     }
   }
 

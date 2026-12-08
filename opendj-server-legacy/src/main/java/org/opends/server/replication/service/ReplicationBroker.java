@@ -3541,6 +3541,12 @@ public class ReplicationBroker
         else if (msg instanceof StopMsg)
         {
           final PlannedSwitch completed = finishPlannedSwitch(session);
+          if (session.isClosingForShutdown())
+          {
+            session.replicationPeerStopped();
+            session.close();
+            return null;
+          }
           if (completed == null)
           {
             logger.warn(WARN_REPLICATION_SERVER_PROPERLY_DISCONNECTED, previousRsServerID, rs.replicationServer,
@@ -3588,7 +3594,7 @@ public class ReplicationBroker
           disconnect properly and let the connection algorithm re-connect to
           best replication server
           */
-          if (reconnectToTheBestRS && plannedSwitch == null)
+          if (reconnectToTheBestRS && plannedSwitch == null && !session.isClosingForShutdown())
           {
             mustRunBestServerCheckingAlgorithm++;
             if (mustRunBestServerCheckingAlgorithm == 2)
@@ -3632,7 +3638,7 @@ public class ReplicationBroker
             }
           }
         }
-        else if (msg instanceof InitializeTargetMsg && session.isClosingForSwitch())
+        else if (msg instanceof InitializeTargetMsg && (session.isClosingForSwitch() || session.isClosingForShutdown()))
         {
           // A full import needs a session that can still publish FULL_UPDATE.
           continue;
@@ -3645,6 +3651,11 @@ public class ReplicationBroker
       catch (SocketTimeoutException e)
       {
         final PlannedSwitch completed = finishPlannedSwitch(session);
+        if (session.isClosingForShutdown())
+        {
+          session.close();
+          return null;
+        }
         if (completed == null)
         {
           throw e;
@@ -3662,6 +3673,11 @@ public class ReplicationBroker
       catch (Exception e)
       {
         final PlannedSwitch completed = finishPlannedSwitch(session);
+        if (session.isClosingForShutdown())
+        {
+          session.close();
+          return null;
+        }
         logger.traceException(e);
 
         if (!shutdown)
@@ -3732,7 +3748,10 @@ public class ReplicationBroker
       finishPlannedSwitch(session);
     }
 
-    reStart(session, true, pending);
+    if (!session.isClosingForShutdown())
+    {
+      reStart(session, true, pending);
+    }
   }
 
   private boolean canStartPlannedSwitch(String fallbackURL)
@@ -3886,7 +3905,18 @@ public class ReplicationBroker
     stop(false);
   }
 
+  /** Stops the broker and gives the old RS time to release the DS registration before restarting. */
+  void stopForRestart()
+  {
+    stop(true, true);
+  }
+
   private void stop(boolean announceOffline)
+  {
+    stop(announceOffline, false);
+  }
+
+  private void stop(boolean announceOffline, boolean restarting)
   {
     if (logger.isTraceEnabled() && !shutdown)
     {
@@ -3943,6 +3973,10 @@ public class ReplicationBroker
       else if (!permanentlyStopped)
       {
         domain.publishReplicaOfflineMsg();
+        if (restarting && newStop && !stop.gaveUp)
+        {
+          awaitRestartStopReply(stop);
+        }
       }
     }
     finally
@@ -3964,6 +3998,26 @@ public class ReplicationBroker
           stop.end();
         }
       }
+    }
+  }
+
+  private void awaitRestartStopReply(StopInProgress stop)
+  {
+    final Session session = connectedRS.get().session;
+    if (session == null || session.getProtocolVersion() < REPLICATION_PROTOCOL_V4)
+    {
+      return;
+    }
+    final long deadline = stop.bounded ? stop.writeDeadline : System.nanoTime()
+        + TimeUnit.MILLISECONDS.toNanos(Session.plannedSwitchTimeoutMillis(0));
+    // Keep the receiver running while the publisher drains and sends the final frame.
+    if (deadline - System.nanoTime() > 0 && session.closeForShutdown(send -> {
+      final DirectoryThread sender = new DirectoryThread(send, "Stopping " + session.getName() + " for restart");
+      sender.setDaemon(true);
+      sender.start();
+    }))
+    {
+      session.awaitShutdownExchange(deadline);
     }
   }
 

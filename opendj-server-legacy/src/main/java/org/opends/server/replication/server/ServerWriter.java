@@ -202,8 +202,7 @@ public class ServerWriter extends DirectoryThread
       // The reader is still needed for the peer's StopMsg when shutdown stops this writer.
       if (!stopped || !session.isClosingForShutdown())
       {
-        session.close();
-        replicationServerDomain.stopServer(handler, false);
+        handler.doStop();
       }
       if (logger.isTraceEnabled())
       {

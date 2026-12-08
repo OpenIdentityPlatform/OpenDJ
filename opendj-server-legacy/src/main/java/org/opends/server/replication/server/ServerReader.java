@@ -254,7 +254,6 @@ public class ServerReader extends DirectoryThread
       final boolean interrupted = Thread.interrupted();
       try
       {
-        session.close();
         handler.doStop();
       }
       finally

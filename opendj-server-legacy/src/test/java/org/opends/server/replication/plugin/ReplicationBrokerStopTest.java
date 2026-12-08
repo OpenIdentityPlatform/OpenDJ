@@ -471,6 +471,133 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
     }
   }
 
+  @DataProvider
+  public Object[][] configurationRestartReplies()
+  {
+    return new Object[][] { { true }, { false } };
+  }
+
+  @Test(dataProvider = "configurationRestartReplies", timeOut = 120_000)
+  public void configurationRestartWaitsForPreviousSessionStopReply(boolean reply) throws Exception
+  {
+    TestCaseUtils.initializeTestBackend(true);
+    final DN deletedDN = DN.valueOf("cn=before-restart," + baseDN);
+    TestCaseUtils.addEntry("dn: " + deletedDN, "objectClass: top", "objectClass: person",
+        "cn: before-restart", "sn: before-restart");
+    final String entryUUID = getEntryUUID(deletedDN);
+    final WithholdingReplicationServer rs = new WithholdingReplicationServer(LARGE_WINDOW);
+    final WithholdingReplicationServer other = new WithholdingReplicationServer(LARGE_WINDOW, 4);
+    final CountDownLatch nextStart = new CountDownLatch(1);
+    Thread restarting = null;
+    try
+    {
+      other.differentGroup = true;
+      other.start();
+      final LDAPReplicationDomain domain = startDomain(rs);
+      rs.beforeStartReply = () -> {
+        nextStart.countDown();
+        return null;
+      };
+      final DomainFakeCfg cfg = new DomainFakeCfg(baseDN, DS_ID,
+          new TreeSet<>(Arrays.asList(rs.getAddress(), other.getAddress())));
+      cfg.setHeartbeatInterval(100000);
+      final AtomicReference<ResultCode> result = new AtomicReference<>();
+      restarting = startThread("restart replication after configuration change",
+          () -> result.set(domain.applyConfigurationChange(cfg).getResultCode()));
+
+      final Session previous = rs.stopReceived.get(10, SECONDS);
+      assertFalse(nextStart.await(700, MILLISECONDS), "the RS received a new start before acknowledging StopMsg");
+      if (reply)
+      {
+        final CSN remoteCSN = new CSNGenerator(OTHER_DS_ID, 0).newCSN();
+        previous.publish(new DeleteMsg(deletedDN, remoteCSN, entryUUID));
+        newTimer().repeatUntilSuccess(() -> {
+          assertNull(DirectoryServer.getEntry(deletedDN));
+          assertEquals(domain.getServerState().getCSN(OTHER_DS_ID), remoteCSN);
+        });
+        previous.publish(new StopMsg());
+      }
+      assertTrue(nextStart.await(10, SECONDS), "the broker did not reconnect");
+      restarting.join(10000);
+      assertEquals(result.get(), ResultCode.SUCCESS);
+      waitForConnection(domain);
+      assertEquals(domain.getRsServerId(), rs.serverId);
+      assertEquals(rs.sessionsStarted(), 2);
+      assertEquals(replaceDescription("after the configuration restart"), ResultCode.SUCCESS);
+      rs.waitForUpdates(1);
+    }
+    finally
+    {
+      try
+      {
+        cleanUp(rs, restarting);
+      }
+      finally
+      {
+        other.shutdown();
+      }
+    }
+  }
+
+  @Test(timeOut = 120_000)
+  public void anInterruptedRestartWaitsForTheOldListener() throws Exception
+  {
+    TestCaseUtils.initializeTestBackend(true);
+    final WithholdingReplicationServer rs = new WithholdingReplicationServer(LARGE_WINDOW);
+    final CountDownLatch listenerHeld = new CountDownLatch(1);
+    final CountDownLatch releaseListener = new CountDownLatch(1);
+    final CountDownLatch restarted = new CountDownLatch(1);
+    LDAPReplicationDomain domain = null;
+    Thread restarting = null;
+    try
+    {
+      domain = startDomain(rs);
+      final LDAPReplicationDomain testedDomain = domain;
+      domain.setImportClaimHook(() -> {
+        listenerHeld.countDown();
+        await(releaseListener);
+      });
+      rs.session.get().publish(new InitializeTargetMsg(baseDN, OTHER_DS_ID, DS_ID, DS_ID, 1, 4));
+      await(listenerHeld);
+
+      final DomainFakeCfg cfg = new DomainFakeCfg(baseDN, DS_ID, new TreeSet<>(List.of(rs.getAddress())));
+      cfg.setHeartbeatInterval(10_000);
+      final AtomicReference<ResultCode> result = new AtomicReference<>();
+      final AtomicBoolean interrupted = new AtomicBoolean();
+      restarting = startThread("interrupt on replication restart", () -> {
+        try
+        {
+          result.set(testedDomain.applyConfigurationChange(cfg).getResultCode());
+          interrupted.set(Thread.currentThread().isInterrupted());
+        }
+        finally
+        {
+          restarted.countDown();
+        }
+      });
+      rs.stopReceived.get(10, SECONDS);
+      restarting.interrupt();
+      assertFalse(restarted.await(700, MILLISECONDS), "the restart left a listener running on the old session");
+      assertEquals(rs.sessionsStarted(), 1);
+
+      releaseListener.countDown();
+      assertTrue(restarted.await(10, SECONDS));
+      assertEquals(result.get(), ResultCode.SUCCESS);
+      assertTrue(interrupted.get(), "the restart swallowed the caller's interrupt");
+      waitForConnection(domain);
+      assertEquals(rs.sessionsStarted(), 2);
+    }
+    finally
+    {
+      releaseListener.countDown();
+      if (domain != null)
+      {
+        domain.setImportClaimHook(null);
+      }
+      cleanUp(rs, restarting);
+    }
+  }
+
   /**
    * A stop gives up only what finds no credit: with the window open, the replica offline message
    * still goes out. And once started again, the broker waits for credit as it did before it was ever
@@ -1273,6 +1400,7 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
     try
     {
       setConnectionTimeout(LONG_CONNECTION_TIMEOUT_MS);
+      preferred.cooperateWithRebalance = true;
       fallback.differentGroup = true;
       fallback.cooperateWithRebalance = true;
       if (scenario == PreferredServerRetry.INITIAL_FALLBACK_HANDSHAKE_FAILS)
@@ -2902,6 +3030,7 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
     private final List<Session> sessions = new CopyOnWriteArrayList<>();
     private final List<Thread> servers = new CopyOnWriteArrayList<>();
     private final AtomicInteger sessionsStarted = new AtomicInteger();
+    private final CompletableFuture<Session> stopReceived = new CompletableFuture<>();
     /** The kinds of the messages received on the sessions, in the order they came. */
     private final List<Class<?>> received = new CopyOnWriteArrayList<>();
     /** The CSNs of the changes received on the sessions, in the order they came. */
@@ -3107,7 +3236,15 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
             state.update(csn);
           }
           received.add(msg.getClass());
-          if (msg instanceof AckMsg)
+          if (msg instanceof StopMsg)
+          {
+            stopReceived.complete(s);
+            if (cooperateWithRebalance)
+            {
+              return;
+            }
+          }
+          else if (msg instanceof AckMsg)
           {
             lastAck = (AckMsg) msg;
           }
@@ -3129,10 +3266,6 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
             {
               s.publish(new WindowMsg(monitorReplyCredit));
             }
-          }
-          else if (msg instanceof StopMsg && cooperateWithRebalance)
-          {
-            return;
           }
           else if (msg instanceof WindowProbeMsg)
           {

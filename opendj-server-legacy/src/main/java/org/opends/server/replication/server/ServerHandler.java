@@ -1324,6 +1324,16 @@ public abstract class ServerHandler extends MessageHandler
    */
   public void doStop()
   {
+    if (isReplicationServer())
+    {
+      session.close();
+    }
+    else
+    {
+      // A publisher holding the domain lock may be waiting for queue space.
+      // Stop admitting frames now, then send the final reply after unregistering.
+      session.stopAcceptingPublications();
+    }
     replicationServerDomain.stopServer(this, false);
   }
 

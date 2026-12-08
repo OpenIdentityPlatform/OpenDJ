@@ -65,7 +65,9 @@ import org.opends.server.replication.plugin.DummyReplicationDomain;
 import org.opends.server.replication.protocol.AckMsg;
 import org.opends.server.replication.protocol.ChangelogCoverageMsg;
 import org.opends.server.replication.protocol.DeleteMsg;
+import org.opends.server.replication.protocol.HeartbeatMsg;
 import org.opends.server.replication.protocol.ModifyMsg;
+import org.opends.server.replication.protocol.MonitorMsg;
 import org.opends.server.replication.protocol.ProtocolVersion;
 import org.opends.server.replication.protocol.ReplServerStartMsg;
 import org.opends.server.replication.protocol.ReplSessionSecurity;
@@ -510,6 +512,115 @@ public class ReplicationServerShutdownSyncTest extends ReplicationTestCase
       removeQuietly(server);
       stopping.shutdownNow();
       stopping.awaitTermination(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    }
+  }
+
+  @Test
+  public void directoryServerStopReplyFollowsHandlerUnregistration() throws Exception
+  {
+    final DN baseDN = DN.valueOf(TEST_ROOT_DN_STRING);
+    final int port = TestCaseUtils.findFreePort();
+    final ReplicationServer server = newReplicationServer(new DSRSShutdownSync(), "directoryStopReplyDb", 8276, port);
+    ReplicationBroker original = null;
+    ReplicationBroker replacement = null;
+    try
+    {
+      original = openReplicationSession(baseDN, REMOTE_DS_ID, 100, port, 5000, EMPTY_DN_GENID);
+      final ReplicationServerDomain domain = server.getReplicationServerDomain(baseDN, true);
+      final DataServerHandler old = waitForConnectedDirectoryServer(domain);
+      final AtomicReference<Boolean> unregisteredAtReply = new AtomicReference<>();
+      final Field outputField = Session.class.getDeclaredField("output");
+      outputField.setAccessible(true);
+      final BufferedOutputStream output = (BufferedOutputStream) outputField.get(old.session);
+      outputField.set(old.session, new BufferedOutputStream(output) {
+        @Override
+        public synchronized void flush() throws IOException
+        {
+          if (old.session.closeInitiated())
+          {
+            unregisteredAtReply.compareAndSet(null,
+                !domain.getConnectedDSs().containsKey(REMOTE_DS_ID)
+                    && !DirectoryServer.getMonitorProviders().containsValue(old));
+          }
+          super.flush();
+        }
+      });
+
+      final Session remote = original.getSession();
+      remote.setSoTimeout(SOCKET_TIMEOUT_MS);
+      remote.publish(new StopMsg());
+      ReplicationMsg reply;
+      do
+      {
+        reply = remote.receive();
+      }
+      while (reply instanceof MonitorMsg || reply instanceof TopologyMsg || reply instanceof HeartbeatMsg);
+      assertThat(reply).isInstanceOf(StopMsg.class);
+      assertThat(unregisteredAtReply.get()).as("the old handler and monitor must be gone before the reply").isTrue();
+
+      replacement = openReplicationSession(baseDN, REMOTE_DS_ID, 100, port, 5000, EMPTY_DN_GENID);
+      assertThat(replacement.isConnected()).isTrue();
+      assertThat(waitForConnectedDirectoryServer(domain)).isNotSameAs(old);
+    }
+    finally
+    {
+      stop(replacement);
+      stop(original);
+      removeQuietly(server);
+    }
+  }
+
+  @Test
+  public void directoryServerStopReleasesAPublisherHoldingTheDomainLock() throws Exception
+  {
+    final DN baseDN = DN.valueOf(TEST_ROOT_DN_STRING);
+    final int port = TestCaseUtils.findFreePort();
+    final ReplicationServer server = newReplicationServer(new DSRSShutdownSync(), "directoryStopBlockedDb", 8277, port);
+    final CountDownLatch draining = new CountDownLatch(1);
+    final Semaphore releaseDrain = new Semaphore(0);
+    final CountDownLatch queueFull = new CountDownLatch(1);
+    final ExecutorService publishing = Executors.newSingleThreadExecutor();
+    ReplicationBroker original = null;
+    try
+    {
+      original = openReplicationSession(baseDN, REMOTE_DS_ID, 100, port, 5000, EMPTY_DN_GENID);
+      final ReplicationServerDomain domain = server.getReplicationServerDomain(baseDN, true);
+      final DataServerHandler old = waitForConnectedDirectoryServer(domain);
+      old.session.publish(new HeartbeatMsg(), () -> {
+        draining.countDown();
+        releaseDrain.acquireUninterruptibly();
+      });
+      assertThat(draining.await(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS)).isTrue();
+
+      final Future<Boolean> waiting = publishing.submit(() -> {
+        domain.lock();
+        try
+        {
+          final HeartbeatMsg heartbeat = new HeartbeatMsg();
+          while (old.session.tryPublish(heartbeat))
+          {
+            // Fill the queue while the session's writer is paused.
+          }
+          queueFull.countDown();
+          return old.session.publish(heartbeat, null);
+        }
+        finally
+        {
+          domain.release();
+        }
+      });
+      assertThat(queueFull.await(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS)).isTrue();
+      assertThatThrownBy(() -> waiting.get(250, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+      original.getSession().publish(new StopMsg());
+      assertThat(waiting.get(3, TimeUnit.SECONDS)).as("the StopMsg must release the domain lock holder").isFalse();
+    }
+    finally
+    {
+      releaseDrain.release();
+      publishing.shutdownNow();
+      publishing.awaitTermination(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+      stop(original);
+      removeQuietly(server);
     }
   }
 

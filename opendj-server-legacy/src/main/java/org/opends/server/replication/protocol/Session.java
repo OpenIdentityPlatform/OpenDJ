@@ -98,6 +98,7 @@ public final class Session extends DirectoryThread implements Closeable
   /** Set under publishLock before the switch writes its final frames. */
   private volatile boolean switchWritesEnded;
   private volatile boolean socketCloseRequested;
+  private volatile boolean acceptingPublications = true;
   private Throwable sessionError;
 
   private static final class ShutdownExchange
@@ -238,29 +239,38 @@ public final class Session extends DirectoryThread implements Closeable
    */
   public boolean closeForSwitch(Executor sender)
   {
-    return beginStopExchange(sender, null);
+    return beginStopExchange(sender, true);
   }
 
   /**
-   * Sends the final frames of an established RS session while its reader remains active.
+   * Sends the final frames of an established session while its reader remains active.
+   * A shutdown can take over an exchange already started by a planned switch.
    *
    * @param sender runs the final writes without blocking the reader or the shutdown thread
    * @return whether the shutdown owns the exchange
    */
   public boolean closeForShutdown(Executor sender)
   {
-    return beginStopExchange(sender, new ShutdownExchange());
+    return beginStopExchange(sender, false);
   }
 
-  private boolean beginStopExchange(Executor sender, ShutdownExchange exchange)
+  private boolean beginStopExchange(Executor sender, boolean forSwitch)
   {
+    final ShutdownExchange exchange;
     synchronized (stateLock)
     {
+      if (!forSwitch && closingForSwitch && !socketCloseRequested && !peerStopReceived)
+      {
+        // The outstanding final write and reply still belong to this session.
+        closingForSwitch = false;
+        return true;
+      }
       if (closeInitiated || peerStopReceived)
       {
         return false;
       }
-      closingForSwitch = exchange == null;
+      exchange = new ShutdownExchange();
+      closingForSwitch = forSwitch;
       shutdownExchange = exchange;
       closeInitiated = true;
     }
@@ -271,24 +281,21 @@ public final class Session extends DirectoryThread implements Closeable
       }
       finally
       {
-        if (exchange != null)
-        {
-          exchange.finalWrite.complete(null);
-        }
+        exchange.finalWrite.complete(null);
       }
     });
     return true;
   }
 
-  /** Returns whether the shutdown and reader own the teardown of this RS session. */
+  /** Returns whether shutdown or a restart owns the stop exchange for this session. */
   public boolean isClosingForShutdown()
   {
-    return shutdownExchange != null;
+    return shutdownExchange != null && !closingForSwitch;
   }
 
   /**
-   * Records the peer RS's final frame. During simultaneous shutdowns, the reader
-   * waits for the local final write before its teardown can close the socket.
+   * Records the peer's final frame. The reader waits for the local final write
+   * before closing the socket during a stop exchange.
    */
   public void replicationPeerStopped()
   {
@@ -348,6 +355,15 @@ public final class Session extends DirectoryThread implements Closeable
   public boolean isSocketCloseRequested()
   {
     return socketCloseRequested;
+  }
+
+  /** Stops admitting frames before a directory server handler takes the domain lock to unregister. */
+  public void stopAcceptingPublications()
+  {
+    synchronized (stateLock)
+    {
+      acceptingPublications = false;
+    }
   }
 
   /**
@@ -813,8 +829,8 @@ public final class Session extends DirectoryThread implements Closeable
     final byte[] buffer = msg.getBytes(protocolVersion);
     synchronized (stateLock)
     {
-      // The stop exchange also sets its fence under stateLock before draining the queue.
-      return buffer != null && isRunning.get() && !closeInitiated && !peerStopReceived
+      // Closing and stopping admission take stateLock before draining the queue.
+      return buffer != null && isRunning.get() && acceptingPublications && !closeInitiated && !peerStopReceived
           && sendQueue.offer(new Outgoing(buffer, null));
     }
   }
@@ -824,7 +840,7 @@ public final class Session extends DirectoryThread implements Closeable
     boolean interrupted = false;
     try
     {
-      while (!closeInitiated)
+      while (acceptingPublications && !closeInitiated && !peerStopReceived)
       {
         final Runnable hook = beforeQueueing;
         if (hook != null)
@@ -984,7 +1000,7 @@ public final class Session extends DirectoryThread implements Closeable
   private boolean refusedDuringStopExchange(ReplicationMsg msg)
   {
     // A switching DS may still send acknowledgements and its shutdown announcement.
-    return isClosingForShutdown() || peerStopReceived
+    return !acceptingPublications || isClosingForShutdown() || peerStopReceived
         || closingForSwitch && (switchWritesEnded || socketCloseRequested
             || !(msg instanceof AckMsg || msg instanceof ReplicaOfflineMsg));
   }
