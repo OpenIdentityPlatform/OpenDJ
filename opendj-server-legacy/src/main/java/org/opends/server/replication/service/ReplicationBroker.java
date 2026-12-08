@@ -107,6 +107,8 @@ public class ReplicationBroker
   private static final int DEFAULT_DISCOVERY_TIMEOUT_MILLIS = 5_000;
   /** Allow other candidates to reply once a compatible RS in the preferred group is available. */
   private static final long DISCOVERY_REPLY_GRACE_NANOS = TimeUnit.SECONDS.toNanos(1);
+  /** Space out probes of a former RS whose DS registration may still exist. */
+  private static final long PREFERRED_SERVER_RETRY_DELAY_NANOS = TimeUnit.SECONDS.toNanos(1);
 
   /**
    * Immutable class containing information about whether the broker is
@@ -286,6 +288,12 @@ public class ReplicationBroker
   /** Stop requests waiting for the lock are visible to the reconnect that holds it. */
   private final AtomicInteger pendingStopRequests = new AtomicInteger();
   private volatile ReplicationDomainCfg config;
+  /** The preferred RS whose configured address was retained by a configuration change. */
+  private final AtomicReference<ReplicationServerInfo> preferredServerOnRestart = new AtomicReference<>();
+  /** Retained after a configuration restart until the first session succeeds. */
+  @GuardedBy("startStopLock")
+  private ReplicationServerInfo preferredServerAwaitingConnection;
+  private volatile PreferredServerRetry preferredServerRetry;
   /** String reported under CSN=monitor when there is no connected RS. */
   static final HostPort NO_CONNECTED_SERVER = new HostPort(null, 0);
   private final ServerState state;
@@ -450,6 +458,7 @@ public class ReplicationBroker
       shutdown = false;
       stopping = null;
       this.rcvWindow = getMaxRcvWindow();
+      preferredServerAwaitingConnection = preferredServerOnRestart.getAndSet(null);
       connectAsDataServer(null, false);
     }
   }
@@ -890,6 +899,152 @@ public class ReplicationBroker
     }
   }
 
+  /** Probes the former preferred RS while the replacement session remains available for replication. */
+  private final class PreferredServerRetry implements Runnable
+  {
+    private final ReplicationServerInfo preferred;
+    private final ConnectedRS fallback;
+    private final long deadline;
+    @GuardedBy("startStopLock")
+    private DiscoveryProbe probe;
+    @GuardedBy("startStopLock")
+    private ScheduledFuture<?> expiry;
+    @GuardedBy("startStopLock")
+    private boolean ready;
+
+    private PreferredServerRetry(ReplicationServerInfo preferred, ConnectedRS fallback)
+    {
+      this.preferred = preferred;
+      this.fallback = fallback;
+      final int timeoutMillis = MultimasterReplication.getConnectionTimeoutMS();
+      deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis == 0
+          ? DEFAULT_DISCOVERY_TIMEOUT_MILLIS : Math.min(timeoutMillis, DEFAULT_DISCOVERY_TIMEOUT_MILLIS));
+    }
+
+    @Override
+    public void run()
+    {
+      try
+      {
+        while (true)
+        {
+          final DiscoveryProbe attempt;
+          synchronized (startStopLock)
+          {
+            if (!isCurrent() || deadline - System.nanoTime() <= 0)
+            {
+              return;
+            }
+            attempt = new DiscoveryProbe(preferred.getServerURL(), deadline);
+            probe = attempt;
+          }
+          final ReplicationServerInfo reply =
+              performPhaseOneHandshake(attempt.url, false, false, attempt.socket, attempt).rsInfo;
+          if (hasCompatibleGeneration(reply) && reply.getGroupId() == getGroupId()
+              && reply.getServerId() == preferred.getServerId())
+          {
+            synchronized (startStopLock)
+            {
+              if (!isCurrent() || deadline - System.nanoTime() <= 0)
+              {
+                return;
+              }
+              ready = true;
+              expiry.cancel(false);
+            }
+            // The receiver owns planned switching. Wake it even if the fallback sends no periodic monitor.
+            // The DS writes synchronously, so send outside the broker locks.
+            fallback.session.publish(new MonitorRequestMsg(getServerId(), fallback.getServerId()));
+            return;
+          }
+          TimeUnit.NANOSECONDS.sleep(PREFERRED_SERVER_RETRY_DELAY_NANOS);
+        }
+      }
+      catch (IOException e)
+      {
+        logger.traceException(e);
+      }
+      catch (InterruptedException e)
+      {
+        Thread.currentThread().interrupt();
+      }
+      finally
+      {
+        synchronized (startStopLock)
+        {
+          if (preferredServerRetry == this && !ready)
+          {
+            cancelPreferredServerRetry();
+          }
+        }
+      }
+    }
+
+    @GuardedBy("startStopLock")
+    private boolean isCurrent()
+    {
+      return preferredServerRetry == this && connectedRS.get() == fallback && canRetryFailover()
+          && preferred.getGroupId() == getGroupId() && getReplicationServerUrls().contains(preferred.getServerURL());
+    }
+  }
+
+  @GuardedBy("startStopLock")
+  private void startPreferredServerRetry(ReplicationServerInfo preferred, ConnectedRS fallback)
+  {
+    final PreferredServerRetry retry = new PreferredServerRetry(preferred, fallback);
+    preferredServerRetry = retry;
+    try
+    {
+      retry.expiry = DirectoryServer.getInstance().getServerContext().getCronExecutorService().schedule(() -> {
+        synchronized (startStopLock)
+        {
+          if (preferredServerRetry == retry && !retry.ready)
+          {
+            cancelPreferredServerRetry();
+          }
+        }
+      }, Math.max(0, retry.deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+      discoveryExecutor.execute(retry);
+    }
+    catch (RejectedExecutionException e)
+    {
+      // Shutdown can stop the scheduler before the replication domains are stopped.
+      cancelPreferredServerRetry();
+    }
+  }
+
+  @GuardedBy("startStopLock")
+  private void cancelPreferredServerRetry()
+  {
+    final PreferredServerRetry retry = preferredServerRetry;
+    preferredServerRetry = null;
+    if (retry != null)
+    {
+      if (retry.expiry != null)
+      {
+        retry.expiry.cancel(false);
+      }
+      if (retry.probe != null)
+      {
+        close(retry.probe.socket);
+      }
+    }
+  }
+
+  private boolean takePreferredServerRetry(Session session)
+  {
+    synchronized (startStopLock)
+    {
+      final PreferredServerRetry retry = preferredServerRetry;
+      if (retry != null && retry.ready && retry.fallback.session == session && retry.isCurrent())
+      {
+        cancelPreferredServerRetry();
+        return true;
+      }
+      return false;
+    }
+  }
+
   /** A batch of staggered probes with one deadline across discovery and any continuation. */
   private final class DiscoveryRound implements AutoCloseable
   {
@@ -1122,6 +1277,7 @@ public class ReplicationBroker
    * @param planned whether monitoring initiated the switch from that session
    * @throws NumberFormatException address was invalid
    */
+  @GuardedBy("startStopLock")
   private void connectAsDataServer(String previousRS, boolean planned)
   {
     /*
@@ -1195,6 +1351,12 @@ public class ReplicationBroker
       final ConnectedRS rs = connectedRS.get();
       if (rs.isConnected())
       {
+        final ReplicationServerInfo preferred = preferredServerAwaitingConnection;
+        preferredServerAwaitingConnection = null;
+        if (preferred != null && rs.getGroupId() != getGroupId() && canRetryFailover())
+        {
+          startPreferredServerRetry(preferred, rs);
+        }
         connectPhaseLock.notifyAll();
 
         final long rsGenId = rs.rsInfo.getGenerationId();
@@ -2777,6 +2939,10 @@ public class ReplicationBroker
       // Synchronize inside the loop in order to allow shutdown.
       synchronized (startStopLock)
       {
+        if (preferredServerRetry != null && preferredServerRetry.fallback.session == failingSession)
+        {
+          cancelPreferredServerRetry();
+        }
         if (rs.isConnected() || shutdown || permanentlyStopped)
         {
           break;
@@ -3199,6 +3365,12 @@ public class ReplicationBroker
       {
         finishPlannedSwitch(plannedSwitch.session);
       }
+      if (reconnectToTheBestRS && plannedSwitch == null && preferredServerRetry != null
+          && takePreferredServerRetry(session))
+      {
+        switchReplicationServer(session);
+        continue;
+      }
       if (session == null)
       {
         if (reconnectOnFailure)
@@ -3573,6 +3745,8 @@ public class ReplicationBroker
     synchronized (startStopLock)
     {
       pendingStopRequests.decrementAndGet();
+      preferredServerAwaitingConnection = null;
+      cancelPreferredServerRetry();
       if (shutdown)
       {
         return;
@@ -3803,9 +3977,15 @@ public class ReplicationBroker
     // the ReplicationServer.
     // A new session is necessary only when information regarding
     // the connection is modified
+    final boolean serversChanged = !newConfig.getReplicationServer().equals(config.getReplicationServer());
+    final ConnectedRS current = connectedRS.get();
+    if (serversChanged)
+    {
+      preferredServerOnRestart.set(current.isConnected() && current.getGroupId() == newConfig.getGroupId()
+          && newConfig.getReplicationServer().contains(current.rsInfo.getServerURL()) ? current.rsInfo : null);
+    }
     boolean needToRestartSession =
-        !newConfig.getReplicationServer().equals(config.getReplicationServer())
-        || newConfig.getWindowSize() != config.getWindowSize()
+        serversChanged || newConfig.getWindowSize() != config.getWindowSize()
         || newConfig.getHeartbeatInterval() != config.getHeartbeatInterval()
         || newConfig.getGroupId() != config.getGroupId();
 

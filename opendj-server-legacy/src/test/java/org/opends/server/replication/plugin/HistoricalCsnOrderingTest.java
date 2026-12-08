@@ -2011,8 +2011,7 @@ public class HistoricalCsnOrderingTest extends ReplicationTestCase
     ReplicationServer second =
         createIsolatedReplicationServer(secondPort, "HistoricalCsnOrderingSecond", SECOND_RS_ID, 2);
     ReplicationServer rs = createReplicationServer();
-    final SortedSet<String> towardsRs = new TreeSet<>(replServers);
-    final SortedSet<String> towardsBoth = new TreeSet<>(towardsRs);
+    final SortedSet<String> towardsBoth = new TreeSet<>(replServers);
     towardsBoth.addAll(towardsSecond);
     LDAPReplicationDomain rd1 = createReplicationDomain(serverId);
     try
@@ -2020,8 +2019,14 @@ public class HistoricalCsnOrderingTest extends ReplicationTestCase
       final DN dnA = addPerson("a");
       final DN dnB = addPerson("b");
       final DN dnC = addPerson("c");
-      final CSN onBoth = aChangeBothReplicationServersHold(rd1, dnA, rs, towardsRs, second, towardsSecond);
+      connectTo(rd1, towardsSecond, SECOND_RS_ID);
+      replace(dnA, "description", "on both replication servers");
+      final CSN onBoth = rd1.getLastLocalChange();
+      assertInTheChangelog(second, baseDN, onBoth);
+      waitForReplicaDisconnect(rs, baseDN);
       connectTo(rd1, towardsBoth, FIRST_RS_ID);
+      assertInTheChangelog(rs, baseDN, onBoth);
+      waitUntilTheRecoveryIsOver(rd1);
 
       // Both replication servers miss the changes done from here on. The recovery of the session started
       // again rebuilds the first one from the historical information, and keeps the others: the first
@@ -2056,7 +2061,10 @@ public class HistoricalCsnOrderingTest extends ReplicationTestCase
           waitUntilAStartIsHandedOver(rd1);
         }
       }).run());
+      // Keep local publication fenced. The next session will start the recovery.
+      brokerOf(rd1).recoveryAborted();
       rd1.disable();
+      waitForReplicaDisconnect(rs, baseDN);
       rd1.enable();
 
       new TestTimer.Builder()
@@ -3540,6 +3548,16 @@ public class HistoricalCsnOrderingTest extends ReplicationTestCase
         port, dirName, 0, rsServerId, 0, 100, towards(port), groupId, 1000, 5000));
     clearChangelogDB(replicationServer);
     return replicationServer;
+  }
+
+  private void waitForReplicaDisconnect(ReplicationServer rs, DN baseDN) throws Exception
+  {
+    new TestTimer.Builder()
+        .maxSleep(30, SECONDS)
+        .sleepTimes(100, MILLISECONDS)
+        .toTimer()
+        .repeatUntilSuccess(() -> assertFalse(rs.getReplicationServerDomain(baseDN).getConnectedDSs().containsKey(serverId),
+            "the replication server removed the old session"));
   }
 
   /** Has the domain connect to the provided replication servers, and waits for its session to the one expected. */

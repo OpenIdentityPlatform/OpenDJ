@@ -76,6 +76,7 @@ import org.opends.server.replication.protocol.InitializeTargetMsg;
 import org.opends.server.replication.protocol.LDAPUpdateMsg;
 import org.opends.server.replication.protocol.ModifyMsg;
 import org.opends.server.replication.protocol.MonitorMsg;
+import org.opends.server.replication.protocol.MonitorRequestMsg;
 import org.opends.server.replication.protocol.ProtocolVersion;
 import org.opends.server.replication.protocol.ReplServerStartMsg;
 import org.opends.server.replication.protocol.ReplSessionSecurity;
@@ -1219,6 +1220,136 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
         try
         {
           cleanUp(former);
+        }
+        finally
+        {
+          setConnectionTimeout(SHORT_CONNECTION_TIMEOUT_MS);
+        }
+      }
+    }
+  }
+
+  private enum PreferredServerRetry
+  {
+    RETURNS,
+    STOPPED,
+    INITIAL_FALLBACK_HANDSHAKE_FAILS
+  }
+
+  @DataProvider
+  public Object[][] preferredServerAfterConfigurationChange()
+  {
+    return new Object[][] {
+        { PreferredServerRetry.RETURNS },
+        { PreferredServerRetry.STOPPED },
+        { PreferredServerRetry.INITIAL_FALLBACK_HANDSHAKE_FAILS }
+    };
+  }
+
+  @Test(dataProvider = "preferredServerAfterConfigurationChange", timeOut = 120_000)
+  public void retriesThePreferredServerAfterConfigurationChange(PreferredServerRetry scenario) throws Exception
+  {
+    TestCaseUtils.initializeTestBackend(true);
+    final WithholdingReplicationServer preferred = new WithholdingReplicationServer(LARGE_WINDOW);
+    final WithholdingReplicationServer fallback = new WithholdingReplicationServer(LARGE_WINDOW, 4);
+    final AtomicBoolean available = new AtomicBoolean();
+    final AtomicInteger probes = new AtomicInteger();
+    final CountDownLatch retry = new CountDownLatch(1);
+    final CountDownLatch retrySocketClosed = new CountDownLatch(1);
+    final CountDownLatch monitorRequested = new CountDownLatch(1);
+    final CountDownLatch sendMonitor = new CountDownLatch(1);
+    final CountDownLatch probeAfterStop = new CountDownLatch(1);
+    final AtomicBoolean stopped = new AtomicBoolean();
+    try
+    {
+      setConnectionTimeout(LONG_CONNECTION_TIMEOUT_MS);
+      fallback.differentGroup = true;
+      fallback.cooperateWithRebalance = true;
+      if (scenario == PreferredServerRetry.INITIAL_FALLBACK_HANDSHAKE_FAILS)
+      {
+        fallback.readInsteadOfSendingTopology.set(new CompletableFuture<>());
+      }
+      if (scenario == PreferredServerRetry.RETURNS)
+      {
+        fallback.beforeMonitorReply = () -> {
+          monitorRequested.countDown();
+          await(sendMonitor);
+          return null;
+        };
+      }
+      fallback.start();
+      final LDAPReplicationDomain domain = startDomain(preferred);
+      preferred.beforeStartReply = () -> {
+        if (stopped.get())
+        {
+          probeAfterStop.countDown();
+        }
+        if (probes.incrementAndGet() > 1)
+        {
+          if (scenario == PreferredServerRetry.STOPPED)
+          {
+            preferred.waitForClientCloseOnStart.set(retrySocketClosed);
+            retry.countDown();
+            return null;
+          }
+          retry.countDown();
+        }
+        if (!available.get())
+        {
+          throw new IOException("the previous session still owns the directory server ID");
+        }
+        return null;
+      };
+
+      final DomainFakeCfg cfg = new DomainFakeCfg(baseDN, DS_ID,
+          new TreeSet<>(Arrays.asList(preferred.getAddress(), fallback.getAddress())));
+      cfg.setHeartbeatInterval(100000);
+      assertEquals(domain.applyConfigurationChange(cfg).getResultCode(), ResultCode.SUCCESS);
+      newTimer().repeatUntilSuccess(() -> assertEquals(domain.getRsServerId(), fallback.serverId));
+      assertEquals(replaceDescription("published on the fallback during the preferred server retry"), ResultCode.SUCCESS);
+      fallback.waitForUpdates(1);
+      final CSN onFallback = domain.getLastLocalChange();
+      assertEquals(fallback.receivedUpdateCSNs(), List.of(onFallback));
+      assertTrue(retry.await(8, SECONDS), "the broker did not retry the preferred server");
+
+      if (scenario != PreferredServerRetry.STOPPED)
+      {
+        // Pretend the preferred server received the change through a peer so this test isolates server selection.
+        preferred.state.update(onFallback);
+        available.set(true);
+        if (scenario == PreferredServerRetry.RETURNS)
+        {
+          await(monitorRequested);
+          // Discovery succeeded. The receiver can process its result after the discovery deadline.
+          Thread.sleep(LONG_CONNECTION_TIMEOUT_MS);
+          assertEquals(domain.getRsServerId(), fallback.serverId);
+          sendMonitor.countDown();
+        }
+        newTimer().repeatUntilSuccess(() -> assertEquals(domain.getRsServerId(), preferred.serverId));
+        assertEquals(replaceDescription("published after returning to the preferred server"), ResultCode.SUCCESS);
+        preferred.waitForUpdates(1);
+      }
+      else
+      {
+        domain.disable();
+        stopped.set(true);
+        assertTrue(retrySocketClosed.await(1, SECONDS), "the disabled domain left its active probe open");
+        assertFalse(probeAfterStop.await(1, SECONDS), "the disabled domain probed its former replication server");
+        assertFalse(domain.isConnected());
+      }
+    }
+    finally
+    {
+      sendMonitor.countDown();
+      try
+      {
+        fallback.shutdown();
+      }
+      finally
+      {
+        try
+        {
+          cleanUp(preferred);
         }
         finally
         {
@@ -2678,6 +2809,7 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
     private volatile AckMsg lastAck;
     private volatile ReplicaOfflineMsg lastOffline;
     private volatile boolean differentGroup;
+    private volatile boolean cooperateWithRebalance;
     private volatile boolean withholdTopology;
     private volatile Long generationOverride;
     private final ServerState state = new ServerState();
@@ -2690,6 +2822,8 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
     /** Accept the discovery socket, then refuse the session connection. */
     private volatile boolean closeListenerAfterNextAccept;
     private volatile Callable<Void> beforeStartReply;
+    private volatile Callable<Void> beforeMonitorReply;
+    private final AtomicReference<CountDownLatch> waitForClientCloseOnStart = new AtomicReference<>();
     private volatile Callable<Void> onFirstWindowProbe;
     /** If set, read from the next session after StartSessionMsg instead of sending its topology. */
     private final AtomicReference<CompletableFuture<ReplicationMsg>> readInsteadOfSendingTopology =
@@ -2804,6 +2938,19 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
         {
           hook.call();
         }
+        final CountDownLatch clientClosed = waitForClientCloseOnStart.getAndSet(null);
+        if (clientClosed != null)
+        {
+          try
+          {
+            s.receive();
+          }
+          catch (EOFException | SocketException e)
+          {
+            clientClosed.countDown();
+          }
+          return;
+        }
         final DelayedFailoverHandshake failoverHandshake = delayedFailoverHandshake;
         if (failoverHandshake != null && !failoverHandshake.respond(s))
         {
@@ -2864,6 +3011,21 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
           else if (msg instanceof ReplicaOfflineMsg)
           {
             lastOffline = (ReplicaOfflineMsg) msg;
+          }
+          else if (msg instanceof MonitorRequestMsg && cooperateWithRebalance)
+          {
+            final Callable<Void> beforeReply = beforeMonitorReply;
+            if (beforeReply != null)
+            {
+              beforeReply.call();
+            }
+            final MonitorMsg monitor = new MonitorMsg(serverId, DS_ID);
+            monitor.setReplServerDbState(state.duplicate());
+            s.publish(monitor);
+          }
+          else if (msg instanceof StopMsg && cooperateWithRebalance)
+          {
+            return;
           }
           else if (msg instanceof WindowProbeMsg)
           {
