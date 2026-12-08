@@ -1314,20 +1314,26 @@ public class ReplicationServerDomain extends MonitorProvider<MonitorProviderCfg>
     {
       try
       {
+        final boolean isDataServer = !sHandler.isReplicationServer();
         if (!shutdown)
         {
-          try
+          if (isDataServer)
           {
-            // Acquire lock on domain (see more details in comment of start()
-            // method of ServerHandler)
-            lock();
+            // The one-shot shutdown claim owns the DS ID and its final reply.
+            // Finish unregistering it even if the teardown thread was interrupted.
+            lock.lock();
           }
-          catch (InterruptedException ex)
+          else
           {
-            // We can't deal with this here, so re-interrupt thread so that it is
-            // caught during subsequent IO.
-            Thread.currentThread().interrupt();
-            return;
+            try
+            {
+              lock();
+            }
+            catch (InterruptedException ex)
+            {
+              Thread.currentThread().interrupt();
+              return;
+            }
           }
         }
 
@@ -1347,9 +1353,8 @@ public class ReplicationServerDomain extends MonitorProvider<MonitorProviderCfg>
 
           // The handler, not its server id, tells which of the two maps holds it: a directory server
           // can have the server id of a replication server (issue #1207)
-          final boolean isDataServer = !sHandler.isReplicationServer();
           final Map<Integer, ? extends ServerHandler> connectedServers = isDataServer ? connectedDSs : connectedRSs;
-          if (connectedServers.containsKey(sHandler.getServerId()))
+          if (connectedServers.get(sHandler.getServerId()) == sHandler)
           {
             unregisterServerHandler(sHandler, shutdown, isDataServer);
           }

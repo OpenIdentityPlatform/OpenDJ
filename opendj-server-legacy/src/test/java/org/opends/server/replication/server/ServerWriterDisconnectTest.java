@@ -254,7 +254,7 @@ public class ServerWriterDisconnectTest extends ReplicationTestCase
 
     verify(handler).countSentUpdate(update);
     verify(handler).take();
-    verify(domain).stopServer(handler, false);
+    verify(handler).doStop();
     assertThat(withMsgID(logged, ERR_WRITER_UNEXPECTED_EXCEPTION.ordinal()))
         .as("the write of the update failed on something else than the socket")
         .isEmpty();

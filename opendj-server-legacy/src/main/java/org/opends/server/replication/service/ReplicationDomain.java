@@ -265,26 +265,11 @@ public abstract class ReplicationDomain
    * Null when none is being processed.
    */
   private final AtomicReference<ImportExportContext> importExportContext = new AtomicReference<>();
-  /**
-   * Holds {@link #importExportContext} for the length of a session stop which a total update
-   * into this replica must not be claimed across (issue #1041).
-   * <p>
-   * A restart of the session reads whether such a total update owns it before it stops
-   * anything, and the listener thread claims the context for the {@code InitializeTargetMsg}
-   * it took off the session - and the two share no lock: {@link #disableService()} waits for
-   * the listener thread under {@link #serviceStateLock}, so the listener can not take that
-   * lock before its claim. A restart which read no owner a few statements before the claim
-   * landed stopped the broker the import was about to read, and the import ended on the
-   * nothing which arrived - recorded as a failed import since issue #1039, over a suffix
-   * which has been replaced by it all the same. The two contend on the one reference
-   * instead: the restart claims it with this context, the claim of the listener fails
-   * against it, and exactly one of them wins - the total update is either the owner the
-   * restart reads, or refused.
-   * <p>
-   * It is neither an import nor an export: {@link #ieRunning()}, {@link #importInProgress()}
-   * and {@link #getImportExportContext()} do not report it.
-   */
-  private static final ImportExportContext SESSION_BEING_STOPPED = new ImportExportContext(false);
+  /** Orders new import/export claims against the decision to stop the session (issue #1041). */
+  private final Object importExportClaimLock = new Object();
+  /** Fences new claims during a guarded stop, even if an export finishes in the meantime. */
+  @GuardedBy("importExportClaimLock")
+  private boolean sessionBeingStopped;
   /**
    * Run by the listener thread between the {@code InitializeTargetMsg} it took off the
    * session and its claim of the import context - or, for a total update this replica asked
@@ -2148,23 +2133,23 @@ public abstract class ReplicationDomain
       throws DirectoryException
   {
     final ImportExportContext ieCtx = new ImportExportContext(importInProgress);
-    if (!importExportContext.compareAndSet(null, ieCtx))
+    synchronized (importExportClaimLock)
     {
-      // Rejects 2 simultaneous exports, and a total update which is claimed while the
-      // session is being stopped - in either direction: the entries of an export out of this
-      // server are streamed over that session too (see SESSION_BEING_STOPPED)
-      final LocalizableMessage message = importExportContext.get() == SESSION_BEING_STOPPED
-          ? ERR_INIT_REJECTED_SESSION_STOPPING.get(getBaseDN(), getServerId())
-          : ERR_SIMULTANEOUS_IMPORT_EXPORT_REJECTED.get();
-      throw new DirectoryException(ResultCode.OTHER, message);
+      if (sessionBeingStopped)
+      {
+        throw new DirectoryException(ResultCode.OTHER,
+            ERR_INIT_REJECTED_SESSION_STOPPING.get(getBaseDN(), getServerId()));
+      }
+      if (!importExportContext.compareAndSet(null, ieCtx))
+      {
+        throw new DirectoryException(ResultCode.OTHER, ERR_SIMULTANEOUS_IMPORT_EXPORT_REJECTED.get());
+      }
     }
     return ieCtx;
   }
 
   /**
-   * Releases the provided import/export context, and only that one: a road which failed to
-   * acquire a context of its own must not release the one it failed against - the import or
-   * export which owns it, or the claim of a session stop ({@code SESSION_BEING_STOPPED}).
+   * Releases the provided import/export context only if it is still current.
    *
    * @param ieCtx the context to release
    */
@@ -2757,18 +2742,9 @@ public abstract class ReplicationDomain
       if (broker.shuttingDown())
       {
         /*
-         * The claim won against no restart, and the session is being stopped all the same:
-         * the domain is going down or being disabled, or a restart found an export in the
-         * context and stopped the session it streams over. The import would read that broker
-         * as the end of its stream, and what runs before it publishes over the session: it
-         * is refused here, before the backend is taken away.
-         *
-         * Read rather than claimed against: none of these roads claims anything - they stop
-         * the session whatever owns it - so nothing orders this read against the stop. It
-         * narrows the window, it does not close it: a stop which lands after it still has
-         * the import run over a session which is going down, and end as a failed import over
-         * the suffix it has replaced (issue #1039). Every one of these roads had that window
-         * before this claim, and has it still.
+         * Disabling the domain or shutting down the server can stop a session already
+         * owned by an import. Refuse it before taking the backend away if the broker
+         * is already shutting down.
          */
         releaseIEContext(ieCtx);
         rejectInitializeTarget(requesterServerId,
@@ -3623,6 +3599,11 @@ public abstract class ReplicationDomain
    */
   public final void disableService()
   {
+    disableService(false);
+  }
+
+  private void disableService(boolean restarting)
+  {
     synchronized (serviceStateLock)
     {
       synchronized (sessionLock)
@@ -3637,20 +3618,39 @@ public abstract class ReplicationDomain
          */
         if (broker != null)
         {
-          broker.stop();
+          if (restarting && listenerThread != null && listenerThread.isAlive()
+              && listenerThread != Thread.currentThread())
+          {
+            broker.stopForRestart();
+          }
+          else
+          {
+            broker.stop();
+          }
         }
 
         // Stop the listener thread
         if (listenerThread != null)
         {
           listenerThread.initiateShutdown();
-          try
+          boolean interrupted = false;
+          do
           {
-            listenerThread.join();
+            try
+            {
+              listenerThread.join();
+              break;
+            }
+            catch (InterruptedException e)
+            {
+              interrupted = true;
+            }
           }
-          catch (InterruptedException e)
+          while (restarting && listenerThread.isAlive());
+          // A restart must not install a new listener while the old one can still read.
+          if (restarting && interrupted)
           {
-            // Give up waiting.
+            Thread.currentThread().interrupt();
           }
           listenerThread = null;
         }
@@ -3663,52 +3663,40 @@ public abstract class ReplicationDomain
    * Stops the Replication Service the way {@link #disableService()} does, unless a total
    * update into this replica owns the session.
    * <p>
-   * Whether one does is claimed rather than read (issue #1041): the listener thread claims
-   * the import context for an {@code InitializeTargetMsg} under no lock, so a read of it
-   * under {@link #serviceStateLock} orders nothing. The claim is
-   * {@code SESSION_BEING_STOPPED}, held for the length of the stop and released once the
-   * listener thread is gone - it is the one thread which claims a total update this replica
-   * did not ask for, and {@link #disableService()} waits for it. An export in the context is
-   * not an owner here: the session is stopped from under it and the exporter reports the
-   * cut, as it does for every other stop. The session restart a replay asks for does not
-   * get this far while a total update runs - {@code runRequestedSessionRestarts()} leaves
-   * the request standing until it is over (issue #1048) - so an export reaches this arm only
-   * when it begins between that read and the claim below. A total update which lands
-   * between the end of that export
-   * and the stop is refused by the listener when it reads the broker as stopping after its
-   * claim; a stop which lands after that read still has the import run over a session which
-   * is going down, and end as a failed import over the suffix it has replaced (issue
-   * #1039): the read narrows that window, it does not close it.
+   * Claims the session against new imports and exports until the listener has stopped
+   * (issue #1041). An existing export keeps its context and handles the loss of the session.
    *
    * @return {@code true} when the service was stopped, {@code false} when a total update
    *         into this replica owns the session and it was left alone
    */
   protected final boolean disableServiceUnlessImportInProgress()
   {
+    return disableServiceUnlessImportInProgress(false);
+  }
+
+  private boolean disableServiceUnlessImportInProgress(boolean restarting)
+  {
     synchronized (serviceStateLock)
     {
-      while (!importExportContext.compareAndSet(null, SESSION_BEING_STOPPED))
+      synchronized (importExportClaimLock)
       {
         final ImportExportContext owner = importExportContext.get();
-        if (owner == null)
-        {
-          // Released between the two reads: claim again.
-          continue;
-        }
-        if (owner.importInProgress())
+        if (owner != null && owner.importInProgress())
         {
           return false;
         }
-        disableService();
-        return true;
+        sessionBeingStopped = true;
       }
       try
       {
-        disableService();
+        disableService(restarting);
       }
       finally
       {
-        importExportContext.compareAndSet(SESSION_BEING_STOPPED, null);
+        synchronized (importExportClaimLock)
+        {
+          sessionBeingStopped = false;
+        }
       }
       return true;
     }
@@ -3884,8 +3872,23 @@ public abstract class ReplicationDomain
   {
     synchronized (serviceStateLock)
     {
-      disableService();
-      enableService();
+      if (!disableServiceUnlessImportInProgress(true))
+      {
+        onSessionRestartSuppressed();
+        return;
+      }
+      final boolean interrupted = Thread.interrupted();
+      try
+      {
+        enableService();
+      }
+      finally
+      {
+        if (interrupted)
+        {
+          Thread.currentThread().interrupt();
+        }
+      }
     }
   }
 
@@ -4264,8 +4267,7 @@ public abstract class ReplicationDomain
    */
   protected ImportExportContext getImportExportContext()
   {
-    final ImportExportContext ieCtx = importExportContext.get();
-    return ieCtx != SESSION_BEING_STOPPED ? ieCtx : null;
+    return importExportContext.get();
   }
 
   /**

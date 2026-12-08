@@ -195,6 +195,26 @@ public class SessionTest extends ReplicationTestCase
   }
 
   @Test
+  public void shutdownCanWaitForAStopAlreadySentByAPlannedSwitch() throws Exception
+  {
+    try (SessionPair pair = connectSessionPair())
+    {
+      assertThat(pair.publisher.closeForSwitch(Runnable::run)).isTrue();
+      assertThat(pair.peer.receive()).isInstanceOf(StopMsg.class);
+      assertThat(pair.publisher.closeForShutdown(send -> {
+        throw new AssertionError("the planned switch has already sent the final frame");
+      })).isTrue();
+
+      pair.peer.close();
+      assertThat(pair.publisher.receive()).isInstanceOf(StopMsg.class);
+      pair.publisher.replicationPeerStopped();
+      pair.publisher.close();
+      pair.publisher.awaitShutdownExchange(System.nanoTime());
+      assertThat(pair.publisher.isSocketCloseRequested()).isTrue();
+    }
+  }
+
+  @Test
   public void plannedSwitchEndsControlWritesWithTheStopFrame() throws Exception
   {
     try (SessionPair pair = connectSessionPair())
