@@ -13,6 +13,7 @@
  *
  * Copyright 2010 Sun Microsystems, Inc.
  * Portions copyright 2012-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 package org.forgerock.opendj.ldap;
@@ -70,9 +71,9 @@ public interface ServerConnection<C> extends RequestHandler<C> {
      * a disconnect notification.
      *
      * @param resultCode
-     *            The result code which was included with the disconnect
-     *            notification, or {@code null} if no disconnect notification
-     *            was sent.
+     *            The result code supplied by the server for the disconnect, or
+     *            {@code null} if none was supplied. The code may be supplied
+     *            even if no disconnect notification was sent.
      * @param message
      *            The diagnostic message, which may be empty or {@code null}
      *            indicating that none was provided.

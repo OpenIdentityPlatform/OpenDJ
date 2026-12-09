@@ -30,6 +30,7 @@ import java.nio.file.Files;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
@@ -41,6 +42,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.RunnableScheduledFuture;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
 import javax.net.ssl.SSLContext;
@@ -58,6 +60,14 @@ import org.forgerock.opendj.reactive.LDAPConnectionHandler2;
 import org.forgerock.opendj.server.config.meta.GlobalCfgDefn;
 import org.forgerock.opendj.server.config.meta.LDAPConnectionHandlerCfgDefn;
 import org.forgerock.opendj.server.config.server.LDAPConnectionHandlerCfg;
+import org.glassfish.grizzly.Connection;
+import org.glassfish.grizzly.ConnectionProbe;
+import org.glassfish.grizzly.filterchain.BaseFilter;
+import org.glassfish.grizzly.filterchain.FilterChain;
+import org.glassfish.grizzly.filterchain.FilterChainBuilder;
+import org.glassfish.grizzly.filterchain.FilterChainContext;
+import org.glassfish.grizzly.filterchain.NextAction;
+import org.glassfish.grizzly.nio.transport.TCPNIOTransport;
 import org.opends.server.DirectoryServerTestCase;
 import org.opends.server.TestCaseUtils;
 import org.opends.server.api.ClientConnection;
@@ -113,6 +123,66 @@ public class LDAPConnectionLimitsTestCase extends DirectoryServerTestCase
       assertTrue(System.currentTimeMillis() - connected >= FIRST_REQUEST_TIME_LIMIT_MS - 100,
           "the connection was closed before the limit was spent");
       awaitClientConnections(handler, 0);
+    }
+    finally
+    {
+      stop(handler);
+    }
+  }
+
+  @Test
+  public void silentTLSConnectionIsClosedOnceTheFirstRequestTimeLimitIsSpent() throws Exception
+  {
+    final int port = TestCaseUtils.findFreePort();
+    final LDAPConnectionHandler2 handler = start(configuration(port, true, false,
+        "ds-cfg-first-request-time-limit: 1 seconds",
+        "ds-cfg-key-manager-provider: cn=JKS,cn=Key Manager Providers,cn=config",
+        "ds-cfg-ssl-cert-nickname: server-cert"));
+    final AtomicInteger rejectedWrites = new AtomicInteger();
+    final AtomicInteger guardedConnections = new AtomicInteger();
+    try
+    {
+      final Field field = LDAPConnectionHandler2.class.getDeclaredField("transport");
+      field.setAccessible(true);
+      final TCPNIOTransport transport = (TCPNIOTransport) field.get(handler);
+      final Field servers = TCPNIOTransport.class.getDeclaredField("serverConnections");
+      servers.setAccessible(true);
+      final ConnectionProbe probe = new ConnectionProbe.Adapter()
+      {
+        @Override
+        public void onAcceptEvent(Connection server, Connection client)
+        {
+          // TLS is installed at index 1 by the real handler, beneath this guard. A regression then
+          // fails an assertion instead of entering Grizzly's unbounded pre-handshake wrap loop.
+          client.setProcessor(FilterChainBuilder.stateless().addAll((FilterChain) client.getProcessor())
+              .add(1, new BaseFilter()
+              {
+                @Override
+                public NextAction handleWrite(FilterChainContext ctx) throws IOException
+                {
+                  rejectedWrites.incrementAndGet();
+                  throw new IOException("Application write to a silent TLS connection");
+                }
+              }).build());
+          guardedConnections.incrementAndGet();
+        }
+      };
+      for (Object server : (Collection<?>) servers.get(transport))
+      {
+        ((Connection<?>) server).getMonitoringConfig().addProbes(probe);
+      }
+      try (Socket client = new Socket("127.0.0.1", port))
+      {
+        final long connected = System.nanoTime();
+        client.setSoTimeout((int) TIMEOUT_MS);
+        assertEquals(client.getInputStream().read(), -1, "TLS connection sent data before its handshake");
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - connected) >= FIRST_REQUEST_TIME_LIMIT_MS - 100,
+            "the TLS connection was closed before the limit was spent");
+        assertEquals(guardedConnections.get(), 1, "the TLS regression guard was not installed");
+        assertEquals(rejectedWrites.get(), 0, "the first request timer attempted an LDAP notice before TLS");
+        awaitClientConnections(handler, 0);
+        awaitPlacesHeld(handler, 0);
+      }
     }
     finally
     {
@@ -932,6 +1002,12 @@ public class LDAPConnectionLimitsTestCase extends DirectoryServerTestCase
   private static LDAPConnectionHandlerCfg configuration(int port, boolean allowStartTls, String... limits)
       throws Exception
   {
+    return configuration(port, false, allowStartTls, limits);
+  }
+
+  private static LDAPConnectionHandlerCfg configuration(int port, boolean tls, boolean allowStartTls, String... limits)
+      throws Exception
+  {
     final List<String> lines = new ArrayList<>();
     lines.add("dn: cn=Limits Test Handler,cn=Connection Handlers,cn=config");
     lines.add("objectClass: top");
@@ -943,7 +1019,7 @@ public class LDAPConnectionLimitsTestCase extends DirectoryServerTestCase
     lines.add("ds-cfg-listen-address: 127.0.0.1");
     lines.add("ds-cfg-listen-port: " + port);
     lines.add("ds-cfg-keep-stats: false");
-    lines.add("ds-cfg-use-ssl: false");
+    lines.add("ds-cfg-use-ssl: " + tls);
     lines.add("ds-cfg-allow-start-tls: " + allowStartTls);
     if (allowStartTls)
     {

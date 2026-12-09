@@ -52,7 +52,9 @@ public interface LDAPClientContext {
 
     /**
      * Disconnects the client and sends a disconnect notification, containing the provided result code and diagnostic
-     * message. Invoking this method causes
+     * message. Implementations may close the connection without the notification once TLS has been enabled by
+     * {@link #enableTLS(SSLEngine, boolean)} if no TLS handshake has completed yet, a TLS handshake is in progress,
+     * or the last TLS handshake failed. Invoking this method causes
      * {@link LDAPClientContextEventListener#handleConnectionDisconnected(LDAPClientContext, ResultCode, String)} to be
      * called before this method returns.
      *

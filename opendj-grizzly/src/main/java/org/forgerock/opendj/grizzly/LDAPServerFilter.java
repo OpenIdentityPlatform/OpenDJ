@@ -336,6 +336,7 @@ public final class LDAPServerFilter extends BaseFilter {
         private ScheduledFuture<?> handshakeDeadline;
         private long handshakeDeadlineGeneration;
         private boolean initialHandshakePending;
+        private volatile boolean tlsHandshakeComplete;
         private final List<LDAPClientContextEventListener> connectionEventListeners = new LinkedList<>();
         private GrizzlyBackpressureSubscription downstream;
 
@@ -414,6 +415,8 @@ public final class LDAPServerFilter extends BaseFilter {
                 if (!connection.isOpen() || filterExists(SSLFilter.class) || filterExists(StartTLSFilter.class)) {
                     return false;
                 }
+                // A new engine reports NOT_HANDSHAKING even though it cannot yet wrap application data.
+                tlsHandshakeComplete = false;
                 SSLUtils.setSSLEngine(connection, sslEngine);
 
                 Properties props = System.getProperties();
@@ -460,11 +463,13 @@ public final class LDAPServerFilter extends BaseFilter {
                 sslFilter.addHandshakeListener(new HandshakeListener() {
                     @Override
                     public void onStart(Connection<?> ignored) {
-                        // The externally supplied engine is started on the first read.
+                        // The engine reports renegotiation while it is in progress. Preserve the established
+                        // session: Grizzly may finish a write-side TLS 1.3 KeyUpdate without calling onComplete.
                     }
 
                     @Override
                     public void onComplete(Connection<?> ignored) {
+                        tlsHandshakeComplete = true;
                         cancelHandshakeDeadline();
                         // Grizzly also uses this timeout for later re-handshakes. They still take its blocking
                         // path, so restore their read timeout once the initial, asynchronous handshake is done.
@@ -473,6 +478,7 @@ public final class LDAPServerFilter extends BaseFilter {
 
                     @Override
                     public void onFailure(Connection<?> ignored, Throwable error) {
+                        tlsHandshakeComplete = false;
                         cancelHandshakeDeadline();
                     }
                 });
@@ -641,11 +647,23 @@ public final class LDAPServerFilter extends BaseFilter {
         @Override
         public void disconnect(final ResultCode resultCode, final String diagnosticMessage) {
             notifyConnectionDisconnected(resultCode, diagnosticMessage);
-            sendUnsolicitedNotification(
-                    newGenericExtendedResult(resultCode)
+            final Completable notice;
+            synchronized (this) {
+                final SSLEngine sslEngine = SSLUtils.getSSLEngine(connection);
+                // Read readiness after sampling the engine so a failure published during the sample is visible.
+                if (sslEngine != null && (SSLUtils.isHandshaking(sslEngine) || !tlsHandshakeComplete)) {
+                    // There is no usable TLS channel for an LDAP notice yet. Writing one can make Grizzly
+                    // repeatedly wrap without consuming input, exhausting the heap. Do not wait for a handshake
+                    // that is already in progress when this check runs.
+                    connection.closeSilently();
+                    return;
+                }
+                // Submitting the write here keeps the TLS filter chain stable from the check to submission.
+                notice = sendUnsolicitedNotification(newGenericExtendedResult(resultCode)
                         .setOID(OID_NOTICE_OF_DISCONNECTION)
-                        .setDiagnosticMessage(diagnosticMessage)
-            ).doAfterTerminate(new Action() {
+                        .setDiagnosticMessage(diagnosticMessage));
+            }
+            notice.doAfterTerminate(new Action() {
                 @Override
                 public void run() throws Exception {
                     // handleClose() will be invoked once this connection has been closed.

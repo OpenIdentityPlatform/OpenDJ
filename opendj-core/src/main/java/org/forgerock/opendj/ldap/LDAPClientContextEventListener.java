@@ -12,6 +12,7 @@
  * information: "Portions Copyright [year] [name of copyright owner]".
  *
  * Copyright 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 package org.forgerock.opendj.ldap;
@@ -49,8 +50,8 @@ public interface LDAPClientContextEventListener extends EventListener {
      * @param context
      *            The {@link LDAPClientContext} which has been disconnected
      * @param resultCode
-     *            The result code which was included with the disconnect notification, or {@code null} if no
-     *            disconnect notification was sent.
+     *            The result code supplied by the server for the disconnect, or {@code null} if none was supplied.
+     *            The code may be supplied even if no disconnect notification was sent.
      * @param diagnosticMessage
      *            The diagnostic message, which may be empty or {@code null} indicating that none was provided.
      */
