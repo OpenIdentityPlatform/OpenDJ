@@ -13,6 +13,7 @@
  *
  * Copyright 2006-2008 Sun Microsystems, Inc.
  * Portions Copyright 2011-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.controls;
 
@@ -279,16 +280,32 @@ public class ProxiedAuthV2Control
 
 
 
-  private void checkAccountIsUsable(Entry userEntry)
-      throws DirectoryException
+  private static void checkAccountIsUsable(Entry userEntry) throws DirectoryException
+  {
+    LocalizableMessage error = getAccountUsabilityError(userEntry);
+    if (error != null)
+    {
+      throw new DirectoryException(ResultCode.AUTHORIZATION_DENIED, error);
+    }
+  }
+
+  /**
+   * Evaluates the account state for proxied authorization.
+   *
+   * @param userEntry
+   *          The resolved user entry.
+   * @return The reason for denying authorization, or {@code null} if the account is usable.
+   * @throws DirectoryException
+   *           If the authentication policy cannot be evaluated.
+   */
+  public static LocalizableMessage getAccountUsabilityError(Entry userEntry) throws DirectoryException
   {
     AuthenticationPolicyState state = AuthenticationPolicyState.forUser(
         userEntry, false);
 
     if (state.isDisabled())
     {
-      LocalizableMessage message = ERR_PROXYAUTH2_ACCOUNT_DISABLED.get(userEntry.getName());
-      throw new DirectoryException(ResultCode.AUTHORIZATION_DENIED, message);
+      return ERR_PROXYAUTH2_ACCOUNT_DISABLED.get(userEntry.getName());
     }
 
     if (state.isPasswordPolicy())
@@ -296,20 +313,18 @@ public class ProxiedAuthV2Control
       PasswordPolicyState pwpState = (PasswordPolicyState) state;
       if (pwpState.isAccountExpired())
       {
-        LocalizableMessage message = ERR_PROXYAUTH2_ACCOUNT_EXPIRED.get(userEntry.getName());
-        throw new DirectoryException(ResultCode.AUTHORIZATION_DENIED, message);
+        return ERR_PROXYAUTH2_ACCOUNT_EXPIRED.get(userEntry.getName());
       }
       if (pwpState.isLocked())
       {
-        LocalizableMessage message = ERR_PROXYAUTH2_ACCOUNT_LOCKED.get(userEntry.getName());
-        throw new DirectoryException(ResultCode.AUTHORIZATION_DENIED, message);
+        return ERR_PROXYAUTH2_ACCOUNT_LOCKED.get(userEntry.getName());
       }
       if (pwpState.isPasswordExpired())
       {
-        LocalizableMessage message = ERR_PROXYAUTH2_PASSWORD_EXPIRED.get(userEntry.getName());
-        throw new DirectoryException(ResultCode.AUTHORIZATION_DENIED, message);
+        return ERR_PROXYAUTH2_PASSWORD_EXPIRED.get(userEntry.getName());
       }
     }
+    return null;
   }
 
   @Override

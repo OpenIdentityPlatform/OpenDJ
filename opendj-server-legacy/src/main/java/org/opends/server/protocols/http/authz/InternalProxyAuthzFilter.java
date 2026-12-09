@@ -12,9 +12,11 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.protocols.http.authz;
 
+import static org.forgerock.http.protocol.Responses.newInternalServerError;
 import static org.forgerock.opendj.rest2ldap.Rest2Ldap.asResourceException;
 import static org.forgerock.services.context.SecurityContext.AUTHZID_DN;
 import static org.forgerock.services.context.SecurityContext.AUTHZID_ID;
@@ -29,6 +31,7 @@ import org.forgerock.http.protocol.Request;
 import org.forgerock.http.protocol.Response;
 import org.forgerock.http.protocol.Status;
 import org.forgerock.i18n.LocalizedIllegalArgumentException;
+import org.forgerock.json.resource.InternalServerErrorException;
 import org.forgerock.json.resource.ResourceException;
 import org.forgerock.opendj.ldap.Connection;
 import org.forgerock.opendj.ldap.DN;
@@ -42,6 +45,7 @@ import org.forgerock.util.promise.NeverThrowsException;
 import org.forgerock.util.promise.Promise;
 import org.forgerock.util.promise.Promises;
 import org.opends.server.api.IdentityMapper;
+import org.opends.server.controls.ProxiedAuthV2Control;
 import org.opends.server.core.DirectoryServer;
 import org.opends.server.protocols.http.HttpLogContext;
 import org.opends.server.protocols.http.LDAPContext;
@@ -71,18 +75,41 @@ final class InternalProxyAuthzFilter implements Filter
     final SecurityContext securityContext = context.asContext(SecurityContext.class);
     context.asContext(HttpLogContext.class).setAuthUser(securityContext.getAuthenticationId());
     final LDAPContext ldapContext = context.asContext(LDAPContext.class);
-    Connection tmp = null;
+    final Connection authConnection;
     try
     {
-      tmp = ldapContext.getInternalConnectionFactory()
-                       .getAuthenticatedConnection(getUserEntry(securityContext));
+      final Entry userEntry = getUserEntry(securityContext);
+      if (userEntry == null)
+      {
+        throw LdapException.newLdapException(ResultCode.INVALID_CREDENTIALS);
+      }
+      try
+      {
+        if (ProxiedAuthV2Control.getAccountUsabilityError(userEntry) != null)
+        {
+          return asErrorResponse(LdapException.newLdapException(ResultCode.AUTHORIZATION_DENIED));
+        }
+      }
+      catch (DirectoryException e)
+      {
+        Response response = newInternalServerError(e)
+            .setEntity(new InternalServerErrorException().toJsonValue().getObject());
+        return Promises.newResultPromise(response);
+      }
+      authConnection = ldapContext.getInternalConnectionFactory().getAuthenticatedConnection(userEntry);
     }
-    catch (LdapException | DirectoryException e)
+    catch (LdapException e)
     {
-      closeSilently(tmp);
       return asErrorResponse(e);
     }
-    final Connection authConnection = tmp;
+    catch (DirectoryException e)
+    {
+      if (e.getResultCode() == ResultCode.AUTHORIZATION_DENIED)
+      {
+        return asErrorResponse(LdapException.newLdapException(ResultCode.AUTHORIZATION_DENIED));
+      }
+      return asErrorResponse(e);
+    }
     return next.handle(new AuthenticatedConnectionContext(context, authConnection), request)
                .thenFinally(new Runnable()
                {
@@ -110,12 +137,7 @@ final class InternalProxyAuthzFilter implements Filter
     }
     if (authz.containsKey(AUTHZID_ID))
     {
-      final Entry entry = identityMapper.getEntryForID(authz.get(AUTHZID_ID).toString());
-      if (entry == null)
-      {
-        throw LdapException.newLdapException(ResultCode.INVALID_CREDENTIALS);
-      }
-      return entry;
+      return identityMapper.getEntryForID(authz.get(AUTHZID_ID).toString());
     }
     throw LdapException.newLdapException(ResultCode.AUTHORIZATION_DENIED);
   }
