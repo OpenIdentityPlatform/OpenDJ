@@ -184,6 +184,37 @@ public class CryptoManagerSync extends InternalDirectoryServerPlugin
     }
   }
 
+  /**
+   * Initializes crypto services for an offline tool.
+   *
+   * @param persistWrappings Whether the tool holds the exclusive server lock.
+   * @throws InitializationException If ADS key synchronization cannot be initialized.
+   */
+  public static void initializeOffline(boolean persistWrappings) throws InitializationException
+  {
+    final CryptoManagerImpl cryptoManager = DirectoryServer.getCryptoManager();
+    cryptoManager.setOfflineKeyWrappingPersistence(persistWrappings);
+    try
+    {
+      new CryptoManagerSync();
+    }
+    finally
+    {
+      cryptoManager.setOfflineKeyWrappingPersistence(false);
+    }
+  }
+
+  /**
+   * Persists imported keys and migrates existing wrappers after replication can publish the updates.
+   */
+  public void startPublishingKeyWrappings()
+  {
+    final CryptoManagerImpl cryptoManager = getCryptoManager();
+    cryptoManager.startPublishingKeyWrappings();
+    searchAdminSuffix();
+    cryptoManager.warnIfLegacyKeyWrappingsRemain();
+  }
+
   private void searchAdminSuffix()
   {
     SearchRequest request = newSearchRequest(adminSuffixDN, SearchScope.WHOLE_SUBTREE, keySearchFilter);

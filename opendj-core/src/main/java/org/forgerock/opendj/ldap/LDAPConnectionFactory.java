@@ -225,6 +225,13 @@ public final class LDAPConnectionFactory extends CommonLDAPOptions implements Co
     public static final Option<SSLContext> SSL_CONTEXT = Option.of(SSLContext.class, null);
 
     /**
+     * Specifies the peer host used by the TLS engine, for example to advertise
+     * the server name when the factory connects to a resolved address.
+     * The default leaves peer identification to the transport.
+     */
+    public static final Option<String> SSL_PEER_HOST = Option.of(String.class, null);
+
+    /**
      * Specifies the cipher suites enabled for secure connections with the Directory Server.
      * <p>
      * The suites must be supported by the SSLContext specified by option {@link #SSL_CONTEXT}. Only the suites listed

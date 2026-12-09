@@ -4130,6 +4130,12 @@ attributeTypes: ( 1.3.6.1.4.1.60142.2.1.1.4
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.27
   SINGLE-VALUE
   X-ORIGIN 'OpenDJ Directory Server' )
+attributeTypes: ( 1.3.6.1.4.1.36733.2.1.1.221
+  NAME 'ds-cfg-allow-legacy-key-unwrapping'
+  EQUALITY booleanMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.7
+  SINGLE-VALUE
+  X-ORIGIN 'OpenDJ Project' )
 objectClasses: ( 1.3.6.1.4.1.26027.1.2.1
   NAME 'ds-cfg-access-control-handler'
   SUP top
@@ -5509,6 +5515,7 @@ objectClasses: ( 1.3.6.1.4.1.26027.1.2.160
         ds-cfg-cipher-transformation $
         ds-cfg-cipher-key-length $
         ds-cfg-key-wrapping-transformation $
+        ds-cfg-allow-legacy-key-unwrapping $
         ds-cfg-ssl-protocol $
         ds-cfg-ssl-cipher-suite $
         ds-cfg-ssl-cert-nickname $

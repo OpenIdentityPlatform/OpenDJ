@@ -12,6 +12,7 @@
  * information: "Portions Copyright [year] [name of copyright owner]".
  *
  * Copyright 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.forgerock.opendj.ldap;
 
@@ -202,6 +203,20 @@ public class TrustManagersTestCase extends SdkTestCase  {
         try (InputStream is = new FileInputStream(path)) {
             return (X509Certificate) cf.generateCertificate(is);
         }
+    }
+
+    @Test
+    public void testTypeMatchingSanTakesPrecedenceOverCommonName() throws Exception {
+        X509TrustManager manager = TrustManagers.checkHostNameWithSanPrecedence("server", TrustManagers.trustAll());
+        X509Certificate[] mismatchedSan = { getTestCertificate("cert12.pem") };
+        Assert.expectThrows(CertificateException.class, () -> manager.checkServerTrusted(mismatchedSan, "RSA"));
+        TrustManagers.checkHostName("server", TrustManagers.trustAll()).checkServerTrusted(mismatchedSan, "RSA");
+        TrustManagers.checkHostNameWithSanPrecedence("ldap.example.com", TrustManagers.trustAll())
+                .checkServerTrusted(mismatchedSan, "RSA");
+
+        X509Certificate[] legacy = { getTestCertificate("cert7.pem") };
+        TrustManagers.checkHostNameWithSanPrecedence("ldap1.example.com", TrustManagers.trustAll())
+                .checkServerTrusted(legacy, "RSA");
     }
 
     @Test(dataProvider = "hostnameTestData")

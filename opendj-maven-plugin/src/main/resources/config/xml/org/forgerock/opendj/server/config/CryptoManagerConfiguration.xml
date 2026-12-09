@@ -186,7 +186,7 @@
       be the same for all server instances in a replication topology.
     </adm:synopsis>
     <adm:description>
-      Besides the transformations of the Java runtime, the value
+      RSA-OAEP and RSASVE are supported for new key wrapping. The value
       RSASVE/KDF-SHA256/AESKWP selects a scheme built on the hybrid key
       transport of NIST SP 800-56B Rev. 2, section 9.3, without a nonce
       of the receiving server, for a Java runtime which offers no
@@ -223,6 +223,32 @@
     <adm:profile name="ldap">
       <ldap:attribute>
         <ldap:name>ds-cfg-key-wrapping-transformation</ldap:name>
+      </ldap:attribute>
+    </adm:profile>
+  </adm:property>
+  <adm:property name="allow-legacy-key-unwrapping" advanced="true">
+    <adm:synopsis>
+      Allows existing symmetric keys with legacy wrapping algorithms to be read during migration.
+    </adm:synopsis>
+    <adm:description>
+      The crypto manager rewraps imported legacy keys for this instance using the configured
+      key wrapping transformation. Disable this property once all replicas have migrated their
+      keys. New key wrapping always requires RSA-OAEP or RSASVE.
+    </adm:description>
+    <adm:requires-admin-action>
+      <adm:none />
+    </adm:requires-admin-action>
+    <adm:default-behavior>
+      <adm:defined>
+        <adm:value>true</adm:value>
+      </adm:defined>
+    </adm:default-behavior>
+    <adm:syntax>
+      <adm:boolean />
+    </adm:syntax>
+    <adm:profile name="ldap">
+      <ldap:attribute>
+        <ldap:name>ds-cfg-allow-legacy-key-unwrapping</ldap:name>
       </ldap:attribute>
     </adm:profile>
   </adm:property>

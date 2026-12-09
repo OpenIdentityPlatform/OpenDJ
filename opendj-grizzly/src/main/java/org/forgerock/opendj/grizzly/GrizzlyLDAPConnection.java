@@ -13,7 +13,7 @@
  *
  * Copyright 2010 Sun Microsystems, Inc.
  * Portions Copyright 2011-2016 ForgeRock AS.
- * Portions Copyright 2019-2024 3A Systems, LLC.
+ * Portions Copyright 2019-2026 3A Systems, LLC.
  */
 package org.forgerock.opendj.grizzly;
 
@@ -22,6 +22,7 @@ import static com.forgerock.opendj.grizzly.GrizzlyMessages.LDAP_CONNECTION_BIND_
 import static com.forgerock.opendj.grizzly.GrizzlyMessages.LDAP_CONNECTION_REQUEST_TIMEOUT;
 import static org.forgerock.opendj.grizzly.GrizzlyUtils.getLongProperty;
 import static org.forgerock.opendj.ldap.LDAPConnectionFactory.REQUEST_TIMEOUT;
+import static org.forgerock.opendj.ldap.LDAPConnectionFactory.SSL_PEER_HOST;
 import static org.forgerock.opendj.ldap.LdapException.newLdapException;
 import static org.forgerock.opendj.ldap.ResultCode.CLIENT_SIDE_LOCAL_ERROR;
 import static org.forgerock.opendj.ldap.responses.Responses.newResult;
@@ -820,8 +821,14 @@ final class GrizzlyLDAPConnection implements LDAPConnectionImpl, TimeoutEventLis
                 throw new IllegalStateException("TLS already enabled");
             }
 
+            final String peerHost = factory.getLDAPOptions().get(SSL_PEER_HOST);
             final SSLEngineConfigurator sslEngineConfigurator = new SSLEngineConfigurator(sslContext, true, false,
-                    false);
+                    false) {
+                @Override
+                public SSLEngine createSSLEngine(String connectedHost, int peerPort) {
+                    return super.createSSLEngine(peerHost != null ? peerHost : connectedHost, peerPort);
+                }
+            };
             sslEngineConfigurator.setEnabledProtocols(protocols.isEmpty() ? null : protocols
                     .toArray(new String[protocols.size()]));
             sslEngineConfigurator.setProtocolConfigured(true);

@@ -24,6 +24,7 @@
 #include <io.h>
 #include <share.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/locking.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -35,6 +36,20 @@ char * getDebugLogFileName();
 void debugInner(BOOL isError, const char *msg, va_list ap);
 void deleteIfLargerThan(char * fileName, DWORD maxSize);
 BOOL isExistingDirectory(char * fileName);
+
+BOOL startupTimeout(const char* seconds, ULONGLONG* milliseconds)
+{
+  char* end;
+  long value;
+  errno = 0;
+  value = strtol(seconds, &end, 10);
+  if (errno != 0 || end == seconds || *end != '\0' || value < 0)
+  {
+    return FALSE;
+  }
+  *milliseconds = (ULONGLONG)value * 1000;
+  return TRUE;
+}
 
 // ----------------------------------------------------
 // Function used to create a process with the given command.

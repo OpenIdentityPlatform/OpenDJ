@@ -31,6 +31,7 @@ import static org.opends.server.types.Attributes.*;
 import static org.opends.server.util.CollectionUtils.newArrayList;
 import static org.testng.Assert.*;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -51,6 +52,7 @@ import java.security.Provider;
 import java.security.SecureRandom;
 import java.security.Security;
 import java.security.spec.AlgorithmParameterSpec;
+import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -80,6 +82,7 @@ import javax.crypto.KeyGeneratorSpi;
 import javax.crypto.Mac;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
@@ -108,8 +111,12 @@ import org.forgerock.util.Options;
 import org.opends.admin.ads.ADSContext;
 import org.opends.admin.ads.util.BlindTrustManager;
 import org.opends.server.TestCaseUtils;
+import org.opends.server.TestTextWriter;
 import org.opends.server.backends.TrustStoreBackend;
 import org.opends.server.core.DirectoryServer;
+import org.opends.server.loggers.ErrorLogPublisher;
+import org.opends.server.loggers.ErrorLogger;
+import org.opends.server.loggers.TextErrorLogPublisher;
 import org.opends.server.plugins.ShortCircuitPlugin;
 import org.opends.server.protocols.internal.InternalClientConnection;
 import org.opends.server.protocols.internal.InternalSearchOperation;
@@ -777,6 +784,119 @@ public class CryptoManagerTestCase extends CryptoTestCase {
     assertThat(why.get(0).toString()).contains(unsupported).contains("key-wrapping-transformation");
   }
 
+  @DataProvider
+  public Object[][] legacyKeyWrappingTransformations()
+  {
+    return new Object[][] { { "RSA/ECB/PKCS1Padding" }, { "RSA/ECB/NoPadding" } };
+  }
+
+  @Test(dataProvider = "legacyKeyWrappingTransformations")
+  public void testLegacyKeyWrappingConfigurationIsRejected(String transformation) throws Exception
+  {
+    final CryptoManagerImpl cm = DirectoryServer.getCryptoManager();
+    final CryptoManagerCfg cfg = getServerContext().getRootConfig().getCryptoManager();
+    final List<LocalizableMessage> reasons = new ArrayList<>();
+
+    assertThat(cm.isConfigurationChangeAcceptable(
+        withProperty(cfg, "getKeyWrappingTransformation", transformation), reasons)).isFalse();
+    assertThat(reasons).hasSize(1);
+    assertThat(reasons.get(0).toString()).contains("key-wrapping-transformation", transformation);
+  }
+
+  @Test(dataProvider = "legacyKeyWrappingTransformations")
+  public void testMigratesLocalLegacyWrapWithoutChangingKey(String transformation) throws Exception
+  {
+    final CryptoManagerImpl cm = DirectoryServer.getCryptoManager();
+    final String dataCipher = "AES/CFB/NoPadding";
+    final int keyLength = 192;
+    final byte[] plaintext = "existing encrypted data".getBytes(StandardCharsets.UTF_8);
+    final byte[] ciphertext = cm.encrypt(dataCipher, keyLength, plaintext);
+    final Entry entry = getKeyForCipher(dataCipher, keyLength);
+    final String localInstance = cm.getInstanceKeyID();
+    final String original = entry.parseAttribute(ATTR_CRYPTO_SYMMETRIC_KEY).asSetOfString().stream()
+        .filter(value -> value.startsWith(localInstance + ":"))
+        .findFirst().orElseThrow();
+    final SecretKey key = cm.decodeSymmetricKeyAttribute(original);
+    final String legacy = legacyKeyWrapping(key, transformation);
+
+    final Modification replacement = new Modification(REPLACE, create(ATTR_CRYPTO_SYMMETRIC_KEY, legacy));
+    final var result = getRootConnection().processModify(entry.getName(), newArrayList(replacement));
+    assertThat(result.getResultCode()).as(result.getErrorMessage().toString()).isEqualTo(ResultCode.SUCCESS);
+
+    final Set<String> values = DirectoryServer.getEntry(entry.getName())
+        .parseAttribute(ATTR_CRYPTO_SYMMETRIC_KEY).asSetOfString();
+    assertThat(values).hasSize(1).doesNotContain(legacy);
+    assertThat(cm.decodeSymmetricKeyAttribute(values.iterator().next()).getEncoded()).isEqualTo(key.getEncoded());
+    assertThat(cm.decrypt(ciphertext)).isEqualTo(plaintext);
+  }
+
+  @Test
+  @SuppressWarnings({ "rawtypes", "unchecked" })
+  public void testWarnsAboutLegacyWrappersRemainingAfterMigration() throws Exception
+  {
+    final CryptoManagerImpl cm = DirectoryServer.getCryptoManager();
+    final CryptoManagerCfg cfg = getServerContext().getRootConfig().getCryptoManager();
+    final String cipher = "AES/CFB/NoPadding";
+    cm.encrypt(cipher, 192, new byte[16]);
+    final DN dn = getKeyForCipher(cipher, 192).getName();
+    final String legacy = legacyKeyWrapping(new SecretKeySpec(new byte[24], "AES"), "RSA/ECB/PKCS1Padding");
+    final String remoteLegacy = "previous-replica" + legacy.substring(legacy.indexOf(':'));
+    final var attribute = create(ATTR_CRYPTO_SYMMETRIC_KEY, remoteLegacy);
+    assertThat(getRootConnection().processModify(dn, newArrayList(new Modification(ADD, attribute))).getResultCode())
+        .isEqualTo(ResultCode.SUCCESS);
+    final String warning = WARN_CRYPTOMGR_LEGACY_KEY_WRAPPINGS_REMAIN.get().toString();
+    final TestTextWriter captured = new TestTextWriter();
+    final ErrorLogPublisher publisher = TextErrorLogPublisher.getToolStartupTextErrorPublisher(captured);
+    final ErrorLogger errorLogger = ErrorLogger.getInstance();
+    errorLogger.addLogPublisher(publisher);
+    try
+    {
+      cm.warnIfLegacyKeyWrappingsRemain();
+      assertThat(captured.getMessages()).anyMatch(message -> message.contains(warning));
+
+      cm.applyConfigurationChange(withProperty(cfg, "isAllowLegacyKeyUnwrapping", false));
+      captured.clear();
+      cm.warnIfLegacyKeyWrappingsRemain();
+      assertThat(captured.getMessages()).noneMatch(message -> message.contains(warning));
+    }
+    finally
+    {
+      errorLogger.removeLogPublisher(publisher);
+      cm.applyConfigurationChange(cfg);
+      assertThat(getRootConnection().processModify(dn, newArrayList(new Modification(DELETE, attribute))).getResultCode())
+          .isEqualTo(ResultCode.SUCCESS);
+    }
+  }
+
+  @Test
+  public void testLegacyUnwrappingCanBeDisabled() throws Exception
+  {
+    final CryptoManagerImpl cm = DirectoryServer.getCryptoManager();
+    final CryptoManagerCfg cfg = getServerContext().getRootConfig().getCryptoManager();
+    final SecretKey key = new SecretKeySpec(new byte[16], "AES");
+    final String value = legacyKeyWrapping(key, "RSA/ECB/PKCS1Padding");
+    assertThat(cm.decodeSymmetricKeyAttribute(value).getEncoded()).isEqualTo(key.getEncoded());
+
+    try
+    {
+      cm.applyConfigurationChange(withProperty(cfg, "isAllowLegacyKeyUnwrapping", false));
+      assertThatThrownBy(() -> cm.decodeSymmetricKeyAttribute(value)).isInstanceOf(CryptoManagerException.class);
+    }
+    finally
+    {
+      cm.applyConfigurationChange(cfg);
+    }
+  }
+
+  private static String legacyKeyWrapping(SecretKey key, String transformation) throws Exception
+  {
+    final Cipher wrapper = Cipher.getInstance(transformation);
+    wrapper.init(Cipher.WRAP_MODE, CertificateFactory.getInstance("X.509").generateCertificate(
+        new ByteArrayInputStream(CryptoManagerImpl.getInstanceKeyCertificateFromLocalTruststore())));
+    return DirectoryServer.getCryptoManager().getInstanceKeyID() + ":" + transformation + ":" + key.getAlgorithm()
+        + ":" + StaticUtils.bytesToHexNoSpace(wrapper.wrap(key));
+  }
+
   /**
    The check wraps with a key which a provider running in FIPS approved-only mode accepts: BC-FIPS
    in that mode refuses RSA keys under 2048 bits with an Error, and the check runs at every start,
@@ -799,11 +919,10 @@ public class CryptoManagerTestCase extends CryptoTestCase {
   }
 
   /**
-   A provider refusing the wrap with an Error, as BC-FIPS in approved-only mode refuses PKCS#1 v1.5
-   encryption, is reported as a refusal of the configuration rather than escaping from the check.
+   Approved-only mode rejects legacy wrapping at the configuration check.
    */
   @Test
-  public void testKeyWrappingRefusedWithAnErrorIsReported() throws Exception
+  public void testLegacyKeyWrappingRefusedInApprovedOnlyMode() throws Exception
   {
     final CryptoManagerImpl cm = DirectoryServer.getCryptoManager();
     final CryptoManagerCfg cfg = getServerContext().getRootConfig().getCryptoManager();
@@ -816,8 +935,8 @@ public class CryptoManagerTestCase extends CryptoTestCase {
     assertThat(acceptable).isFalse();
     assertThat(why).hasSize(1);
     final String reason = why.get(0).toString();
-    assertThat(why.get(0).ordinal()).as(reason).isEqualTo(ERR_CRYPTOMGR_CANNOT_GET_PREFERRED_KEY_WRAPPING_CIPHER.ordinal());
-    assertThat(reason).contains("PKCS1.5");
+    assertThat(why.get(0).ordinal()).as(reason).isEqualTo(ERR_CRYPTOMGR_KEY_WRAPPING_TRANSFORMATION_DISALLOWED.ordinal());
+    assertThat(reason).contains("key-wrapping-transformation", unapproved);
   }
 
   /**
@@ -1046,8 +1165,8 @@ public class CryptoManagerTestCase extends CryptoTestCase {
     final CryptoManagerCfg cfg = getServerContext().getRootConfig().getCryptoManager();
     final CryptoManagerCfg withTransformation = withProperty(cfg, "getKeyWrappingTransformation", transformation);
     cm.encrypt("key usage".getBytes(StandardCharsets.UTF_8));
-    final String value =
-        getValueWrappedFor(cm.getInstanceKeyID(), cfg.getCipherTransformation(), cfg.getCipherKeyLength());
+    final ByteString value = ByteString.valueOfUtf8(
+        getValueWrappedFor(cm.getInstanceKeyID(), cfg.getCipherTransformation(), cfg.getCipherKeyLength()));
     final byte[] certificate = rsaCertificate(keyUsage, critical);
     final String keyID = CryptoManagerImpl.getInstanceKeyID(certificate);
     final DN instanceKey = DN.valueOf(ATTR_CRYPTO_KEY_ID + "=" + keyID + ",cn=instance keys,cn=admin data");
@@ -1120,7 +1239,7 @@ public class CryptoManagerTestCase extends CryptoTestCase {
     for (final String[] check : new String[][] {
         { "getCipherTransformation", "ErrorProbe/CBC/PKCS5Padding" },
         { "getMacAlgorithm", "ErrorProbe" },
-        { "getKeyWrappingTransformation", "ErrorProbeWrap/ECB/NoPadding" } })
+        { "getKeyWrappingTransformation", "RSA/ECB/OAEPWithSHA224AndMGF1Padding" } })
     {
       cases.add(new Object[] { check[0], check[1], new StackOverflowError("probe") });
       cases.add(new Object[] { check[0], check[1], new ExceptionInInitializerError(new IllegalStateException("probe")) });
@@ -1140,7 +1259,7 @@ public class CryptoManagerTestCase extends CryptoTestCase {
     final CryptoManagerCfg cfg = getServerContext().getRootConfig().getCryptoManager();
     final Provider probe = new Provider("ErrorProbe", "1.0", "Fails with the error of the case") {};
     probe.put("KeyGenerator.ErrorProbe", FailingKeyGenerator.class.getName());
-    probe.put("Cipher.ErrorProbeWrap", FailingCipher.class.getName());
+    probe.put("Cipher.RSA/ECB/OAEPWithSHA224AndMGF1Padding", FailingCipher.class.getName());
     probeError = error;
     Security.insertProviderAt(probe, 1);
     try

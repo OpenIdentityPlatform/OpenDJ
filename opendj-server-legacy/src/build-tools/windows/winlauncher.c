@@ -291,7 +291,7 @@ BOOL createPidFile(const char* instanceDir, int pid)
 // FALSE otherwise (buffer overflow because the resulting
 // string is bigger than maxSize).
 // ----------------------------------------------------
-BOOL getCommandLine(const char* argv[], char* command, unsigned int maxSize)
+BOOL getCommandLine(char* const argv[], char* command, unsigned int maxSize)
 {
   int curCmdInd = 0;
   int i = 0;
@@ -440,6 +440,133 @@ int start(const char* instanceDir, char* argv[])
 
   return returnValue;
 } // start
+
+
+static void forwardStartupLog(const char* path, HANDLE* log)
+{
+  char bytes[4096];
+  DWORD count;
+  int batch;
+  if (*log == INVALID_HANDLE_VALUE)
+  {
+    *log = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  }
+  if (*log == INVALID_HANDLE_VALUE)
+  {
+    return;
+  }
+  /* Check the process and deadline again even if the log is being written continuously. */
+  for (batch = 0; batch < 16; batch++)
+  {
+    if (!ReadFile(*log, bytes, sizeof(bytes), &count, NULL) || count == 0)
+    {
+      break;
+    }
+    fwrite(bytes, 1, count, stdout);
+  }
+  fflush(stdout);
+}
+
+static int waitForStartup(HANDLE child, const char* marker, const char* logPath, ULONGLONG timeout)
+{
+  HANDLE log = INVALID_HANDLE_VALUE;
+  ULONGLONG startTime = GetTickCount64();
+  int result = 1;
+  for (;;)
+  {
+    WIN32_FILE_ATTRIBUTE_DATA attributes;
+    BOOL markerExists = GetFileAttributesExA(marker, GetFileExInfoStandard, &attributes);
+    DWORD markerError = markerExists ? ERROR_SUCCESS : GetLastError();
+    BOOL ready = markerError == ERROR_FILE_NOT_FOUND;
+    DWORD wait = WaitForSingleObject(child, 0);
+    if (logPath != NULL && (ready || (markerExists && attributes.nFileSizeLow != 0)))
+    {
+      forwardStartupLog(logPath, &log);
+    }
+    if (wait == WAIT_OBJECT_0)
+    {
+      DWORD exitCode;
+      if (GetExitCodeProcess(child, &exitCode) && exitCode != 0)
+      {
+        result = (int)exitCode;
+      }
+      fprintf(stderr, "The server process exited during startup (status %d).\n", result);
+      break;
+    }
+    if (wait != WAIT_TIMEOUT)
+    {
+      debugError("Could not wait for the server process: %lu.", GetLastError());
+      break;
+    }
+    if (ready)
+    {
+      result = 0;
+      break;
+    }
+    if (!markerExists)
+    {
+      debugError("Could not read the server startup marker: %lu.", markerError);
+      break;
+    }
+    if (timeout != 0 && GetTickCount64() - startTime >= timeout)
+    {
+      fprintf(stderr, "Timed out waiting for the server to start.\n");
+      result = 2;
+      break;
+    }
+    WaitForSingleObject(child, 100);
+  }
+  if (log != INVALID_HANDLE_VALUE)
+  {
+    forwardStartupLog(logPath, &log);
+    CloseHandle(log);
+  }
+  return result;
+}
+
+static int startAndWait(const char* instanceDir, char* argv[])
+{
+  char logDir[PATH_SIZE];
+  char logPath[PATH_SIZE];
+  char marker[MAX_PATH];
+  char command[COMMAND_SIZE];
+  ULONGLONG timeout;
+  PROCESS_INFORMATION child;
+  BOOL quiet;
+  char** commandArgs;
+  int result = 1;
+
+  if (argv[0] == NULL || argv[1] == NULL || !startupTimeout(argv[0], &timeout)
+      || strlen(instanceDir) + sizeof("\\logs\\server.out") > sizeof(logPath))
+  {
+    return 1;
+  }
+  quiet = strcmp(argv[1], "--quiet") == 0;
+  commandArgs = argv + (quiet ? 2 : 1);
+  if (*commandArgs == NULL || !getCommandLine(commandArgs, command, COMMAND_SIZE))
+  {
+    return 1;
+  }
+  _snprintf(logDir, sizeof(logDir), "%s\\logs", instanceDir);
+  _snprintf(logPath, sizeof(logPath), "%s\\server.out", logDir);
+  if (!GetTempFileNameA(logDir, "ods", 0, marker))
+  {
+    debugError("Could not create the server startup marker: %lu.", GetLastError());
+    return 1;
+  }
+  if (SetEnvironmentVariableA("OPENDJ_WINDOWS_START_MARKER", marker)
+      && createChildProcess(command, TRUE, &child))
+  {
+    CloseHandle(child.hThread);
+    /* server.out already contains Windows line endings. */
+    _setmode(_fileno(stdout), _O_BINARY);
+    result = waitForStartup(child.hProcess, marker, quiet ? NULL : logPath, timeout);
+    CloseHandle(child.hProcess);
+  }
+  DeleteFileA(marker);
+  return result;
+}
 
 
 // ----------------------------------------------------
@@ -636,7 +763,7 @@ int launch(char* argv[])
 // Returns the exit code of the process associated with the command if it
 // could be launched and -1 otherwise.
 //----------------------------------------------------
-int run(char* argv[])
+int run(char* argv[], BOOL waitUntilExit)
 {
   PROCESS_INFORMATION procInfo; // info on the new process
   BOOL createOk;
@@ -651,7 +778,16 @@ int run(char* argv[])
   {
     createOk = createChildProcess((char*)command, TRUE, &procInfo);
 
-    if(createOk)
+    if (createOk && waitUntilExit)
+    {
+      if (waitForProcess(&procInfo, INFINITE, &exitCode))
+      {
+        returnValue = (int)exitCode;
+      }
+      CloseHandle(procInfo.hThread);
+      CloseHandle(procInfo.hProcess);
+    }
+    else if (createOk)
     {
       GetExitCodeProcess(procInfo.hProcess, &exitCode);
       while (exitCode == STILL_ACTIVE)
@@ -702,7 +838,8 @@ int main(int argc, char* argv[])
 
   subcommand = argv[1];
 
-  if ((strcmp(subcommand, "start") == 0) || (strcmp(subcommand, "stop") == 0))
+  if (strcmp(subcommand, "start") == 0 || strcmp(subcommand, "stop") == 0
+      || strcmp(subcommand, "start-and-wait") == 0)
   {
     // Work on the canonical form of the instance directory so that the
     // file names derived from it (such as the pid file) are unambiguous.
@@ -721,6 +858,10 @@ int main(int argc, char* argv[])
       {
         returnCode = start(instanceDir, argv);
       }
+      else if (strcmp(subcommand, "start-and-wait") == 0)
+      {
+        returnCode = startAndWait(instanceDir, argv);
+      }
       else
       {
         returnCode = stop(instanceDir);
@@ -733,10 +874,10 @@ int main(int argc, char* argv[])
     argv += 2;
     returnCode = launch(argv);
   }
-  else if (strcmp(subcommand, "run") == 0)
+  else if (strcmp(subcommand, "run") == 0 || strcmp(subcommand, "run-and-wait") == 0)
   {
     argv += 2;
-    returnCode = run(argv);
+    returnCode = run(argv, strcmp(subcommand, "run-and-wait") == 0);
   }
   else
   {

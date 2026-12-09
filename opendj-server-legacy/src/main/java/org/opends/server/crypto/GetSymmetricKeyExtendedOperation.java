@@ -13,14 +13,12 @@
  *
  * Copyright 2008-2009 Sun Microsystems, Inc.
  * Portions Copyright 2013-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.crypto;
 
-import static org.opends.messages.ExtensionMessages.*;
-
 import java.io.IOException;
 
-import org.forgerock.i18n.LocalizableMessage;
 import org.forgerock.i18n.slf4j.LocalizedLogger;
 import org.forgerock.opendj.config.server.ConfigException;
 import org.forgerock.opendj.io.ASN1;
@@ -28,17 +26,15 @@ import org.forgerock.opendj.io.ASN1Reader;
 import org.forgerock.opendj.io.ASN1Writer;
 import org.forgerock.opendj.ldap.ByteString;
 import org.forgerock.opendj.ldap.ByteStringBuilder;
-import org.forgerock.opendj.ldap.DecodeException;
 import org.forgerock.opendj.ldap.ResultCode;
 import org.forgerock.opendj.server.config.server.
 GetSymmetricKeyExtendedOperationHandlerCfg;
+import org.opends.server.api.ConnectionHandler;
 import org.opends.server.api.ExtendedOperationHandler;
 import org.opends.server.core.DirectoryServer;
 import org.opends.server.core.ExtendedOperation;
-import org.opends.server.types.CryptoManagerException;
 import org.opends.server.types.InitializationException;
 import org.opends.server.util.ServerConstants;
-import org.opends.server.util.StaticUtils;
 
 /**
  * This class implements the get symmetric key extended operation, an OpenDS
@@ -88,20 +84,11 @@ public class GetSymmetricKeyExtendedOperation
   @Override
   public void processExtendedOperation(ExtendedOperation operation)
   {
-    // Initialize the variables associated with components that may be included
-    // in the request.
-    String requestSymmetricKey = null;
-    String instanceKeyID       = null;
-
-
-
-    // Parse the encoded request, if there is one.
+    operation.setResultCode(ResultCode.UNWILLING_TO_PERFORM);
+    final ConnectionHandler<?> handler = operation.getClientConnection().getConnectionHandler();
     ByteString requestValue = operation.getRequestValue();
-    if (requestValue == null)
+    if (handler == null || !handler.isAdminConnectionHandler() || requestValue == null)
     {
-      // The request must always have a value.
-      LocalizableMessage message = ERR_GET_SYMMETRIC_KEY_NO_VALUE.get();
-      operation.appendErrorMessage(message);
       return;
     }
 
@@ -109,56 +96,26 @@ public class GetSymmetricKeyExtendedOperation
     {
       ASN1Reader reader = ASN1.getReader(requestValue);
       reader.readStartSequence();
-      if(reader.hasNextElement() &&
-          reader.peekType() == TYPE_SYMMETRIC_KEY_ELEMENT)
+      ByteString requestSymmetricKey = reader.readOctetString(TYPE_SYMMETRIC_KEY_ELEMENT);
+      String instanceKeyID = reader.readOctetStringAsString(TYPE_INSTANCE_KEY_ID_ELEMENT);
+      if (requestSymmetricKey.isEmpty() || instanceKeyID.isEmpty() || reader.hasNextElement())
       {
-        requestSymmetricKey = reader.readOctetStringAsString();
-      }
-      if(reader.hasNextElement() &&
-          reader.peekType() == TYPE_INSTANCE_KEY_ID_ELEMENT)
-      {
-        instanceKeyID = reader.readOctetStringAsString();
+        return;
       }
       reader.readEndSequence();
-    }
-    catch (DecodeException e)
-    {
-      logger.traceException(e);
-      operation.appendErrorMessage(ERR_GET_SYMMETRIC_KEY_ASN1_DECODE_EXCEPTION.get(e.getMessage()));
-      return;
+
+      String responseSymmetricKey = DirectoryServer.getCryptoManager()
+          .reencodeSymmetricKeyAttribute(requestSymmetricKey, instanceKeyID);
+      if (responseSymmetricKey != null)
+      {
+        operation.setResponseOID(ServerConstants.OID_GET_SYMMETRIC_KEY_EXTENDED_OP);
+        operation.setResponseValue(ByteString.valueOfUtf8(responseSymmetricKey));
+        operation.setResultCode(ResultCode.SUCCESS);
+      }
     }
     catch (Exception e)
     {
       logger.traceException(e);
-
-      operation.setResultCode(ResultCode.PROTOCOL_ERROR);
-
-      LocalizableMessage message = ERR_GET_SYMMETRIC_KEY_DECODE_EXCEPTION.get(
-           StaticUtils.getExceptionMessage(e));
-      operation.appendErrorMessage(message);
-      return;
-    }
-
-    CryptoManagerImpl cm = DirectoryServer.getCryptoManager();
-    try
-    {
-      String responseSymmetricKey = cm.reencodeSymmetricKeyAttribute(
-           requestSymmetricKey, instanceKeyID);
-
-      operation.setResponseOID(
-           ServerConstants.OID_GET_SYMMETRIC_KEY_EXTENDED_OP);
-      operation.setResponseValue(ByteString.valueOfUtf8(responseSymmetricKey));
-      operation.setResultCode(ResultCode.SUCCESS);
-    }
-    catch (CryptoManagerException e)
-    {
-      operation.setResultCode(DirectoryServer.getCoreConfigManager().getServerErrorResultCode());
-      operation.appendErrorMessage(e.getMessageObject());
-    }
-    catch (Exception e)
-    {
-      operation.setResultCode(DirectoryServer.getCoreConfigManager().getServerErrorResultCode());
-      operation.appendErrorMessage(StaticUtils.getExceptionMessage(e));
     }
   }
 

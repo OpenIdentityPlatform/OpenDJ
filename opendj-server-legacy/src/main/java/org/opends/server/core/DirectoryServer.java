@@ -40,6 +40,7 @@ import java.lang.management.ManagementFactory;
 import java.net.InetAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.text.DecimalFormat;
 import java.util.Arrays;
 import java.util.Collection;
@@ -123,6 +124,7 @@ import org.opends.server.config.ConfigurationHandler;
 import org.opends.server.config.JMXMBean;
 import org.opends.server.controls.PasswordPolicyErrorType;
 import org.opends.server.controls.PasswordPolicyResponseControl;
+import org.opends.server.core.LockFileManager.ServerLockResult;
 import org.opends.server.crypto.CryptoManagerImpl;
 import org.opends.server.crypto.CryptoManagerSync;
 import org.opends.server.discovery.ServiceDiscoveryMechanismConfigManager;
@@ -237,6 +239,8 @@ public final class DirectoryServer
   private static final int START_AS_DETACH_QUIET = 103;
   /** The server must be started as non-detached process and should not produce any output. */
   private static final int START_AS_NON_DETACH_QUIET = 104;
+  /** An offline tool is initializing cryptographic services. Retry after it finishes. */
+  public static final int OFFLINE_CRYPTO_IN_PROGRESS = 105;
 
   /** Temporary context object, to provide instance methods instead of static methods. */
   private final DirectoryServerContext serverContext;
@@ -615,6 +619,7 @@ public final class DirectoryServer
     private final EnumSet<SubSystem> subSystemsToInitialize = EnumSet.noneOf(SubSystem.class);
     private PrintStream loggingOut;
     private PrintStream errConfiguringLogging;
+    private String offlineCryptoLock;
 
     /**
      * Initialize the client side of DirectoryServer and the Core Configuration.
@@ -695,6 +700,26 @@ public final class DirectoryServer
      *           if one of the initialization steps fails
      */
     public void initialize() throws InitializationException
+    {
+      try
+      {
+        initializeSubsystems();
+      }
+      finally
+      {
+        if (offlineCryptoLock != null)
+        {
+          final StringBuilder failureReason = new StringBuilder();
+          if (!LockFileManager.releaseLock(offlineCryptoLock, failureReason))
+          {
+            logger.debug(LocalizableMessage.raw("Could not release the offline crypto lock: %s", failureReason));
+          }
+          offlineCryptoLock = null;
+        }
+      }
+    }
+
+    private void initializeSubsystems() throws InitializationException
     {
       for (SubSystem subSystem : subSystemsToInitialize)
       {
@@ -784,6 +809,13 @@ public final class DirectoryServer
     {
       try
       {
+        // Acquire the same lock as start-ds before loading the ADS LDIF snapshot.
+        // Tools that cannot acquire it can still use imported keys for this invocation.
+        final String lockFile = LockFileManager.getServerLockFileName();
+        if (LockFileManager.acquireOfflineCryptoLock(lockFile, new StringBuilder()))
+        {
+          offlineCryptoLock = lockFile;
+        }
         directoryServer.initializeCryptoManager();
       }
       catch (Exception e)
@@ -796,8 +828,20 @@ public final class DirectoryServer
     {
       checkSubsystemIsInitialized(SubSystem.INIT_CRYPTO);
       checkSubsystemIsInitialized(SubSystem.ADMIN_USERS);
-      new CryptoManagerSync();
-      CryptoManagerSync.publishInstanceKeyEntryInADS(false);
+      try
+      {
+        // Offline tools can import keys from a remote ADS donor during synchronization.
+        directoryServer.initializeTrustManagerProviders();
+      }
+      catch (ConfigException e)
+      {
+        throw new InitializationException(e.getMessageObject());
+      }
+      CryptoManagerSync.initializeOffline(offlineCryptoLock != null);
+      if (offlineCryptoLock != null)
+      {
+        CryptoManagerSync.publishInstanceKeyEntryInADS(false);
+      }
     }
 
     private void setupAdminBackends() throws InitializationException
@@ -1386,10 +1430,10 @@ public final class DirectoryServer
         try
         {
           StringBuilder failureReason = new StringBuilder();
-          if (! LockFileManager.acquireExclusiveLock(lockFile, failureReason))
+          ServerLockResult result = LockFileManager.acquireServerLock(lockFile, failureReason);
+          if (result != ServerLockResult.ACQUIRED)
           {
-            LocalizableMessage message = ERR_CANNOT_ACQUIRE_EXCLUSIVE_SERVER_LOCK.get(
-                lockFile, failureReason);
+            LocalizableMessage message = serverLockFailureMessage(result, lockFile, failureReason);
             throw new InitializationException(message);
           }
 
@@ -1473,8 +1517,7 @@ public final class DirectoryServer
       keyManagerProviderConfigManager = new KeyManagerProviderConfigManager(serverContext);
       keyManagerProviderConfigManager.initializeKeyManagerProviders();
 
-      trustManagerProviderConfigManager = new TrustManagerProviderConfigManager(serverContext);
-      trustManagerProviderConfigManager.initializeTrustManagerProviders();
+      initializeTrustManagerProviders();
 
       certificateMapperConfigManager = new CertificateMapperConfigManager(serverContext);
       certificateMapperConfigManager.initializeCertificateMappers();
@@ -1499,7 +1542,7 @@ public final class DirectoryServer
       // Synchronization of ADS with the crypto manager.
       // Need access to ADS keys before confidential backends and synchronization start to be able to
       // decode encrypted data in the backend by reading them from the trust store.
-      new CryptoManagerSync();
+      final CryptoManagerSync cryptoManagerSync = new CryptoManagerSync();
 
       // Proxy needs discovery services to be already initialized.
       serviceDiscoveryMechanismConfigManager = new ServiceDiscoveryMechanismConfigManager(serverContext);
@@ -1530,6 +1573,7 @@ public final class DirectoryServer
         synchronizationProviderConfigManager = new SynchronizationProviderConfigManager(serverContext);
         synchronizationProviderConfigManager.initializeSynchronizationProviders();
       }
+      cryptoManagerSync.startPublishingKeyWrappings();
 
       workQueue = new WorkQueueConfigManager(serverContext).initializeWorkQueue();
 
@@ -1660,6 +1704,12 @@ public final class DirectoryServer
   public static AuthenticatedUsers getAuthenticatedUsers()
   {
     return directoryServer.authenticatedUsers;
+  }
+
+  private void initializeTrustManagerProviders() throws ConfigException, InitializationException
+  {
+    trustManagerProviderConfigManager = new TrustManagerProviderConfigManager(serverContext);
+    trustManagerProviderConfigManager.initializeTrustManagerProviders();
   }
 
   private void initializeCryptoManager()
@@ -4898,7 +4948,7 @@ public final class DirectoryServer
       quietMode = quietArgument();
       argParser.addArgument(quietMode);
 
-      // The Unix launcher uses the validated timeout to wait for detached startup.
+      // The launchers use the validated timeout to wait for detached or service startup.
       timeout =
               IntegerArgument.builder("timeout")
                       .shortIdentifier('t')
@@ -4940,6 +4990,8 @@ public final class DirectoryServer
       // - We're trying to start the server, but it's already running.  The
       //   attempt to start the server should fail, and the server process will
       //   exit with a result code of 98.
+      // - An offline tool is initializing cryptographic services. The script
+      //   should report exit code 105 so the caller can retry after it finishes.
       // - We're trying to start the server and it's not already running.  We
       //   won't start it in this invocation, but the script used to get to this
       //   point should go ahead and overwrite the PID file and retry the
@@ -4982,7 +5034,8 @@ public final class DirectoryServer
       {
         int startability = checkStartability(argParser);
         if (startupTimeoutFile.isPresent()
-            && (startability == START_AS_DETACH || startability == START_AS_DETACH_QUIET))
+            && (startability == START_AS_DETACH || startability == START_AS_DETACH_QUIET
+                || startability == START_AS_WINDOWS_SERVICE || startability == START_AS_DETACH_CALLED_FROM_WINDOWS_SERVICE))
         {
           // Keep the launcher metadata separate from the normal command output.
           try
@@ -5023,10 +5076,11 @@ public final class DirectoryServer
     try
     {
       StringBuilder failureReason = new StringBuilder();
-      if (! LockFileManager.acquireExclusiveLock(lockFile, failureReason))
+      ServerLockResult result = LockFileManager.acquireServerLock(lockFile, failureReason);
+      if (result != ServerLockResult.ACQUIRED)
       {
-        System.err.println(ERR_CANNOT_ACQUIRE_EXCLUSIVE_SERVER_LOCK.get(lockFile, failureReason));
-        System.exit(1);
+        System.err.println(serverLockFailureMessage(result, lockFile, failureReason));
+        System.exit(result == ServerLockResult.OFFLINE_CRYPTO_BUSY ? OFFLINE_CRYPTO_IN_PROGRESS : CHECK_ERROR);
       }
     }
     catch (Exception e)
@@ -5056,6 +5110,11 @@ public final class DirectoryServer
           + stackTraceToSingleLineString(e));
     }
 
+    // The native launcher owns this attempt's marker. Publish the shared PID file only
+    // while holding the server lock so a rejected launch cannot overwrite the running PID.
+    final String startupMarkerPath = OperatingSystem.isWindows() ? System.getenv("OPENDJ_WINDOWS_START_MARKER") : null;
+    final Path windowsStartupMarker = startupMarkerPath == null ? null : Path.of(startupMarkerPath);
+
     // Configure the JVM to delete the PID file on exit, if it exists.
     boolean pidFileMarkedForDeletion      = false;
     boolean startingFileMarkedForDeletion = false;
@@ -5078,6 +5137,10 @@ public final class DirectoryServer
       }
 
       File pidFile = new File(pidFilePath);
+      if (windowsStartupMarker != null)
+      {
+        Files.writeString(pidFile.toPath(), ProcessHandle.current().pid() + "\n");
+      }
       if (pidFile.exists())
       {
         pidFile.deleteOnExit();
@@ -5090,7 +5153,11 @@ public final class DirectoryServer
         startingFile.deleteOnExit();
         startingFileMarkedForDeletion = true;
       }
-    } catch (Exception e) {}
+    }
+    catch (Exception e)
+    {
+      logger.traceException(e);
+    }
 
     // Redirect standard output and standard error to the server.out file.  If
     // the server hasn't detached from the terminal, then also continue writing
@@ -5113,7 +5180,7 @@ public final class DirectoryServer
         if (logDir.exists())
         {
           FileOutputStream fos =
-               new FileOutputStream(new File(logDir, "server.out"), true);
+               new FileOutputStream(new File(logDir, "server.out"), windowsStartupMarker == null);
           serverOutStream = new PrintStream(fos);
 
           if (noDetach.isPresent() && !quietMode.isPresent())
@@ -5125,6 +5192,19 @@ public final class DirectoryServer
 
           System.setOut(serverOutStream);
           System.setErr(serverOutStream);
+
+          if (windowsStartupMarker != null)
+          {
+            // Signal that server.out now belongs to this attempt. The launcher may have timed out.
+            try
+            {
+              Files.writeString(windowsStartupMarker, "1", StandardOpenOption.WRITE);
+            }
+            catch (IOException e)
+            {
+              logger.traceException(e);
+            }
+          }
 
           if (! pidFileMarkedForDeletion)
           {
@@ -5200,12 +5280,24 @@ public final class DirectoryServer
       logger.traceException(e);
       LocalizableMessage message = ERR_DSCORE_CANNOT_START.get(stackTraceToSingleLineString(e));
       shutDown(theDirectoryServer.getClass().getName(), message);
+      return;
     }
 
     ErrorLogger.getInstance().removeLogPublisher(startupErrorLogPublisher);
     if (startupDebugLogPublisher != null)
     {
       DebugLogger.getInstance().removeLogPublisher(startupDebugLogPublisher);
+    }
+    if (windowsStartupMarker != null)
+    {
+      try
+      {
+        Files.deleteIfExists(windowsStartupMarker);
+      }
+      catch (IOException e)
+      {
+        System.err.println("Unable to signal Windows startup completion: " + e.getMessage());
+      }
     }
   }
 
@@ -5293,8 +5385,6 @@ public final class DirectoryServer
    */
   private static int checkStartability(ArgumentParser argParser)
   {
-    boolean isServerRunning;
-
     BooleanArgument noDetach =
       (BooleanArgument)argParser.getArgumentForLongID("nodetach");
     BooleanArgument quietMode =
@@ -5305,39 +5395,24 @@ public final class DirectoryServer
     boolean noDetachPresent = noDetach.isPresent();
     boolean windowsNetStartPresent = windowsNetStart.isPresent();
 
-    // We're trying to start the server, so see if it's already running by
-    // trying to grab an exclusive lock on the server lock file.  If it
-    // succeeds, then the server isn't running and we can try to start.
-    // Otherwise, the server is running and this attempt should fail.
     String lockFile = LockFileManager.getServerLockFileName();
-    try
+    StringBuilder failureReason = new StringBuilder();
+    ServerLockResult result = LockFileManager.getServerLockState(lockFile, failureReason);
+    if (result != ServerLockResult.AVAILABLE)
     {
-      StringBuilder failureReason = new StringBuilder();
-      if (LockFileManager.acquireExclusiveLock(lockFile, failureReason))
+      System.err.println(serverLockFailureMessage(result, lockFile, failureReason));
+      if (result == ServerLockResult.OFFLINE_CRYPTO_BUSY)
       {
-        // The server isn't running, so it can be started.
-        LockFileManager.releaseLock(lockFile, failureReason);
-        isServerRunning = false;
+        return OFFLINE_CRYPTO_IN_PROGRESS;
       }
-      else
+      if (result == ServerLockResult.LOCK_ERROR)
       {
-        // The server's already running.
-        System.err.println(ERR_CANNOT_ACQUIRE_EXCLUSIVE_SERVER_LOCK.get(lockFile, failureReason));
-        isServerRunning = true;
+        return CHECK_ERROR;
       }
-    }
-    catch (Exception e)
-    {
-      // We'll treat this as if the server is running because we won't
-      // be able to start it anyway.
-      LocalizableMessage message = ERR_CANNOT_ACQUIRE_EXCLUSIVE_SERVER_LOCK.get(lockFile,
-          getExceptionMessage(e));
-      System.err.println(message);
-      isServerRunning = true;
     }
 
     final boolean configuredAsWindowsService = isRunningAsWindowsService();
-    if (isServerRunning)
+    if (result == ServerLockResult.SERVER_BUSY)
     {
       if (configuredAsWindowsService && !windowsNetStartPresent)
       {
@@ -5387,6 +5462,14 @@ public final class DirectoryServer
     {
       return START_AS_DETACH;
     }
+  }
+
+  private static LocalizableMessage serverLockFailureMessage(ServerLockResult result, String lockFile,
+      StringBuilder failureReason)
+  {
+    return result == ServerLockResult.OFFLINE_CRYPTO_BUSY
+        ? ERR_DSCORE_OFFLINE_CRYPTO_IN_PROGRESS.get()
+        : ERR_CANNOT_ACQUIRE_EXCLUSIVE_SERVER_LOCK.get(lockFile, failureReason);
   }
 
   /**

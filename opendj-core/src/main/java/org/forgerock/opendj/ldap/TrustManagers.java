@@ -71,9 +71,13 @@ public final class TrustManagers {
 
         private final String hostName;
 
-        private CheckHostName(final X509TrustManager trustManager, final String hostName) {
+        private final boolean preferSubjectAlternativeNames;
+
+        private CheckHostName(final X509TrustManager trustManager, final String hostName,
+                final boolean preferSubjectAlternativeNames) {
             this.trustManager = trustManager;
             this.hostName = hostName;
+            this.preferSubjectAlternativeNames = preferSubjectAlternativeNames;
         }
 
         @Override
@@ -119,11 +123,13 @@ public final class TrustManagers {
 
                 final InetAddress hostAddress = toIpAddress(hostName);
                 if (hostAddress != null) {
-                    if (verifyIpAddresses(hostAddress, ipAddresses, principal, sanIsCritical)) {
+                    if (verifyIpAddresses(hostAddress, ipAddresses, principal,
+                            sanIsCritical || preferSubjectAlternativeNames)) {
                         return;
                     }
                 } else {
-                    if (verifyDnsNamePatterns(hostName, dnsNamePatterns, principal, sanIsCritical)) {
+                    if (verifyDnsNamePatterns(hostName, dnsNamePatterns, principal,
+                            sanIsCritical || (preferSubjectAlternativeNames && !dnsNamePatterns.isEmpty()))) {
                         return;
                     }
                 }
@@ -217,12 +223,12 @@ public final class TrustManagers {
          * @param hostAddress  IP address from the user
          * @param ipAddresses  List of IP addresses from the certificate (may be empty)
          * @param principal  Subject name from the certificate
-         * @param failureIsCritical  Should a verification failure throw a {@link CertificateException}
+         * @param failOnMismatch  Should a verification failure throw a {@link CertificateException}
          * @return {@code true} if the address is verified, {@code false} if the address was not verified.
-         * @throws CertificateException  if verification fails and {@code failureIsCritical} is {@code true}.
+         * @throws CertificateException  if verification fails and {@code failOnMismatch} is {@code true}.
          */
         private boolean verifyIpAddresses(InetAddress hostAddress, List<String> ipAddresses, X500Principal principal,
-                                          boolean failureIsCritical) throws CertificateException {
+                                          boolean failOnMismatch) throws CertificateException {
             if (!ipAddresses.isEmpty()) {
                 for (String address : ipAddresses) {
                     try {
@@ -233,16 +239,7 @@ public final class TrustManagers {
                         // do nothing
                     }
                 }
-                if (failureIsCritical) {
-                    // RFC 5280 mentions:
-                            /* If the subject field
-                             * contains an empty sequence, then the issuing CA MUST include a
-                             * subjectAltName extension that is marked as critical.  When including
-                             * the subjectAltName extension in a certificate that has a non-empty
-                             * subject distinguished name, conforming CAs SHOULD mark the
-                             * subjectAltName extension as non-critical.
-                             */
-                    // Since SAN is critical, the subject is empty, so we cannot perform the next check anyway
+                if (failOnMismatch) {
                     throw new CertificateException(ERR_CERT_NO_MATCH_IP.get(principal, hostName).toString());
                 }
             }
@@ -255,18 +252,18 @@ public final class TrustManagers {
          * @param hostName  Host name from the user
          * @param dnsNamePatterns  List of DNS name patterns from the certificate (may be empty)
          * @param principal  Subject name from the certificate
-         * @param failureIsCritical  Should a verification failure throw a {@link CertificateException}
+         * @param failOnMismatch  Should a verification failure throw a {@link CertificateException}
          * @return {@code true} if the address is verified, {@code false} if the address was not verified.
-         * @throws CertificateException  If verification fails and {@code failureIsCritical} is {@code true}
+         * @throws CertificateException  If verification fails and {@code failOnMismatch} is {@code true}
          */
         private boolean verifyDnsNamePatterns(String hostName, List<String> dnsNamePatterns, X500Principal principal,
-                              boolean failureIsCritical) throws CertificateException {
+                              boolean failOnMismatch) throws CertificateException {
             for (String namePattern : dnsNamePatterns) {
                 if (hostNameMatchesPattern(hostName, namePattern)) {
                     return true;
                 }
             }
-            if (failureIsCritical) {
+            if (failOnMismatch) {
                 throw new CertificateException(ERR_CERT_NO_MATCH_DNS.get(principal, hostName).toString());
             }
             return false;
@@ -445,7 +442,23 @@ public final class TrustManagers {
     public static X509TrustManager checkHostName(final String hostName,
             final X509TrustManager trustManager) {
         Reject.ifNull(trustManager, hostName);
-        return new CheckHostName(trustManager, hostName);
+        return new CheckHostName(trustManager, hostName, false);
+    }
+
+    /**
+     * Checks the peer hostname or IP address after wrapping a trust manager.
+     * A subject alternative name of the applicable type takes precedence over
+     * the subject Common Name. Certificates without a name of that type retain
+     * the same compatibility behavior as {@link #checkHostName(String, X509TrustManager)}.
+     *
+     * @param hostName The expected hostname or IP address.
+     * @param trustManager The trust manager to wrap.
+     * @return The wrapped trust manager.
+     */
+    public static X509TrustManager checkHostNameWithSanPrecedence(final String hostName,
+            final X509TrustManager trustManager) {
+        Reject.ifNull(trustManager, hostName);
+        return new CheckHostName(trustManager, hostName, true);
     }
 
     /**

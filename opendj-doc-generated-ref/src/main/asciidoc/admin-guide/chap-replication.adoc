@@ -12,7 +12,7 @@
   information: "Portions copyright [year] [name of copyright owner]".
  
   Copyright 2017 ForgeRock AS.
-  Portions Copyright 2024-2026 3A Systems LLC.
+  Portions Copyright 2024-2026 3A Systems, LLC.
 ////
 
 :figure-caption!:
@@ -231,6 +231,8 @@ The `dsreplication` examples show standard output. Diagnostic messages go to sta
 
 [#enable-repl]
 ==== Enabling Replication
+
+Before enabling replication for a server that needs existing symmetric keys, configure the recipient to trust its donors' administration certificates and check that the host names registered in ADS match those certificates. The default provider for key exchange reads `config/admin-truststore`. Replication enablement enrolls replication certificates in `ads-truststore`. See xref:chap-change-certs.adoc#trust-key-exchange-donors["Trust Certificates for Symmetric Key Exchange"].
 
 You can start the replication process by using the `dsreplication enable` command:
 

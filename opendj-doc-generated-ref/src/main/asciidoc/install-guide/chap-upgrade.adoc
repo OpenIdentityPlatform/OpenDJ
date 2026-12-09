@@ -359,6 +359,8 @@ Do not upgrade all replicated servers at once in parallel, as this removes all r
 ======
 When the topology still has servers before 5.2.0, do not add or rename entries whose DN holds an empty attribute value, such as `dc=,dc=example,dc=com` or `cn=x+sn=,dc=example,dc=com`, until every server runs 5.2.0 or later. A server before 5.2.0 cannot read the DN of such a change: it closes its replication connection when it receives the change, receives the same change again when it reconnects, and so stops replicating altogether. Such an entry cannot be imported into a server before 5.2.0 either.
 ======
+Before the first upgrade, configure each replica's administration trust manager to trust the administration certificates of its eligible key donors. Verify that the host names recorded in ADS match the donor certificates. See xref:../admin-guide/chap-change-certs.adoc#trust-key-exchange-donors["Trust Certificates for Symmetric Key Exchange"] in the __Administration Guide__.
+
 For each server in the replication topology, follow these steps:
 
 . Direct client application traffic away from the server to upgrade.

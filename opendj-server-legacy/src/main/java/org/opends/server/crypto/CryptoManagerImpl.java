@@ -22,11 +22,13 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.io.PrintStream;
+import java.net.ConnectException;
+import java.net.InetAddress;
 import java.security.GeneralSecurityException;
 import java.security.InvalidAlgorithmParameterException;
 import java.security.InvalidKeyException;
 import java.security.KeyPair;
+import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.PrivateKey;
@@ -35,10 +37,12 @@ import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.text.ParseException;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -47,9 +51,10 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import java.util.zip.DataFormatException;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
@@ -66,8 +71,13 @@ import javax.crypto.spec.SecretKeySpec;
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
+
+import com.forgerock.opendj.cli.ConnectionFactoryProvider;
 
 import org.forgerock.i18n.LocalizableMessage;
+import org.forgerock.i18n.LocalizedIllegalArgumentException;
 import org.forgerock.i18n.slf4j.LocalizedLogger;
 import org.forgerock.opendj.config.PropertyDefinition;
 import org.forgerock.opendj.config.server.ConfigChangeResult;
@@ -75,44 +85,42 @@ import org.forgerock.opendj.config.server.ConfigException;
 import org.forgerock.opendj.config.server.ConfigurationChangeListener;
 import org.forgerock.opendj.ldap.Base64;
 import org.forgerock.opendj.ldap.ByteString;
+import org.forgerock.opendj.ldap.Connection;
 import org.forgerock.opendj.ldap.DN;
+import org.forgerock.opendj.ldap.LDAPConnectionFactory;
+import org.forgerock.opendj.ldap.LdapException;
 import org.forgerock.opendj.ldap.ModificationType;
 import org.forgerock.opendj.ldap.RDN;
 import org.forgerock.opendj.ldap.ResultCode;
 import org.forgerock.opendj.ldap.SearchScope;
+import org.forgerock.opendj.ldap.SSLContextBuilder;
+import org.forgerock.opendj.ldap.TrustManagers;
 import org.forgerock.opendj.ldap.schema.AttributeType;
 import org.forgerock.opendj.ldap.schema.CoreSchema;
 import org.forgerock.opendj.ldap.schema.ObjectClass;
 import org.forgerock.opendj.ldap.schema.Schema;
 import org.forgerock.opendj.server.config.meta.CryptoManagerCfgDefn;
 import org.forgerock.opendj.server.config.server.CryptoManagerCfg;
+import org.forgerock.util.Options;
 import org.forgerock.util.Reject;
 import org.opends.admin.ads.ADSContext;
 import org.opends.server.api.LocalBackend;
+import org.opends.server.api.TrustManagerProvider;
 import org.opends.server.backends.TrustStoreBackend;
 import org.opends.server.core.AddOperation;
 import org.opends.server.core.DirectoryServer;
 import org.opends.server.core.ModifyOperation;
 import org.opends.server.core.ServerContext;
+import org.opends.server.extensions.BlindTrustManagerProvider;
 import org.opends.server.protocols.internal.InternalClientConnection;
 import org.opends.server.protocols.internal.InternalSearchOperation;
 import org.opends.server.protocols.internal.SearchRequest;
-import org.opends.server.protocols.ldap.ExtendedRequestProtocolOp;
-import org.opends.server.protocols.ldap.ExtendedResponseProtocolOp;
-import org.opends.server.protocols.ldap.LDAPMessage;
-import org.opends.server.protocols.ldap.LDAPResultCode;
 import org.opends.server.replication.common.ServerStatus;
 import org.opends.server.replication.plugin.LDAPReplicationDomain;
 import org.opends.server.replication.plugin.MultimasterReplication;
-import org.opends.server.tools.LDAPConnection;
-import org.opends.server.tools.LDAPConnectionOptions;
-import org.opends.server.tools.LDAPReader;
-import org.opends.server.tools.LDAPWriter;
-import org.opends.server.tools.SSLConnectionFactory;
 import org.opends.server.types.Attribute;
 import org.opends.server.types.AttributeBuilder;
 import org.opends.server.types.Attributes;
-import org.opends.server.types.Control;
 import org.opends.server.types.CryptoManager;
 import org.opends.server.types.CryptoManagerException;
 import org.opends.server.types.DirectoryException;
@@ -120,11 +128,14 @@ import org.opends.server.types.Entry;
 import org.opends.server.types.IdentifiedException;
 import org.opends.server.types.InitializationException;
 import org.opends.server.types.Modification;
+import org.opends.server.types.SearchFilter;
 import org.opends.server.types.SearchResultEntry;
 import org.opends.server.util.SelectableCertificateKeyManager;
-import org.opends.server.util.ServerConstants;
 import org.opends.server.util.StaticUtils;
 
+import static org.forgerock.opendj.ldap.LDAPConnectionFactory.SSL_CONTEXT;
+import static org.forgerock.opendj.ldap.LDAPConnectionFactory.SSL_ENABLED_PROTOCOLS;
+import static org.forgerock.opendj.ldap.LDAPConnectionFactory.SSL_PEER_HOST;
 import static org.opends.messages.CoreMessages.*;
 import static org.opends.messages.ReplicationMessages.ERR_REPLICATION_COULD_NOT_CONNECT;
 import static org.opends.server.config.ConfigConstants.*;
@@ -156,6 +167,10 @@ import static org.opends.server.util.StaticUtils.*;
  */
 public class CryptoManagerImpl implements ConfigurationChangeListener<CryptoManagerCfg>, CryptoManager
 {
+  private static final Pattern RSA_OAEP = Pattern.compile(
+      "RSA/(?:ECB|NONE)/(?:OAEPPADDING|OAEPWITH(?:SHA-?(?:1|224|256|384|512)|SHA3-(?:224|256|384|512))ANDMGF1PADDING)",
+      Pattern.CASE_INSENSITIVE);
+
   private static final LocalizedLogger logger = LocalizedLogger.getLoggerForThisClass();
 
   /** Various schema element references. */
@@ -214,6 +229,10 @@ public class CryptoManagerImpl implements ConfigurationChangeListener<CryptoMana
 
   /** The preferred key wrapping transformation. */
   private String preferredKeyWrappingTransformation;
+  private volatile boolean allowLegacyKeyUnwrapping;
+  private volatile boolean publishKeyWrappings;
+  private volatile boolean persistOfflineKeyWrappings;
+  private final ConcurrentMap<DN, String> pendingKeyWrappings = new ConcurrentHashMap<>();
 
 
   // TODO: Move the following configuration to backup or backend configuration.
@@ -402,6 +421,11 @@ public class CryptoManagerImpl implements ConfigurationChangeListener<CryptoMana
       else if (!isKeyWrappingTransformationSupported(requestedKeyWrappingTransformation, unacceptableReasons)) {
         isAcceptable = false;
       }
+      else if (!isApprovedKeyWrapping(requestedKeyWrappingTransformation)) {
+        unacceptableReasons.add(ERR_CRYPTOMGR_KEY_WRAPPING_TRANSFORMATION_DISALLOWED.get(
+            requestedKeyWrappingTransformation));
+        isAcceptable = false;
+      }
       else {
         try {
           /* Note that the TrustStoreBackend not available at initial,
@@ -520,6 +544,7 @@ public class CryptoManagerImpl implements ConfigurationChangeListener<CryptoMana
     preferredCipherTransformation = cfg.getCipherTransformation();
     preferredCipherTransformationKeyLengthBits = cfg.getCipherKeyLength();
     preferredKeyWrappingTransformation = cfg.getKeyWrappingTransformation();
+    allowLegacyKeyUnwrapping = cfg.isAllowLegacyKeyUnwrapping();
   }
 
   /**
@@ -1009,6 +1034,12 @@ public class CryptoManagerImpl implements ConfigurationChangeListener<CryptoMana
   SecretKey decodeSymmetricKeyAttribute(
           final String symmetricKeyAttribute)
           throws CryptoManagerException {
+    return decodeSymmetricKeyAttribute(symmetricKeyAttribute, 0);
+  }
+
+  private SecretKey decodeSymmetricKeyAttribute(String symmetricKeyAttribute, int keyLengthBits)
+      throws CryptoManagerException
+  {
     // Initial decomposition.
     String[] elements = symmetricKeyAttribute.split(":", 0);
     if (4 != elements.length) {
@@ -1050,6 +1081,11 @@ public class CryptoManagerImpl implements ConfigurationChangeListener<CryptoMana
       return null;
     }
 
+    if (!allowLegacyKeyUnwrapping && !isApprovedKeyWrapping(wrappingTransformationElement)) {
+      throw new CryptoManagerException(
+          ERR_CRYPTOMGR_KEY_WRAPPING_TRANSFORMATION_DISALLOWED.get(wrappingTransformationElement));
+    }
+
     // Retrieve instance-key-pair private key part.
     PrivateKey privateKey;
     try {
@@ -1088,6 +1124,9 @@ public class CryptoManagerImpl implements ConfigurationChangeListener<CryptoMana
         unwrapper.init(Cipher.UNWRAP_MODE, privateKey);
         secretKey = (SecretKey)unwrapper.unwrap(wrappedKeyCipherTextElement,
                 wrappedKeyAlgorithmElement, Cipher.SECRET_KEY);
+        if (keyLengthBits != 0 && isRawRsaWrapping(wrappingTransformationElement)) {
+          secretKey = recoverRawRsaKey(secretKey, keyLengthBits);
+        }
       }
     } catch(GeneralSecurityException ex) {
       logger.traceException(ex);
@@ -1100,38 +1139,105 @@ public class CryptoManagerImpl implements ConfigurationChangeListener<CryptoMana
   }
 
 
+  private static boolean isRawRsaWrapping(String transformation)
+  {
+    return "RSA/ECB/NoPadding".equalsIgnoreCase(transformation)
+        || "RSA/NONE/NoPadding".equalsIgnoreCase(transformation);
+  }
+
+  private static SecretKey recoverRawRsaKey(SecretKey key, int lengthBits) throws GeneralSecurityException
+  {
+    // The raw RSA block may be left-padded with zeros. ADS records the requested key size.
+    final String algorithm = key.getAlgorithm().toUpperCase(Locale.ROOT);
+    final int length;
+    switch (algorithm)
+    {
+      case "DES":
+        length = lengthBits == 56 || lengthBits == 64 ? 8 : 0;
+        break;
+      case "DESEDE":
+        // A 112-bit DESede key can have two different encoded lengths depending on the provider.
+        length = lengthBits == 168 || lengthBits == 192 ? 24 : 0;
+        break;
+      default:
+        final boolean fixedWidth = Set.of("AES", "BLOWFISH", "RC4", "ARCFOUR").contains(algorithm)
+            || algorithm.startsWith("HMAC");
+        length = fixedWidth && lengthBits > 0 && lengthBits % 8 == 0 ? lengthBits / 8 : 0;
+    }
+
+    final byte[] block = key.getEncoded();
+    if (length == 0 || block == null)
+    {
+      throw new GeneralSecurityException("Cannot determine the encoded length of a legacy raw RSA key");
+    }
+    final int padding = Math.max(0, block.length - length);
+    for (int i = 0; i < padding; i++)
+    {
+      if (block[i] != 0)
+      {
+        throw new GeneralSecurityException("Legacy raw RSA key exceeds the length recorded in ADS");
+      }
+    }
+    final int bytes = block.length - padding;
+    final byte[] recovered = new byte[length];
+    System.arraycopy(block, padding, recovered, length - bytes, bytes);
+    return new SecretKeySpec(recovered, key.getAlgorithm());
+  }
+
   /**
-   * Decodes the supplied symmetric key attribute value and re-encodes
-   * it with the public key referred to by the requested instance key
-   * identifier. The symmetric key attribute must be wrapped in this
-   * instance's instance-key-pair public key.
-   * @param symmetricKeyAttribute The symmetric key attribute value to
-   * unwrap and rewrap.
-   * @param requestedInstanceKeyID The key identifier of the public
-   * key to use in the re-wrapping.
-   * @return The symmetric key attribute value with the symmetric key
-   * re-wrapped in the requested public key.
-   * @throws CryptoManagerException If there is a problem decoding
-   * the supplied symmetric key attribute value, unwrapping the
-   * embedded secret key, or retrieving the requested public key.
+   * Rewraps a locally stored ADS key for a trusted instance.
+   * @param symmetricKeyAttribute The wrapped ADS value requested by the peer.
+   * @param requestedInstanceKeyID The ID of the recipient's instance key.
+   * @return The rewrapped key, or {@code null} if the recipient or key is ineligible.
+   * @throws CryptoManagerException If the ADS lookup or cryptographic operation fails.
    */
   String reencodeSymmetricKeyAttribute(
-          final String symmetricKeyAttribute,
+          final ByteString symmetricKeyAttribute,
           final String requestedInstanceKeyID)
           throws CryptoManagerException {
-    final SecretKey secretKey
-            = decodeSymmetricKeyAttribute(symmetricKeyAttribute);
-    final Map<String, byte[]> certMap = getTrustedCertificates();
-    if (certMap.get(requestedInstanceKeyID) == null) {
-      throw new CryptoManagerException(
-          ERR_CRYPTOMGR_REWRAP_SYMMETRIC_KEY_ATTRIBUTE_NO_WRAPPER.get(
-                  requestedInstanceKeyID));
+    final byte[] recipientCertificate = getTrustedCertificates().get(requestedInstanceKeyID);
+    if (recipientCertificate == null) {
+      return null;
     }
-    final byte[] wrappingKeyCert =
-            certMap.get(requestedInstanceKeyID);
-    return encodeSymmetricKeyAttribute(
-            preferredKeyWrappingTransformation,
-         requestedInstanceKeyID, wrappingKeyCert, secretKey);
+
+    final SecretKey secretKey = decodeStoredSymmetricKey(symmetricKeyAttribute);
+    return secretKey != null
+        ? encodeSymmetricKeyAttribute(requestedInstanceKeyID, recipientCertificate, secretKey)
+        : null;
+  }
+
+  private SecretKey decodeStoredSymmetricKey(ByteString requestedValue) throws CryptoManagerException
+  {
+    final AttributeType objectClass = CoreSchema.getObjectClassAttributeType();
+    final SearchFilter keyClasses = SearchFilter.createORFilter(List.of(
+        SearchFilter.createEqualityFilter(objectClass, ByteString.valueOfUtf8(OC_CRYPTO_CIPHER_KEY)),
+        SearchFilter.createEqualityFilter(objectClass, ByteString.valueOfUtf8(OC_CRYPTO_MAC_KEY))));
+    final SearchFilter filter = SearchFilter.createANDFilter(
+        List.of(keyClasses, SearchFilter.createEqualityFilter(attrSymmetricKey, requestedValue)));
+    final SearchRequest request = newSearchRequest(secretKeysDN, SearchScope.SUBORDINATES, filter)
+        .addAttribute(ATTR_CRYPTO_SYMMETRIC_KEY, ATTR_CRYPTO_KEY_LENGTH_BITS);
+    final InternalSearchOperation search = getRootConnection().processSearch(request);
+    if (search.getResultCode() != ResultCode.SUCCESS)
+    {
+      return null;
+    }
+
+    for (Entry entry : search.getSearchEntries())
+    {
+      for (Attribute attribute : entry.getAllAttributes(attrSymmetricKey, false))
+      {
+        for (ByteString storedValue : attribute)
+        {
+          // The LDAP equality rule ignores case. Only the exact stored value may reach the private key.
+          if (storedValue.equals(requestedValue))
+          {
+            return decodeSymmetricKeyAttribute(storedValue.toString(),
+                entry.parseAttribute(ATTR_CRYPTO_KEY_LENGTH_BITS).asInteger());
+          }
+        }
+      }
+    }
+    return null;
   }
 
 
@@ -1143,105 +1249,147 @@ public class CryptoManagerImpl implements ConfigurationChangeListener<CryptoMana
    * @param  symmetricKeys  The known symmetric key values for
    *                        a given secret key.
    *
-   * @return The symmetric key value for this server, or null if
-   *         none could be obtained.
+   * @param  keyLengthBits The key length recorded in ADS.
+   * @return The validated response for this server, or null if none could be obtained.
+   * @throws CryptoManagerException If the local instance key cannot be loaded.
    */
-  private String getSymmetricKey(Set<String> symmetricKeys)
+  ImportedKey getSymmetricKey(Set<String> symmetricKeys, int keyLengthBits) throws CryptoManagerException
   {
-    InternalClientConnection conn = getRootConnection();
+    final String recipientId = getInstanceKeyID();
+    final InternalClientConnection conn = getRootConnection();
     for (String symmetricKey : symmetricKeys)
     {
-      try
+      final String donorId = symmetricKey.split(":", 2)[0];
+      final SearchFilter filter = SearchFilter.createEqualityFilter(attrKeyID, ByteString.valueOfUtf8(donorId));
+      final SearchRequest request = newSearchRequest(serversDN, SearchScope.SUBORDINATES, filter)
+          .addAttribute("hostname", "adminport");
+      final InternalSearchOperation search = conn.processSearch(request);
+      if (search.getResultCode() != ResultCode.SUCCESS)
       {
-        // Get the server instance key ID from the symmetric key.
-        String[] elements = symmetricKey.split(":", 0);
-        String instanceKeyID = elements[0];
+        continue;
+      }
 
-        // Find the server entry from the instance key ID.
-        String filter = "(" + ATTR_CRYPTO_KEY_ID + "=" + instanceKeyID + ")";
-        final SearchRequest request = newSearchRequest(serversDN, SearchScope.SUBORDINATES, filter);
-        InternalSearchOperation internalSearch = conn.processSearch(request);
-        if (internalSearch.getResultCode() != ResultCode.SUCCESS)
+      final ByteString requestValue = GetSymmetricKeyExtendedOperation.encodeRequestValue(symmetricKey, recipientId);
+      for (SearchResultEntry donor : search.getSearchEntries())
+      {
+        final String host = donor.parseAttribute("hostname").asString();
+        final Integer adminPort;
+        try
+        {
+          adminPort = donor.parseAttribute("adminport").asInteger();
+        }
+        catch (LocalizedIllegalArgumentException e)
+        {
+          logger.traceException(e);
+          continue;
+        }
+        if (host == null || host.isEmpty() || adminPort == null || adminPort < 1 || adminPort > 65535)
         {
           continue;
         }
 
-        LinkedList<SearchResultEntry> resultEntries =
-             internalSearch.getSearchEntries();
-        for (SearchResultEntry resultEntry : resultEntries)
+        try (Connection connection = connectToKeyExchangeDonor(host, adminPort))
         {
-          String hostname = resultEntry.parseAttribute("hostname").asString();
-          Integer adminPort = resultEntry.parseAttribute("adminport").asInteger();
-
-          // Connect to the server.
-          AtomicInteger nextMessageID = new AtomicInteger(1);
-          SSLConnectionFactory sslCF = new SSLConnectionFactory();
-          sslCF.init(true, null, null, null, null, null);
-          LDAPConnectionOptions connectionOptions =
-               new LDAPConnectionOptions();          
-          connectionOptions.setUseSSL(true);
-          connectionOptions.setSSLConnectionFactory(sslCF);
-          PrintStream nullPrintStream =
-               new PrintStream(new OutputStream() {
-                 @Override
-                 public void write ( int b ) { }
-               });
-          LDAPConnection connection =
-               new LDAPConnection(hostname, adminPort,
-                                  connectionOptions,
-                                  nullPrintStream,
-                                  nullPrintStream);
-
-          connection.connectToHost(null, null, nextMessageID);
-
-          try
+          final ByteString value = connection.extendedRequest(OID_GET_SYMMETRIC_KEY_EXTENDED_OP, requestValue).getValue();
+          if (value != null && !value.isEmpty())
           {
-            LDAPReader reader = connection.getLDAPReader();
-            LDAPWriter writer = connection.getLDAPWriter();
-
-            // Send the Get Symmetric Key extended request.
-
-            ByteString requestValue =
-                 GetSymmetricKeyExtendedOperation.encodeRequestValue(
-                      symmetricKey, getInstanceKeyID());
-
-            ExtendedRequestProtocolOp extendedRequest =
-                 new ExtendedRequestProtocolOp(
-                      ServerConstants.
-                           OID_GET_SYMMETRIC_KEY_EXTENDED_OP,
-                      requestValue);
-
-            ArrayList<Control> controls = new ArrayList<>();
-            LDAPMessage requestMessage = new LDAPMessage(
-                nextMessageID.getAndIncrement(), extendedRequest, controls);
-            writer.writeMessage(requestMessage);
-            LDAPMessage responseMessage = reader.readMessage();
-
-            ExtendedResponseProtocolOp extendedResponse =
-                 responseMessage.getExtendedResponseProtocolOp();
-            if (extendedResponse.getResultCode() ==
-                 LDAPResultCode.SUCCESS)
+            final String wrappedKey = value.toString();
+            final SecretKey key = decodeSymmetricKeyAttribute(wrappedKey, keyLengthBits);
+            if (key != null)
             {
-              // Got our symmetric key value.
-              return extendedResponse.getValue().toString();
+              return new ImportedKey(wrappedKey, key);
             }
           }
-          finally
-          {
-            connection.close(nextMessageID);
-          }
+        }
+        catch (IOException | GeneralSecurityException | DirectoryException | ConfigException | CryptoManagerException e)
+        {
+          logger.traceException(e);
+          logger.warn(WARN_CRYPTOMGR_KEY_EXCHANGE_DONOR_FAILED, host, adminPort, getExceptionMessage(e));
         }
       }
-      catch (Exception e)
-      {
-        // Just try another server.
-      }
     }
-
-    // Give up.
     return null;
   }
 
+  /** Opens a TLS connection to a donor using the configured administration trust store. */
+  Connection connectToKeyExchangeDonor(String host, int port)
+      throws IOException, GeneralSecurityException, DirectoryException, ConfigException
+  {
+    return connectToKeyExchangeDonor(host, port, InetAddress.getAllByName(host));
+  }
+
+  Connection connectToKeyExchangeDonor(String host, int port, InetAddress... addresses)
+      throws IOException, GeneralSecurityException, DirectoryException, ConfigException
+  {
+    final Options options = keyExchangeOptions(host);
+    for (int i = 0; ; i++)
+    {
+      try (LDAPConnectionFactory factory = new LDAPConnectionFactory(addresses[i].getHostAddress(), port, options))
+      {
+        return factory.getConnection();
+      }
+      catch (LdapException e)
+      {
+        if (!(e.getCause() instanceof ConnectException) || i == addresses.length - 1)
+        {
+          throw e;
+        }
+      }
+    }
+  }
+
+  private Options keyExchangeOptions(String host) throws GeneralSecurityException, DirectoryException, ConfigException
+  {
+    final DN providerDN = serverContext.getRootConfig().getAdministrationConnector().getTrustManagerProviderDN();
+    for (TrustManager manager : keyExchangeTrustManagers(providerDN))
+    {
+      if (manager instanceof X509TrustManager)
+      {
+        final X509TrustManager trust = TrustManagers.checkHostNameWithSanPrecedence(host,
+            TrustManagers.checkValidityDates((X509TrustManager) manager));
+        final SSLContext context = new SSLContextBuilder().setTrustManager(trust).getSSLContext();
+        final List<String> protocols = ConnectionFactoryProvider.getDefaultProtocols(context);
+        if (protocols.isEmpty())
+        {
+          throw new GeneralSecurityException("No enabled TLS protocols for symmetric key exchange. Check org.opends.ldaps.protocols.");
+        }
+        return Options.defaultOptions()
+            .set(SSL_CONTEXT, context)
+            .set(SSL_ENABLED_PROTOCOLS, protocols)
+            .set(SSL_PEER_HOST, host);
+      }
+    }
+    throw new GeneralSecurityException("Configure an X.509 administration trust manager for symmetric key exchange");
+  }
+
+  private TrustManager[] keyExchangeTrustManagers(DN providerDN) throws DirectoryException, GeneralSecurityException
+  {
+    if (providerDN == null)
+    {
+      final TrustManagerFactory factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+      factory.init((KeyStore) null);
+      return factory.getTrustManagers();
+    }
+
+    final TrustManagerProvider<?> provider = serverContext.getTrustManagerProvider(providerDN);
+    if (provider == null || provider instanceof BlindTrustManagerProvider)
+    {
+      throw new GeneralSecurityException("Configure a verifying administration trust manager for symmetric key exchange");
+    }
+    return provider.getTrustManagers();
+  }
+
+
+  private static boolean isApprovedKeyWrapping(String transformation)
+  {
+    return RsaSveKeyTransport.isScheme(transformation) || RSA_OAEP.matcher(transformation).matches();
+  }
+
+  private static boolean hasApprovedKeyWrapping(String value)
+  {
+    final String[] fields = value.split(":", 3);
+    return fields.length == 3 && isApprovedKeyWrapping(fields[1]);
+  }
 
   /**
    * Imports a cipher key entry from an entry in ADS.
@@ -1283,25 +1431,26 @@ public class CryptoManagerImpl implements ConfigurationChangeListener<CryptoMana
           entry.parseAttribute(ATTR_CRYPTO_SYMMETRIC_KEY).asSetOfString();
 
       // Find the symmetric key value that was wrapped using our instance key.
-      SecretKey secretKey = decodeSymmetricKeyAttribute(symmetricKeys);
+      SecretKey secretKey = decodeSymmetricKeyAttribute(symmetricKeys, keyLengthBits);
       if (null != secretKey) {
         cipherCryptoManager.importCipherKeyEntry(keyID, transformation,
                 secretKey, keyLengthBits, ivLengthBits, isCompromised);
+        pendingKeyWrappings.remove(entry.getName());
+        migrateLocalLegacyWrappings(entry, symmetricKeys, secretKey);
         return;
       }
 
       // Request the value from another server.
-      String symmetricKey = getSymmetricKey(symmetricKeys);
-      if (symmetricKey == null)
+      final ImportedKey imported = recoverImportedKey(entry.getName(), symmetricKeys, keyLengthBits);
+      if (imported == null)
       {
         throw new CryptoManagerException(
                 ERR_CRYPTOMGR_IMPORT_KEY_ENTRY_FAILED_TO_DECODE.get(entry.getName()));
       }
-      secretKey = decodeSymmetricKeyAttribute(symmetricKey);
       cipherCryptoManager.importCipherKeyEntry(keyID, transformation,
-              secretKey, keyLengthBits, ivLengthBits, isCompromised);
+              imported.key, keyLengthBits, ivLengthBits, isCompromised);
 
-      writeValueToEntry(entry, symmetricKey);
+      persistImportedKeyWrapping(entry.getName(), imported, keyLengthBits);
     }
     catch (CryptoManagerException e)
     {
@@ -1316,17 +1465,129 @@ public class CryptoManagerImpl implements ConfigurationChangeListener<CryptoMana
     }
   }
 
-  private SecretKey decodeSymmetricKeyAttribute(Set<String> symmetricKeys) throws CryptoManagerException
+  static final class ImportedKey
   {
-    for (String symmetricKey : symmetricKeys)
+    final String wrappedKey;
+    final SecretKey key;
+
+    ImportedKey(String wrappedKey, SecretKey key)
     {
-      SecretKey secretKey = decodeSymmetricKeyAttribute(symmetricKey);
-      if (secretKey != null)
+      this.wrappedKey = wrappedKey;
+      this.key = key;
+    }
+  }
+
+  void setOfflineKeyWrappingPersistence(boolean enabled)
+  {
+    persistOfflineKeyWrappings = enabled;
+  }
+
+  void startPublishingKeyWrappings()
+  {
+    publishKeyWrappings = true;
+  }
+
+  void warnIfLegacyKeyWrappingsRemain()
+  {
+    if (!allowLegacyKeyUnwrapping)
+    {
+      return;
+    }
+    final SearchRequest request = newSearchRequest(secretKeysDN, SearchScope.SUBORDINATES,
+        SearchFilter.createPresenceFilter(attrSymmetricKey)).addAttribute(ATTR_CRYPTO_SYMMETRIC_KEY);
+    final InternalSearchOperation search = getRootConnection().processSearch(request);
+    if (search.getResultCode() == ResultCode.SUCCESS && search.getSearchEntries().stream()
+        .flatMap(entry -> entry.parseAttribute(ATTR_CRYPTO_SYMMETRIC_KEY).asSetOfString().stream())
+        .anyMatch(value -> !hasApprovedKeyWrapping(value)))
+    {
+      logger.warn(WARN_CRYPTOMGR_LEGACY_KEY_WRAPPINGS_REMAIN);
+    }
+  }
+
+  private ImportedKey recoverImportedKey(DN dn, Set<String> symmetricKeys, int keyLengthBits)
+      throws CryptoManagerException
+  {
+    final String pending = pendingKeyWrappings.get(dn);
+    if (pending != null)
+    {
+      final SecretKey key = decodeSymmetricKeyAttribute(pending, keyLengthBits);
+      if (key != null)
       {
-        return secretKey;
+        return new ImportedKey(pending, key);
+      }
+      pendingKeyWrappings.remove(dn, pending);
+    }
+    return getSymmetricKey(symmetricKeys, keyLengthBits);
+  }
+
+  private SecretKey decodeSymmetricKeyAttribute(Set<String> symmetricKeys, int keyLengthBits)
+      throws CryptoManagerException
+  {
+    final String localPrefix = getInstanceKeyID() + ":";
+    final List<String> candidates = new ArrayList<>();
+    for (String value : symmetricKeys)
+    {
+      if (value.startsWith(localPrefix))
+      {
+        candidates.add(value);
+      }
+    }
+    candidates.sort(Comparator.comparing(value -> !hasApprovedKeyWrapping(value)));
+    for (String candidate : candidates)
+    {
+      try
+      {
+        return decodeSymmetricKeyAttribute(candidate, keyLengthBits);
+      }
+      catch (CryptoManagerException e)
+      {
+        logger.traceException(e);
+        logger.warn(e.getMessageObject());
       }
     }
     return null;
+  }
+
+  private void migrateLocalLegacyWrappings(Entry entry, Set<String> values, SecretKey key)
+      throws CryptoManagerException
+  {
+    if (!publishKeyWrappings || !allowLegacyKeyUnwrapping)
+    {
+      return;
+    }
+
+    final String localId = getInstanceKeyID();
+    final String localPrefix = localId + ":";
+    final AttributeBuilder legacy = new AttributeBuilder(attrSymmetricKey);
+    for (String value : values)
+    {
+      if (value.startsWith(localPrefix) && !hasApprovedKeyWrapping(value))
+      {
+        legacy.add(value);
+      }
+    }
+
+    final Attribute legacyValues = legacy.toAttribute();
+    if (!legacyValues.isEmpty())
+    {
+      final String approved = encodeSymmetricKeyAttribute(localId, getInstanceKeyCertificateFromLocalTruststore(), key);
+      // Add a usable wrapper and remove only this instance's old values in the same LDAP update.
+      final List<Modification> mods = newArrayList(
+          new Modification(ModificationType.ADD, Attributes.create(ATTR_CRYPTO_SYMMETRIC_KEY, approved)),
+          new Modification(ModificationType.DELETE, legacyValues));
+      final ResultCode result = getRootConnection().processModify(entry.getName(), mods).getResultCode();
+      if (result != ResultCode.SUCCESS && result != ResultCode.NO_SUCH_ATTRIBUTE)
+      {
+        throw new CryptoManagerException(ERR_CRYPTOMGR_IMPORT_KEY_ENTRY_FAILED_TO_ADD_KEY.get(entry.getName()));
+      }
+    }
+  }
+
+  private String approvedLocalWrapping(String value, SecretKey key) throws CryptoManagerException
+  {
+    return hasApprovedKeyWrapping(value)
+        ? value
+        : encodeSymmetricKeyAttribute(getInstanceKeyID(), getInstanceKeyCertificateFromLocalTruststore(), key);
   }
 
 
@@ -1367,24 +1628,25 @@ public class CryptoManagerImpl implements ConfigurationChangeListener<CryptoMana
       Set<String> symmetricKeys =
           entry.parseAttribute(ATTR_CRYPTO_SYMMETRIC_KEY).asSetOfString();
 
-      SecretKey secretKey = decodeSymmetricKeyAttribute(symmetricKeys);
+      SecretKey secretKey = decodeSymmetricKeyAttribute(symmetricKeys, keyLengthBits);
       if (secretKey != null)
       {
         macCryptoManager.importMacKeyEntry(keyID, algorithm, secretKey, keyLengthBits, isCompromised);
+        pendingKeyWrappings.remove(entry.getName());
+        migrateLocalLegacyWrappings(entry, symmetricKeys, secretKey);
         return;
       }
 
       // Request the value from another server.
-      String symmetricKey = getSymmetricKey(symmetricKeys);
-      if (symmetricKey == null)
+      final ImportedKey imported = recoverImportedKey(entry.getName(), symmetricKeys, keyLengthBits);
+      if (imported == null)
       {
         throw new CryptoManagerException(
              ERR_CRYPTOMGR_IMPORT_KEY_ENTRY_FAILED_TO_DECODE.get(entry.getName()));
       }
-      secretKey = decodeSymmetricKeyAttribute(symmetricKey);
-      macCryptoManager.importMacKeyEntry(keyID, algorithm, secretKey, keyLengthBits, isCompromised);
+      macCryptoManager.importMacKeyEntry(keyID, algorithm, imported.key, keyLengthBits, isCompromised);
 
-      writeValueToEntry(entry, symmetricKey);
+      persistImportedKeyWrapping(entry.getName(), imported, keyLengthBits);
     }
     catch (CryptoManagerException e)
     {
@@ -1399,15 +1661,37 @@ public class CryptoManagerImpl implements ConfigurationChangeListener<CryptoMana
     }
   }
 
-  private void writeValueToEntry(Entry entry, String symmetricKey) throws CryptoManagerException
+  private void persistImportedKeyWrapping(DN dn, ImportedKey imported, int keyLengthBits)
+      throws CryptoManagerException, DirectoryException
   {
-    Attribute attribute = Attributes.create(ATTR_CRYPTO_SYMMETRIC_KEY, symmetricKey);
-    List<Modification> modifications = newArrayList(new Modification(ModificationType.ADD, attribute));
-    ModifyOperation internalModify = getRootConnection().processModify(entry.getName(), modifications);
-    if (internalModify.getResultCode() != ResultCode.SUCCESS)
+    final String approved = approvedLocalWrapping(imported.wrappedKey, imported.key);
+    if (!persistOfflineKeyWrappings && !publishKeyWrappings)
     {
-      throw new CryptoManagerException(ERR_CRYPTOMGR_IMPORT_KEY_ENTRY_FAILED_TO_ADD_KEY.get(entry.getName()));
+      pendingKeyWrappings.putIfAbsent(dn, approved);
+      if (!publishKeyWrappings)
+      {
+        return;
+      }
     }
+
+    final Entry current = DirectoryServer.getEntry(dn);
+    if (current != null)
+    {
+      final Set<String> currentApproved = current.parseAttribute(ATTR_CRYPTO_SYMMETRIC_KEY).asSetOfString().stream()
+          .filter(CryptoManagerImpl::hasApprovedKeyWrapping)
+          .collect(Collectors.toSet());
+      if (decodeSymmetricKeyAttribute(currentApproved, keyLengthBits) == null)
+      {
+        final Attribute attribute = Attributes.create(ATTR_CRYPTO_SYMMETRIC_KEY, approved);
+        final ResultCode result = getRootConnection()
+            .processModify(dn, newArrayList(new Modification(ModificationType.ADD, attribute))).getResultCode();
+        if (result != ResultCode.SUCCESS && result != ResultCode.ATTRIBUTE_OR_VALUE_EXISTS)
+        {
+          throw new CryptoManagerException(ERR_CRYPTOMGR_IMPORT_KEY_ENTRY_FAILED_TO_ADD_KEY.get(dn));
+        }
+      }
+    }
+    pendingKeyWrappings.remove(dn);
   }
 
   /**

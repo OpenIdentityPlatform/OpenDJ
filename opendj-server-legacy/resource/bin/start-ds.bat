@@ -14,7 +14,7 @@ rem information: "Portions Copyright [year] [name of copyright owner]".
 rem
 rem Copyright 2006-2010 Sun Microsystems, Inc.
 rem Portions Copyright 2011-2014 ForgeRock AS.
-rem Portions Copyright 2025-2026 3A Systems LLC.
+rem Portions Copyright 2025-2026 3A Systems, LLC.
 
 setlocal
 set DIR_HOME=%~dp0..
@@ -71,16 +71,31 @@ rem %%~i drops the quotes cmd would hand back if it ever kept them: an install p
 rem space would otherwise split the rmdir argument, and the redirect would hide it.
 for /D %%i in ("%OPENDJ_TMP_DIR%\bc-fips-jni_*") do rmdir "%%~i" /s/q>NUL 2>&1
 
-"%OPENDJ_JAVA_BIN%" -client %SCRIPT_NAME_ARG% org.opends.server.core.DirectoryServer --configFile "%INSTANCE_ROOT%\config\config.ldif" --checkStartability %*
+rem Let the Java preflight validate the startup timeout and hand it to the Windows launcher.
+set "STARTUP_METADATA=%TEMP%\opendj-start-%RANDOM%-%RANDOM%-%RANDOM%"
+mkdir "%STARTUP_METADATA%" 2>NUL
+if errorlevel 1 (
+  echo Could not create the server startup metadata directory. 1>&2
+  set ERROR_CODE=1
+  goto exitErrorCode
+)
 
-if %errorlevel% == 98 goto serverAlreadyStarted
-if %errorlevel% == 99 goto runDetach
-if %errorlevel% == 100 goto runNoDetach
-if %errorlevel% == 101 goto runAsService
-if %errorlevel% == 102 goto runDetachCalledByWinService
-if %errorlevel% == 103 goto runDetachQuiet
-if %errorlevel% == 104 goto runNoDetachQuiet
+"%OPENDJ_JAVA_BIN%" -client %SCRIPT_NAME_ARG% org.opends.server.core.DirectoryServer --configFile "%INSTANCE_ROOT%\config\config.ldif" --checkStartability --startupTimeoutFile "%STARTUP_METADATA%\timeout" %*
 set ERROR_CODE=%errorlevel%
+set STARTUP_TIMEOUT=
+if exist "%STARTUP_METADATA%\timeout" (
+  set /p STARTUP_TIMEOUT=<"%STARTUP_METADATA%\timeout"
+  del "%STARTUP_METADATA%\timeout"
+)
+rmdir "%STARTUP_METADATA%"
+
+if %ERROR_CODE% == 98 goto serverAlreadyStarted
+if %ERROR_CODE% == 99 goto runDetach
+if %ERROR_CODE% == 100 goto runNoDetach
+if %ERROR_CODE% == 101 goto runAsService
+if %ERROR_CODE% == 102 goto runDetachCalledByWinService
+if %ERROR_CODE% == 103 goto runDetachQuiet
+if %ERROR_CODE% == 104 goto runNoDetachQuiet
 goto exitErrorCode
 
 :serverAlreadyStarted
@@ -108,73 +123,39 @@ goto exitErrorCode
 
 :runDetach
 echo %SCRIPT%: Run detach >> %LOG%
-echo. > "%INSTANCE_ROOT%\logs\server.out"
-echo. > "%INSTANCE_ROOT%\logs\server.starting"
 if exist "%INSTANCE_ROOT%\lib\set-java-args.bat" DO call "%INSTANCE_ROOT%\lib\set-java-args.bat"
-"%INSTALL_ROOT%\lib\winlauncher.exe" start "%INSTANCE_ROOT%" "%OPENDJ_JAVA_BIN%" %OPENDJ_JAVA_ARGS%  %SCRIPT_NAME_ARG% org.opends.server.core.DirectoryServer --configFile "%INSTANCE_ROOT%\config\config.ldif" %*
-echo %SCRIPT%: Waiting for "%INSTANCE_ROOT%\logs\server.starting" to be deleted >> %LOG%
-setlocal
-set "JAVA_TOOL_OPTIONS="
-set "JDK_JAVA_OPTIONS="
-set "_JAVA_OPTIONS="
-"%OPENDJ_JAVA_BIN%" -client -Xmx16m org.opends.server.tools.WaitForFileDelete --targetFile "%INSTANCE_ROOT%\logs\server.starting" --logFile "%INSTANCE_ROOT%\logs\server.out" %*
-endlocal
-goto checkStarted
+"%INSTALL_ROOT%\lib\winlauncher.exe" start-and-wait "%INSTANCE_ROOT%" "%STARTUP_TIMEOUT%" "%OPENDJ_JAVA_BIN%" %OPENDJ_JAVA_ARGS% %SCRIPT_NAME_ARG% org.opends.server.core.DirectoryServer --configFile "%INSTANCE_ROOT%\config\config.ldif" %*
+goto checkLaunchResult
 
 :runDetachQuiet
 echo %SCRIPT%: Run detach quiet >> %LOG%
-echo. > "%INSTANCE_ROOT%\logs\server.out"
-echo. > "%INSTANCE_ROOT%\logs\server.starting"
 if exist "%INSTANCE_ROOT%\lib\set-java-args.bat" DO call "%INSTANCE_ROOT%\lib\set-java-args.bat"
-"%INSTALL_ROOT%\lib\winlauncher.exe" start "%INSTANCE_ROOT%" "%OPENDJ_JAVA_BIN%" %OPENDJ_JAVA_ARGS%  %SCRIPT_NAME_ARG% org.opends.server.core.DirectoryServer --configFile "%INSTANCE_ROOT%\config\config.ldif" %*
-echo %SCRIPT%: Waiting for "%INSTANCE_ROOT%\logs\server.starting" to be deleted >> %LOG%
-setlocal
-set "JAVA_TOOL_OPTIONS="
-set "JDK_JAVA_OPTIONS="
-set "_JAVA_OPTIONS="
-"%OPENDJ_JAVA_BIN%" -client -Xmx16m org.opends.server.tools.WaitForFileDelete --targetFile "%INSTANCE_ROOT%\logs\server.starting" --logFile "%INSTANCE_ROOT%\logs\server.out" %* >> %LOG%
-endlocal
-goto checkStarted
+"%INSTALL_ROOT%\lib\winlauncher.exe" start-and-wait "%INSTANCE_ROOT%" "%STARTUP_TIMEOUT%" --quiet "%OPENDJ_JAVA_BIN%" %OPENDJ_JAVA_ARGS% %SCRIPT_NAME_ARG% org.opends.server.core.DirectoryServer --configFile "%INSTANCE_ROOT%\config\config.ldif" %* >> %LOG% 2>&1
+goto checkLaunchResult
 
 :runDetachCalledByWinService
-rem We write the output of the start command to the winservice.out file.
 echo %SCRIPT%: Run detach called by windows service >> %LOG%
-echo. > "%INSTANCE_ROOT%\logs\server.out"
-echo. > "%INSTANCE_ROOT%\logs\server.starting"
-echo. > "%INSTANCE_ROOT%\logs\server.startingservice"
-echo. > "%INSTANCE_ROOT%\logs\winservice.out"
 if exist "%INSTANCE_ROOT%\lib\set-java-args.bat" DO call "%INSTANCE_ROOT%\lib\set-java-args.bat"
-"%INSTALL_ROOT%\lib\winlauncher.exe" start "%INSTANCE_ROOT%" "%OPENDJ_JAVA_BIN%" -Xrs %OPENDJ_JAVA_ARGS% %SCRIPT_NAME_ARG% org.opends.server.core.DirectoryServer --configFile "%INSTANCE_ROOT%\config\config.ldif" %*
-echo %SCRIPT%: Waiting for "%INSTANCE_ROOT%\logs\server.starting" to be deleted >> %LOG%
-setlocal
-set "JAVA_TOOL_OPTIONS="
-set "JDK_JAVA_OPTIONS="
-set "_JAVA_OPTIONS="
-"%OPENDJ_JAVA_BIN%" -client -Xmx16m org.opends.server.tools.WaitForFileDelete --targetFile "%INSTANCE_ROOT%\logs\server.starting" --logFile "%INSTANCE_ROOT%\logs\server.out" --outputFile "%INSTANCE_ROOT%\logs\winservice.out" %*
-endlocal
-erase "%INSTANCE_ROOT%\logs\server.startingservice"
-goto checkStarted
+"%INSTALL_ROOT%\lib\winlauncher.exe" start-and-wait "%INSTANCE_ROOT%" "%STARTUP_TIMEOUT%" "%OPENDJ_JAVA_BIN%" -Xrs %OPENDJ_JAVA_ARGS% %SCRIPT_NAME_ARG% org.opends.server.core.DirectoryServer --configFile "%INSTANCE_ROOT%\config\config.ldif" %* > "%INSTANCE_ROOT%\logs\winservice.out" 2>&1
+goto checkLaunchResult
 
 :runAsService
 echo %SCRIPT%: Run as service >> %LOG%
-"%OPENDJ_JAVA_BIN%" -client org.opends.server.tools.StartWindowsService
-echo %SCRIPT%: Waiting for "%INSTANCE_ROOT%\logs\server.startingservice" to be deleted >> %LOG%
-setlocal
-set "JAVA_TOOL_OPTIONS="
-set "JDK_JAVA_OPTIONS="
-set "_JAVA_OPTIONS="
-"%OPENDJ_JAVA_BIN%" -client -Xmx16m org.opends.server.tools.WaitForFileDelete --targetFile "%INSTANCE_ROOT%\logs\server.startingservice" %*
-endlocal
-rem Type the contents the winwervice.out file and delete it.
+"%OPENDJ_JAVA_BIN%" -client org.opends.server.tools.StartWindowsService "%STARTUP_TIMEOUT%"
+set ERROR_CODE=%errorlevel%
 if exist "%INSTANCE_ROOT%\logs\winservice.out" type "%INSTANCE_ROOT%\logs\winservice.out"
 if exist "%INSTANCE_ROOT%\logs\winservice.out" erase "%INSTANCE_ROOT%\logs\winservice.out"
-goto end
+if not %ERROR_CODE% == 0 goto exitErrorCode
+goto checkStarted
+
+:checkLaunchResult
+set ERROR_CODE=%errorlevel%
+if not %ERROR_CODE% == 0 goto exitErrorCode
 
 :checkStarted
 echo %SCRIPT%: check started >> %LOG%
-"%OPENDJ_JAVA_BIN%" -client %SCRIPT_NAME_ARG% org.opends.server.core.DirectoryServer --configFile "%INSTANCE_ROOT%\config\config.ldif" --checkStartability > NUL 2>&1
+"%OPENDJ_JAVA_BIN%" -client %SCRIPT_NAME_ARG% org.opends.server.core.DirectoryServer --configFile "%INSTANCE_ROOT%\config\config.ldif" --checkStartability --windowsNetStart >> %LOG% 2>&1
 if %errorlevel% == 98 goto serverStarted
-if %errorlevel% == 101 goto serverStarted
 goto serverNotStarted
 
 :serverStarted
@@ -190,6 +171,3 @@ goto exitErrorCode
 :exitErrorCode
 if "%OPENDJ_EXIT_NO_BACKGROUND%" == "true" exit %ERROR_CODE%
 exit /B %ERROR_CODE%
-
-:end
-echo %SCRIPT%: finished >> %LOG%

@@ -102,6 +102,10 @@ jobs:
         nmake all || exit /b 1
         xcopy /Y *.exe ..\..\..\lib\ || exit /b 1
         git status
+    - name: Check Windows startup result propagation
+      if: runner.os == 'Windows' && matrix.java == '11'
+      shell: pwsh
+      run: ./.github/scripts/selftest-windows-start.ps1 -NativeDirectory opendj-server-legacy/src/build-tools/windows
     # Also the source of truth for the committed opendj-server-legacy/lib/*.exe: on a
     # successful push build, deploy.yml downloads windows-exe-11 from this very run and
     # commits each launcher that differs from the committed one in more than the toolchain

@@ -264,11 +264,13 @@ Internal change log records are not kept forever, though. Replication is configu
 
 Therefore, when you restore a replicated server from backup, make sure the backup you use is newer than the last purge of the replication change log (default: 3 days). If all your backups are older than the replication purge delay, do not restore from a backup, but instead initialize a new replica as described in xref:chap-replication.adoc#init-repl["Initializing Replicas"].
 
-. (Optional)  When restoring data from encrypted backup, enable replication between the new replica server and a server from the existing topology as described in xref:chap-replication.adoc#enable-repl["Enabling Replication"].
+. If the recipient needs keys from another replica for an encrypted or signed backup,
+configure it to trust the donor's administration certificate before enabling or resuming replication.
+See xref:chap-change-certs.adoc#trust-key-exchange-donors["Trust Certificates for Symmetric Key Exchange"].
 +
-If the backup is not encrypted, you can skip this step.
+If the recipient is a new replica, enable replication between it and the donor as described in xref:chap-replication.adoc#enable-repl["Enabling Replication"].
 +
-This step initiates OpenDJ's key distribution capability, which makes it possible for the replica to obtain secret keys for decrypting backup data from existing replicas. Without the secret key for decryption, the new server cannot read the encrypted backup to restore.
+Replication lets the new replica obtain the keys it needs to decrypt the backup and verify its signature.
 +
 
 [IMPORTANT]
@@ -277,9 +279,44 @@ After a disaster leading to the loss of all servers in the replication topology,
 When the restored server is running, enable replication between the new replica server and the restored server.
 ======
 +
-It is not necessary to initialize replication in this step, as you will restore the data in the next step.
+Initializing the application data suffix is unnecessary when you restore its data in the next step.
 
-. Restore the server database from the backup archive that you are sure is newer than the last purge of the replication change log:
+. Restore a backup that is newer than the last purge of the replication change log.
++
+For an encrypted or signed backup, perform the restore online.
+If the recipient needs keys from another replica, let the recipient's `cn=admin data`
+replication domain catch up with the donor after configuring trust.
+This refreshes the key entries if the donor has migrated its key wrappers since the recipient last replicated.
++
+If the required `cn=admin data` changes have been purged from the replication change log
+or the suffix has different generation IDs on the two servers, initialize the recipient's copy from an up-to-date donor.
+The command replaces the contents of `cn=admin data` on the recipient. Back up the recipient first.
+Use replication administrator credentials valid on both servers.
+Create a dedicated client truststore with only the two administration connector certificates.
+Verify both leaf certificates through a trusted channel before importing them, including certificates issued by a CA.
++
+[source, console]
+----
+$ dsreplication initialize --baseDN "cn=admin data" \
+ --hostSource donor.example.com --portSource 4444 \
+ --hostDestination recipient.example.com --portDestination 4444 \
+ --adminUID admin --adminPasswordFile /secure/replication-admin.pwd \
+ --trustStorePath /secure/admin-truststore \
+ --trustStorePasswordFile /secure/admin-truststore.pin \
+ --no-prompt
+----
++
+After successful full initialization, restart the recipient so it loads the keys from the refreshed ADS contents.
+If a key import failed before you configured trust and ADS caught up through replication,
+restart the recipient after catch-up to retry the import with the updated trust configuration.
++
+Run an online restore with `--dry-run` for the selected archive.
+Check the dry-run task ID on the recipient with `manage-tasks --info <task-id>`
+and wait for the task to reach `Completed successfully`.
+Then schedule the online restore of the same archive without `--dry-run` as described in
+xref:#restore-standalone-server["To Restore a Stand-alone Server"].
++
+The following example restores an unencrypted, unsigned backup while the recipient is stopped.
 +
 
 [source, console]

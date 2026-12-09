@@ -37,6 +37,11 @@ void updateDebugFlag(char* argv[], int argc);
 BOOL waitForProcess(PROCESS_INFORMATION* procInfo, DWORD waitTime,
   DWORD* exitCode);
 
+/* Converts a validated startup timeout in seconds to milliseconds (zero waits indefinitely). */
+BOOL startupTimeout(const char* seconds, ULONGLONG* milliseconds);
+
+#define OFFLINE_CRYPTO_IN_PROGRESS 105
+
 // Returns TRUE if the given path is non-NULL and does not contain a
 // parent-directory reference ("..") that could be used for path traversal.
 BOOL isSafePath(const char* path);

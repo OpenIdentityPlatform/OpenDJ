@@ -18,6 +18,7 @@
 package org.opends.server.core;
 
 import java.io.File;
+import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
@@ -39,6 +40,20 @@ import static org.opends.server.util.StaticUtils.*;
 public class LockFileManager
 {
   private static final LocalizedLogger logger = LocalizedLogger.getLoggerForThisClass();
+
+  // The native Windows service checks the first byte. Leave it free for offline tools and probes.
+  private static final long OFFLINE_CRYPTO_LOCK_POSITION = 1L;
+  private static final long SERVER_LOCK_PROBE_POSITION = 2L;
+
+  enum ServerLockResult
+  {
+    ACQUIRED, AVAILABLE, SERVER_BUSY, OFFLINE_CRYPTO_BUSY, LOCK_ERROR
+  }
+
+  private enum LockRequest
+  {
+    EXCLUSIVE, OFFLINE_CRYPTO, START_SERVER, PROBE_SERVER
+  }
 
   /** A map between the filenames and the lock files for exclusive locks. */
   private static Map<String, FileLock> exclusiveLocks = new HashMap<>();
@@ -180,16 +195,53 @@ public class LockFileManager
   public static boolean acquireExclusiveLock(String lockFile,
                                              StringBuilder failureReason)
   {
+    return requestLock(lockFile, failureReason, LockRequest.EXCLUSIVE) == ServerLockResult.ACQUIRED;
+  }
+
+  /** Acquires the exclusive lock needed to read and update the ADS during offline crypto initialization. */
+  static boolean acquireOfflineCryptoLock(String lockFile, StringBuilder failureReason)
+  {
+    return requestLock(lockFile, failureReason, LockRequest.OFFLINE_CRYPTO) == ServerLockResult.ACQUIRED;
+  }
+
+  /** Acquires the daemon's whole-file lock and distinguishes offline crypto lock contention. */
+  static ServerLockResult acquireServerLock(String lockFile, StringBuilder failureReason)
+  {
+    return requestLock(lockFile, failureReason, LockRequest.START_SERVER);
+  }
+
+  /** Probes the server lock without taking the daemon's whole-file lock. */
+  static ServerLockResult getServerLockState(String lockFile, StringBuilder failureReason)
+  {
+    return requestLock(lockFile, failureReason, LockRequest.PROBE_SERVER);
+  }
+
+  /**
+   * Checks whether the daemon may be running. An inaccessible lock file is treated conservatively.
+   *
+   * @param lockFile The path to the server lock file.
+   * @return Whether the server may be running.
+   */
+  public static boolean isServerRunning(String lockFile)
+  {
+    ServerLockResult result = getServerLockState(lockFile, new StringBuilder());
+    return result == ServerLockResult.SERVER_BUSY || result == ServerLockResult.LOCK_ERROR;
+  }
+
+  private static ServerLockResult requestLock(String lockFile, StringBuilder failureReason, LockRequest request)
+  {
     synchronized (mapLock)
     {
       // Check to see if there's already an exclusive lock on the file.  If so,
       // then we can't get another exclusive lock on it.
-      if (exclusiveLocks.containsKey(lockFile))
+      FileLock existingLock = exclusiveLocks.get(lockFile);
+      if (existingLock != null)
       {
         failureReason.append(
                 ERR_FILELOCKER_LOCK_EXCLUSIVE_REJECTED_BY_EXCLUSIVE.get(
                         lockFile));
-        return false;
+        return existingLock.position() == OFFLINE_CRYPTO_LOCK_POSITION
+            ? ServerLockResult.OFFLINE_CRYPTO_BUSY : ServerLockResult.SERVER_BUSY;
       }
 
 
@@ -199,7 +251,7 @@ public class LockFileManager
       {
         failureReason.append(
                 ERR_FILELOCKER_LOCK_EXCLUSIVE_REJECTED_BY_SHARED.get(lockFile));
-        return false;
+        return ServerLockResult.SERVER_BUSY;
       }
 
 
@@ -219,7 +271,7 @@ public class LockFileManager
         failureReason.append(
                 ERR_FILELOCKER_LOCK_EXCLUSIVE_FAILED_CREATE.get(lockFile,
                                         getExceptionMessage(e)));
-        return false;
+        return ServerLockResult.LOCK_ERROR;
       }
 
 
@@ -238,41 +290,70 @@ public class LockFileManager
         failureReason.append(ERR_FILELOCKER_LOCK_EXCLUSIVE_FAILED_OPEN.get(
                 lockFile, getExceptionMessage(e)));
         close(raf);
-        return false;
+        return ServerLockResult.LOCK_ERROR;
       }
 
 
-      // Try to obtain an exclusive lock on the file channel.
-      FileLock fileLock;
+      FileLock fileLock = null;
       try
       {
-        fileLock = channel.tryLock(0L, Long.MAX_VALUE, false);
+        ServerLockResult state = ServerLockResult.SERVER_BUSY;
+        if (request != LockRequest.PROBE_SERVER)
+        {
+          fileLock = request == LockRequest.OFFLINE_CRYPTO
+              ? channel.tryLock(OFFLINE_CRYPTO_LOCK_POSITION, 1L, false)
+              : channel.tryLock();
+        }
+        if (fileLock == null && (request == LockRequest.PROBE_SERVER || request == LockRequest.START_SERVER))
+        {
+          state = probeServerLock(channel);
+          if (request == LockRequest.START_SERVER && state == ServerLockResult.AVAILABLE)
+          {
+            // The previous owner may have released its lock, or another process may be probing.
+            fileLock = channel.tryLock();
+            state = ServerLockResult.LOCK_ERROR;
+          }
+        }
+        if (fileLock != null)
+        {
+          exclusiveLocks.put(lockFile, fileLock);
+          return ServerLockResult.ACQUIRED;
+        }
+        if (state != ServerLockResult.AVAILABLE)
+        {
+          failureReason.append(ERR_FILELOCKER_LOCK_EXCLUSIVE_NOT_GRANTED.get(lockFile));
+        }
+        return state;
       }
       catch (Exception e)
       {
         logger.traceException(e);
-
-        failureReason.append(
-                ERR_FILELOCKER_LOCK_EXCLUSIVE_FAILED_LOCK.get(lockFile,
-                                        getExceptionMessage(e)));
-        close(channel, raf);
-        return false;
+        failureReason.append(ERR_FILELOCKER_LOCK_EXCLUSIVE_FAILED_LOCK.get(lockFile, getExceptionMessage(e)));
+        return ServerLockResult.LOCK_ERROR;
       }
-
-
-      // If we could not get the lock, then return false.  Otherwise, put it in
-      // the exclusive lock table and return true.
-      if (fileLock == null)
+      finally
       {
-        failureReason.append(
-                ERR_FILELOCKER_LOCK_EXCLUSIVE_NOT_GRANTED.get(lockFile));
-        close(channel, raf);
-        return false;
+        if (fileLock == null)
+        {
+          close(channel, raf);
+        }
       }
-      else
+    }
+  }
+
+  private static ServerLockResult probeServerLock(FileChannel channel) throws IOException
+  {
+    // Keep the probe lock while checking the offline tool's byte so a whole-file owner cannot
+    // appear between the checks. Shared locks allow checks in different processes to coexist.
+    try (FileLock daemonProbe = channel.tryLock(SERVER_LOCK_PROBE_POSITION, 1L, true))
+    {
+      if (daemonProbe == null)
       {
-        exclusiveLocks.put(lockFile, fileLock);
-        return true;
+        return ServerLockResult.SERVER_BUSY;
+      }
+      try (FileLock offlineProbe = channel.tryLock(OFFLINE_CRYPTO_LOCK_POSITION, 1L, true))
+      {
+        return offlineProbe == null ? ServerLockResult.OFFLINE_CRYPTO_BUSY : ServerLockResult.AVAILABLE;
       }
     }
   }

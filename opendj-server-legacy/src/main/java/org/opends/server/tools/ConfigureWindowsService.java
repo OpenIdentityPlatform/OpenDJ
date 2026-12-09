@@ -701,7 +701,12 @@ public class ConfigureWindowsService
    */
   private static String getBinaryFullPath()
   {
-    return SetupUtils.getScriptPath(getServerRoot() + "\\lib\\opendj_service.exe");
+    return SetupUtils.getScriptPath(getServiceExecutablePath());
+  }
+
+  static String getServiceExecutablePath()
+  {
+    return getServerRoot() + "\\lib\\opendj_service.exe";
   }
 
   /**

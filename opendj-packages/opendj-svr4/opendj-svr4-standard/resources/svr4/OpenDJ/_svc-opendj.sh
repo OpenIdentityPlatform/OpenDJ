@@ -14,6 +14,7 @@
 #
 # Copyright 2008 Sun Microsystems, Inc.
 # Portions Copyright 2011 ForgeRock AS.
+# Portions Copyright 2026 3A Systems, LLC.
 
 . /lib/svc/share/smf_include.sh
 
@@ -32,6 +33,10 @@ case "$1" in
         then
 # Already started
             exit ${SMF_EXIT_OK}
+        elif ${TEST} ${RES} -eq 105
+        then
+# Offline cryptographic initialization is a temporary startup failure.
+            exit 1
         else
             exit ${SMF_EXIT_ERR_FATAL}
         fi

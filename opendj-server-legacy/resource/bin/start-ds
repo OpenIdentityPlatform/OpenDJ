@@ -113,7 +113,13 @@ wait_for_startup()
     dd bs=8192 count=$(( (LOG_SIZE + 8191) / 8192 )) <&3 2>/dev/null
   fi
   case "${START_RESULT}" in
-    1) report_start_failure "server exited before startup completed (see ${LOG_FILE})" ;;
+    1)
+      report_start_failure "server exited before startup completed (see ${LOG_FILE})"
+      if [ "${CHILD_STATUS}" = 105 ]
+      then
+        START_RESULT=105
+      fi
+      ;;
     2) report_start_failure "startup timed out after ${START_TIMEOUT} seconds (use --timeout to increase it)" ;;
   esac
   return "${START_RESULT}"
@@ -134,9 +140,9 @@ fi
 # See if the provided set of arguments were sufficient for us to be able to
 # start the server or perform the requested operation.  An exit code of 99
 # means that it should be possible to start the server.  An exit code of 98
-# means that the server is already running and we shouldn't try to start it.
-# An exit code of anything else means that we're not trying to start the server
-# and we can just exit with that exit code.
+# means that the server is already running. An exit code of 105 means an
+# offline tool is initializing cryptographic services and startup can be retried.
+# Other exit codes are returned directly.
 WAIT_TIMER_PID=
 START_TIMEOUT=
 STARTUP_TIMEOUT_FILE=
@@ -198,6 +204,10 @@ then
     	exit 0
     else
       report_start_failure "checkStartability exited with status ${EC}" "${START_CHECK_OUTPUT}"
+      if [ "${EC}" = 105 ]
+      then
+        exit 105
+      fi
       exit 1
     fi
   fi

@@ -79,6 +79,34 @@ This Java Keystore holds a copy of the `server-cert` certificate from the `keyst
 
 --
 
+[#trust-key-exchange-donors]
+=== Trust Certificates for Symmetric Key Exchange
+
+A replica that needs to import a symmetric key connects to a donor's administration
+connector. The replica checks the donor's certificate chain and the host name
+recorded for the donor in the replication topology. Before upgrading, check
+that each recorded name matches the donor's certificate. A topology registered
+with an IP address or DNS alias may need a certificate with the corresponding
+subject alternative name.
+
+Before joining a replica or upgrading an existing topology, configure the
+administration connector's trust manager on the replica to trust each eligible
+donor. For the default file-based provider, add either the issuing CA or a
+verified copy of each self-signed donor certificate to `config/admin-truststore`.
+Use the administration certificate of the donor. Verify its fingerprint through a
+trusted channel before importing a self-signed certificate. Save the verified donor certificate as
+`donor-admin-cert.pem` and run the import from the recipient's configuration directory.
+
+[source, console]
+----
+$ keytool -importcert -alias donor-admin-cert -file donor-admin-cert.pem -keystore admin-truststore
+----
+
+When rotating a self-signed administration certificate, distribute the new
+certificate to recipients before switching the donor to it. The default
+file-based trust manager reloads the store for new connections. If the
+connector has no configured provider, the replica uses the JVM trust store.
+
 [TIP]
 ====
 Examples in this chapter use self-signed certificates, but you can also use certificates signed by a Certificate Authority (CA).

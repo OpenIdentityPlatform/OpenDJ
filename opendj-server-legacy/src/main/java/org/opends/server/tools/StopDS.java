@@ -684,19 +684,10 @@ public class StopDS
       String lockFile = LockFileManager.getServerLockFileName();
       try
       {
-        StringBuilder failureReason = new StringBuilder();
-        if (LockFileManager.acquireExclusiveLock(lockFile, failureReason))
+        isServerRunning = LockFileManager.isServerRunning(lockFile);
+        if (!isServerRunning)
         {
-          // The server is not running: write a message informing of that
-          // in the standard out (this is not an error message).
-          LocalizableMessage message = INFO_STOPDS_SERVER_ALREADY_STOPPED.get();
-          out.println(message);
-          LockFileManager.releaseLock(lockFile, failureReason);
-          isServerRunning = false;
-        }
-        else
-        {
-          isServerRunning = true;
+          out.println(INFO_STOPDS_SERVER_ALREADY_STOPPED.get());
         }
       }
       catch (Exception e)

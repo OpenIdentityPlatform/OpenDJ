@@ -85,7 +85,7 @@ typedef enum {
   // Between SERVICE_LIST_UNAVAILABLE ("could not be read at all") and
   // SERVICE_RETURN_ERROR ("read, and held no match"), which are not the only
   // two answers the SCM can give.
-  SERVICE_LIST_PARTIAL
+  SERVICE_LIST_PARTIAL, SERVICE_OFFLINE_CRYPTO_BUSY
 } ServiceReturnCode;
 
 

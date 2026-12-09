@@ -622,8 +622,8 @@ ServiceReturnCode isServerRunning(BOOL *running, BOOL mustDebug)
 
 // ----------------------------------------------------
 // Start the application using start-ds.bat
-// The functions returns SERVICE_RETURN_OK if we could start the server
-// and SERVICE_RETURN_ERROR otherwise.
+// Returns SERVICE_RETURN_OK, SERVICE_OFFLINE_CRYPTO_BUSY for temporary
+// startup contention, or SERVICE_RETURN_ERROR for other failures.
 // ----------------------------------------------------
 ServiceReturnCode doStartApplication(SERVICE_STATUS_HANDLE *serviceStatusHandle, DWORD *checkPoint)
 {
@@ -646,9 +646,7 @@ ServiceReturnCode doStartApplication(SERVICE_STATUS_HANDLE *serviceStatusHandle,
     if (createOk)
     {
       // At this point start-ds.bat has been launched.  Try to wait till it
-      // returns.  At the end of start-ds.bat we can be sure that the server (at
-      // least) tried to start: the script checks that the file created during
-      // startup is deleted (file logs\server.starting).
+      // returns the result from its own startup attempt.
       const DWORD STARTDS_WAIT_DEFAULT_VALUE = 300000;
       DWORD wait = STARTDS_WAIT_DEFAULT_VALUE;
       char * nWaitForStartDS = getenv("OPENDJ_WINDOWS_SERVICE_STARTDS_WAIT");
@@ -674,10 +672,16 @@ ServiceReturnCode doStartApplication(SERVICE_STATUS_HANDLE *serviceStatusHandle,
             (*checkPoint)++, wait + 30000, serviceStatusHandle);
       }
       waitOk = waitForProcess(&procInfo, wait, &startDSExit);
+      CloseHandle(procInfo.hThread);
+      CloseHandle(procInfo.hProcess);
       if (waitOk)
       {
         debug("doStartApplication: waited properly for process end.");
         debug("doStartApplication: exit code of script: %d", startDSExit);
+        if (startDSExit == OFFLINE_CRYPTO_IN_PROGRESS)
+        {
+          return SERVICE_OFFLINE_CRYPTO_BUSY;
+        }
         if (startDSExit != 0)
         {
           createOk = FALSE;
@@ -1308,13 +1312,13 @@ void serviceMain(int argc, char* argv[])
     if (code != SERVICE_RETURN_OK)
     {
       // start failed
+      DWORD serviceExit = code == SERVICE_OFFLINE_CRYPTO_BUSY ? OFFLINE_CRYPTO_IN_PROGRESS : (DWORD)-1;
       debugError("serviceMain: doStartApplication() failed");
-      code = SERVICE_RETURN_ERROR;
       _serviceCurStatus = SERVICE_STOPPED;
       updateServiceStatus (
         _serviceCurStatus,
         ERROR_SERVICE_SPECIFIC_ERROR,
-        -1,
+        serviceExit,
         CHECKPOINT_NO_ONGOING_OPERATION,
         TIMEOUT_NONE,
         _serviceStatusHandle);
@@ -1340,7 +1344,9 @@ void serviceMain(int argc, char* argv[])
   if (code == SERVICE_RETURN_OK)
   {
     BOOL updatedRunningStatus = FALSE;
-  DWORD returnValue;
+    DWORD returnValue;
+    // Check immediately after the launcher has already reported readiness.
+    DWORD pendingPollDelay = 0;
     int refreshPeriodSeconds = 10;
     char *refreshPeriodEnv = getenv("OPENDJ_WINDOWS_SERVICE_REFRESH_PERIOD");
     if (refreshPeriodEnv != NULL)
@@ -1373,8 +1379,8 @@ void serviceMain(int argc, char* argv[])
         }
         else
         {
-          returnValue = WaitForSingleObject (_terminationEvent,
-                                           refreshPeriodSeconds * 1000);
+          returnValue = WaitForSingleObject (_terminationEvent, pendingPollDelay);
+          pendingPollDelay = refreshPeriodSeconds * 1000;
         }
         if (returnValue == WAIT_OBJECT_0)
         {
@@ -2758,6 +2764,75 @@ static void freeInstanceDir()
   _instanceDir = NULL;
 }
 
+/* Request a service start as a client of the SCM. The SCM exposes the
+ * service-specific failure independently of the current instance lock state. */
+static int requestServiceStart(const char* serviceName, const char* seconds)
+{
+  SC_HANDLE manager;
+  SC_HANDLE service;
+  ULONGLONG timeout;
+  int result = 2;
+  if (!startupTimeout(seconds, &timeout))
+  {
+    return result;
+  }
+  manager = OpenSCManagerA(NULL, NULL, SC_MANAGER_CONNECT);
+  if (manager == NULL)
+  {
+    debugError("Could not open the service control manager: %lu.", GetLastError());
+    return result;
+  }
+  service = OpenServiceA(manager, serviceName, SERVICE_START | SERVICE_QUERY_STATUS);
+  if (service != NULL)
+  {
+    if (StartServiceA(service, 0, NULL) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING)
+    {
+      const ULONGLONG startTime = GetTickCount64();
+      for (;;)
+      {
+        SERVICE_STATUS_PROCESS status;
+        DWORD needed;
+        if (!QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, (LPBYTE)&status, sizeof(status), &needed))
+        {
+          debugError("Could not query the service status: %lu.", GetLastError());
+          break;
+        }
+        if (status.dwCurrentState == SERVICE_RUNNING)
+        {
+          result = 0;
+          break;
+        }
+        if (status.dwCurrentState == SERVICE_STOPPED)
+        {
+          if (status.dwWin32ExitCode == ERROR_SERVICE_SPECIFIC_ERROR
+              && status.dwServiceSpecificExitCode == OFFLINE_CRYPTO_IN_PROGRESS)
+          {
+            result = OFFLINE_CRYPTO_IN_PROGRESS;
+          }
+          break;
+        }
+        if (timeout != 0 && GetTickCount64() - startTime >= timeout)
+        {
+          debugError("Timed out waiting for service '%s' to start.", serviceName);
+          break;
+        }
+        Sleep(100);
+      }
+    }
+    else
+    {
+      debugError("Could not request a start for service '%s': %lu.", serviceName, GetLastError());
+    }
+    CloseServiceHandle(service);
+  }
+  else
+  {
+    debugError("Could not open service '%s': %lu.", serviceName, GetLastError());
+  }
+  CloseServiceHandle(manager);
+  return result;
+}
+
 // ---------------------------------------------------------------
 // Entry point for the opendj_service executable.  Dispatches to the
 // requested subcommand (create, state, remove, start, isrunning or
@@ -2861,6 +2936,18 @@ int main(int argc, char* argv[])
         // Called by the service control manager: run the service main loop.
         returnCode = startService();
         freeInstanceDir();
+      }
+    }
+    else if (strcmp(subcommand, "request-start") == 0)
+    {
+      if (argc < 4)
+      {
+        fprintf(stderr, "Subcommand request-start requires a service name and timeout.\n");
+        returnCode = 2;
+      }
+      else
+      {
+        returnCode = requestServiceStart(argv[2], argv[3]);
       }
     }
     else if (strcmp(subcommand, "isrunning") == 0)

@@ -13,6 +13,7 @@
  *
  * Copyright 2008-2009 Sun Microsystems, Inc.
  * Portions Copyright 2013-2015 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.tools;
 import static org.opends.messages.ToolMessages.*;
@@ -22,7 +23,10 @@ import static com.forgerock.opendj.util.OperatingSystem.*;
 
 import java.io.OutputStream;
 import java.io.PrintStream;
+import java.util.ArrayList;
+import java.util.List;
 
+import org.opends.server.core.DirectoryServer;
 import org.opends.server.loggers.JDKLogging;
 import org.opends.server.types.NullOutputStream;
 
@@ -42,24 +46,21 @@ public class StartWindowsService
   private static final int SERVICE_START_ERROR = 2;
 
   /**
-   * Invokes the net start on the service corresponding to this server.
+   * Starts the Windows service corresponding to this server.
    *
    * @param  args  The command-line arguments provided to this program.
    */
   public static void main(String[] args)
   {
-    System.exit(filterExitCode(startWindowsService(System.out, System.err)));
+    final String timeout = args.length == 0 ? String.valueOf(DirectoryServer.DEFAULT_TIMEOUT) : args[0];
+    System.exit(filterExitCode(startWindowsService(System.err, timeout)));
   }
 
   /**
-   * Invokes the net start on the service corresponding to this server, it
-   * writes information and error messages in the provided streams.
+   * Starts the Windows service corresponding to this server.
    *
-   * @return <CODE>SERVICE_START_SUCCESSFUL</CODE>,
-   *         <CODE>SERVICE_NOT_FOUND</CODE>,
-   *         <CODE>SERVICE_ALREADY_STARTED</CODE> or
-   *         <CODE>SERVICE_START_ERROR</CODE> depending on whether the service
-   *         could be stopped or not.
+   * @return The service startup result. Code 105 indicates temporary contention
+   *         with offline cryptographic initialization.
    * @param outStream
    *          The stream to write standard output messages.
    * @param errStream
@@ -67,7 +68,11 @@ public class StartWindowsService
    */
   public static int startWindowsService(OutputStream outStream, OutputStream errStream)
   {
-    NullOutputStream.wrapOrNullStream(outStream);
+    return startWindowsService(errStream, String.valueOf(DirectoryServer.DEFAULT_TIMEOUT));
+  }
+
+  private static int startWindowsService(OutputStream errStream, String timeout)
+  {
     PrintStream err = NullOutputStream.wrapOrNullStream(errStream);
     JDKLogging.disableLogging();
 
@@ -78,31 +83,27 @@ public class StartWindowsService
       return SERVICE_NOT_FOUND;
     }
 
-    String[] cmd;
+    List<String> command = new ArrayList<>();
     if (hasUAC())
     {
-      cmd= new String[] {
-          ConfigureWindowsService.getLauncherBinaryFullPath(),
-          ConfigureWindowsService.LAUNCHER_OPTION,
-          ConfigureWindowsService.getLauncherAdministratorBinaryFullPath(),
-          ConfigureWindowsService.LAUNCHER_OPTION,
-          "net",
-          "start",
-          serviceName
-      };
+      command.add(ConfigureWindowsService.getLauncherBinaryFullPath());
+      command.add("run-and-wait");
+      command.add(ConfigureWindowsService.getLauncherAdministratorBinaryFullPath());
+      command.add("run-and-wait");
     }
-    else
-    {
-      cmd= new String[] {
-          "net",
-          "start",
-          serviceName
-      };
-    }
-    /* Check if is a running service */
+    command.add(ConfigureWindowsService.getServiceExecutablePath());
+    command.add("request-start");
+    command.add(serviceName);
+    command.add(timeout);
     try
     {
-      return Runtime.getRuntime().exec(cmd).waitFor() == 0 ? SERVICE_START_SUCCESSFUL : SERVICE_START_ERROR;
+      int result = new ProcessBuilder(command).start().waitFor();
+      if (result == SERVICE_START_SUCCESSFUL || result == DirectoryServer.OFFLINE_CRYPTO_IN_PROGRESS)
+      {
+        return result;
+      }
+      printWrappedText(err, ERR_WINDOWS_SERVICE_START_ERROR.get());
+      return SERVICE_START_ERROR;
     }
     catch (Throwable t)
     {
