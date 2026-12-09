@@ -13,8 +13,7 @@
  *
  * Copyright 2008-2011 Sun Microsystems, Inc.
  * Portions Copyright 2011-2016 ForgeRock AS.
- * Portions Copyright 2024-2026 3A Systems,LLC.
- * Portions Copyright 2026 3A Systems, LLC.
+ * Portions Copyright 2024-2026 3A Systems, LLC.
  */
 package org.opends.server.workflowelement.localbackend;
 
@@ -400,6 +399,7 @@ public class LocalBackendModifyOperation
 
       checkIfCanceled(false);
 
+      boolean proxyAuthEvaluated = LocalBackendWorkflowElement.authorizeConfigRead(backend, this);
       currentEntry = backend.getEntry(entryDN);
       if (currentEntry == null)
       {
@@ -409,6 +409,10 @@ public class LocalBackendModifyOperation
         return;
       }
 
+      if (!proxyAuthEvaluated)
+      {
+        LocalBackendWorkflowElement.evaluateProxyAuthControls(this);
+      }
       processRequestControls();
 
       // Get the password policy state object for the entry that can be used
@@ -616,7 +620,6 @@ public class LocalBackendModifyOperation
    */
   private void processRequestControls() throws DirectoryException
   {
-    LocalBackendWorkflowElement.evaluateProxyAuthControls(this);
     LocalBackendWorkflowElement.removeAllDisallowedControls(entryDN, this);
 
     for (ListIterator<Control> iter = getRequestControls().listIterator(); iter.hasNext();)

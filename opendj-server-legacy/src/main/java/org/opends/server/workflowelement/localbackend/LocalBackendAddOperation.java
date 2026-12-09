@@ -13,8 +13,7 @@
  *
  * Copyright 2008-2010 Sun Microsystems, Inc.
  * Portions Copyright 2011-2016 ForgeRock AS.
- * Portions Copyright 2024-2025 3A Systems,LLC.
- * Portions Copyright 2026 3A Systems, LLC.
+ * Portions Copyright 2024-2026 3A Systems, LLC.
  */
 package org.opends.server.workflowelement.localbackend;
 
@@ -51,6 +50,7 @@ import org.opends.server.api.ClientConnection;
 import org.opends.server.api.PasswordStorageScheme;
 import org.opends.server.api.PasswordValidator;
 import org.opends.server.api.SynchronizationProvider;
+import org.opends.server.backends.ConfigurationBackend;
 import org.opends.server.controls.LDAPAssertionRequestControl;
 import org.opends.server.controls.LDAPPostReadRequestControl;
 import org.opends.server.controls.PasswordPolicyErrorType;
@@ -288,6 +288,9 @@ public class LocalBackendAddOperation
       // Check for a request to cancel this operation.
       checkIfCanceled(false);
 
+      final boolean canChangeConfigPrivileges = backend instanceof ConfigurationBackend
+          && clientConnection.hasPrivilege(Privilege.PRIVILEGE_CHANGE, this);
+      final boolean proxyAuthEvaluated = LocalBackendWorkflowElement.authorizeConfigRead(backend, this);
 
       // Invoke any conflict resolution processing that might be needed by the
       // synchronization provider.
@@ -388,11 +391,10 @@ public class LocalBackendAddOperation
       entry = new Entry(entryDN, objectClasses, userAttributes,
               operationalAttributes);
 
-      // Check to see if the entry includes a privilege specification. If so,
-      // then the requester must have the PRIVILEGE_CHANGE privilege.
+      // Adding privileges requires PRIVILEGE_CHANGE from the requester before proxy authorization.
       AttributeType privType = serverContext.getSchema().getAttributeType(OP_ATTR_PRIVILEGE_NAME);
-      if (entry.hasAttribute(privType)
-          && !clientConnection.hasPrivilege(Privilege.PRIVILEGE_CHANGE, this))
+      if (entry.hasAttribute(privType) && !(proxyAuthEvaluated ? canChangeConfigPrivileges
+          : clientConnection.hasPrivilege(Privilege.PRIVILEGE_CHANGE, this)))
       {
         appendErrorMessage(ERR_ADD_CHANGE_PRIVILEGE_INSUFFICIENT_PRIVILEGES.get());
         setResultCode(ResultCode.INSUFFICIENT_ACCESS_RIGHTS);
@@ -429,6 +431,10 @@ public class LocalBackendAddOperation
 
       // Check to see if there are any controls in the request. If so, then
       // see if there is any special processing required.
+      if (!proxyAuthEvaluated)
+      {
+        LocalBackendWorkflowElement.evaluateProxyAuthControls(this);
+      }
       processControls(parentDN);
 
       // Check to see if the client has permission to perform the add.
@@ -939,7 +945,6 @@ public class LocalBackendAddOperation
    */
   private void processControls(DN parentDN) throws DirectoryException
   {
-    LocalBackendWorkflowElement.evaluateProxyAuthControls(this);
     LocalBackendWorkflowElement.removeAllDisallowedControls(parentDN, this);
 
     for (Control c : getRequestControls())

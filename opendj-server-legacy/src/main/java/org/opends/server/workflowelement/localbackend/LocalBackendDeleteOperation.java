@@ -13,7 +13,7 @@
  *
  * Copyright 2008-2009 Sun Microsystems, Inc.
  * Portions Copyright 2011-2016 ForgeRock AS.
- * Portions Copyright 2022-2025 3A Systems, LLC.
+ * Portions Copyright 2022-2026 3A Systems, LLC.
  */
 package org.opends.server.workflowelement.localbackend;
 
@@ -209,6 +209,8 @@ public class LocalBackendDeleteOperation
         return;
       }
 
+      boolean proxyAuthEvaluated = LocalBackendWorkflowElement.authorizeConfigRead(backend, this);
+
       // Get the entry to delete. If it doesn't exist, then fail.
       entry = backend.getEntry(entryDN);
       if (entry == null)
@@ -229,6 +231,10 @@ public class LocalBackendDeleteOperation
 
       // Check to see if there are any controls in the request. If so, then
       // see if there is any special processing required.
+      if (!proxyAuthEvaluated)
+      {
+        LocalBackendWorkflowElement.evaluateProxyAuthControls(this);
+      }
       handleRequestControls();
 
       // FIXME: for now assume that this will check all permission
@@ -356,7 +362,6 @@ public class LocalBackendDeleteOperation
    */
   private void handleRequestControls() throws DirectoryException
   {
-    LocalBackendWorkflowElement.evaluateProxyAuthControls(this);
     LocalBackendWorkflowElement.removeAllDisallowedControls(entryDN, this);
 
     for (Control c : getRequestControls())

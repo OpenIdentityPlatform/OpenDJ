@@ -30,6 +30,7 @@ import org.forgerock.opendj.ldap.SearchScope;
 import org.forgerock.opendj.ldap.controls.RelaxRulesControl;
 import org.opends.server.api.AccessControlHandler;
 import org.opends.server.api.LocalBackend;
+import org.opends.server.backends.ConfigurationBackend;
 import org.opends.server.controls.LDAPPostReadRequestControl;
 import org.opends.server.controls.LDAPPostReadResponseControl;
 import org.opends.server.controls.LDAPPreReadRequestControl;
@@ -324,6 +325,31 @@ public class LocalBackendWorkflowElement
         }
       }
     }
+  }
+
+  /**
+   * Resolves proxy authorization and checks the effective user's privilege before the workflow
+   * reads configuration data or processes controls that depend on it.
+   *
+   * @param backend The backend targeted by the operation.
+   * @param operation The operation being authorized.
+   * @return Whether proxy authorization was evaluated for a configuration operation.
+   * @throws DirectoryException If the user lacks the configuration read privilege.
+   */
+  static boolean authorizeConfigRead(LocalBackend<?> backend, Operation operation) throws DirectoryException
+  {
+    if (!(backend instanceof ConfigurationBackend))
+    {
+      return false;
+    }
+
+    evaluateProxyAuthControls(operation);
+    if (!operation.getClientConnection().hasPrivilege(Privilege.CONFIG_READ, operation))
+    {
+      throw new DirectoryException(ResultCode.INSUFFICIENT_ACCESS_RIGHTS,
+          ERR_COMPARE_CONFIG_INSUFFICIENT_PRIVILEGES.get());
+    }
+    return true;
   }
 
   /**

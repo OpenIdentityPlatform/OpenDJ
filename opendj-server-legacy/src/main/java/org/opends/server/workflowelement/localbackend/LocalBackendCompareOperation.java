@@ -13,6 +13,7 @@
  *
  * Copyright 2008-2009 Sun Microsystems, Inc.
  * Portions Copyright 2011-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.workflowelement.localbackend;
 
@@ -34,8 +35,6 @@ import org.forgerock.opendj.ldap.DN;
 import org.forgerock.opendj.ldap.ResultCode;
 import org.opends.server.api.AccessControlHandler;
 import org.opends.server.api.LocalBackend;
-import org.opends.server.api.ClientConnection;
-import org.opends.server.backends.ConfigurationBackend;
 import org.opends.server.controls.LDAPAssertionRequestControl;
 import org.opends.server.core.AccessControlConfigManager;
 import org.opends.server.core.CompareOperation;
@@ -46,7 +45,6 @@ import org.opends.server.types.CanceledOperationException;
 import org.opends.server.types.Control;
 import org.opends.server.types.DirectoryException;
 import org.opends.server.types.Entry;
-import org.opends.server.types.Privilege;
 import org.opends.server.types.SearchFilter;
 import org.opends.server.types.operation.PostOperationCompareOperation;
 import org.opends.server.types.operation.PostResponseCompareOperation;
@@ -65,8 +63,6 @@ public class LocalBackendCompareOperation
 
   /** The backend in which the comparison is to be performed. */
   private LocalBackend<?> backend;
-  /** The client connection for this operation. */
-  private ClientConnection clientConnection;
   /** The DN of the entry to compare. */
   private DN entryDN;
   /** The entry to be compared. */
@@ -113,7 +109,6 @@ public class LocalBackendCompareOperation
       throws CanceledOperationException
   {
     this.backend = backend;
-    clientConnection  = getClientConnection();
 
     // Check for a request to cancel this operation.
     checkIfCanceled(false);
@@ -150,22 +145,13 @@ public class LocalBackendCompareOperation
     }
 
 
-    // If the target entry is in the server configuration, then make sure the
-    // requester has the CONFIG_READ privilege.
-    if (DirectoryServer.getInstance().getServerContext().getBackendConfigManager()
-          .getLocalBackendById(ConfigurationBackend.CONFIG_BACKEND_ID).handlesEntry(entryDN)
-        && !clientConnection.hasPrivilege(Privilege.CONFIG_READ, this))
-    {
-      appendErrorMessage(ERR_COMPARE_CONFIG_INSUFFICIENT_PRIVILEGES.get());
-      setResultCode(ResultCode.INSUFFICIENT_ACCESS_RIGHTS);
-      return;
-    }
-
     // Check for a request to cancel this operation.
     checkIfCanceled(false);
 
     try
     {
+      boolean proxyAuthEvaluated = LocalBackendWorkflowElement.authorizeConfigRead(backend, this);
+
       // Get the entry. If it does not exist, then fail.
       try
       {
@@ -191,6 +177,10 @@ public class LocalBackendCompareOperation
 
       // Check to see if there are any controls in the request. If so, then
       // see if there is any special processing required.
+      if (!proxyAuthEvaluated)
+      {
+        LocalBackendWorkflowElement.evaluateProxyAuthControls(this);
+      }
       handleRequestControls();
 
 
@@ -291,7 +281,6 @@ public class LocalBackendCompareOperation
    */
   private void handleRequestControls() throws DirectoryException
   {
-    LocalBackendWorkflowElement.evaluateProxyAuthControls(this);
     LocalBackendWorkflowElement.removeAllDisallowedControls(entryDN, this);
 
     for (Control c : getRequestControls())

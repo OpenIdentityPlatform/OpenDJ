@@ -313,7 +313,10 @@ public class LocalBackendSearchOperation
    */
   private void handleRequestControls() throws DirectoryException
   {
-    LocalBackendWorkflowElement.evaluateProxyAuthControls(this);
+    if (!LocalBackendWorkflowElement.authorizeConfigRead(backend, this))
+    {
+      LocalBackendWorkflowElement.evaluateProxyAuthControls(this);
+    }
     LocalBackendWorkflowElement.removeAllDisallowedControls(baseDN, this);
 
     for (Control c : getRequestControls())

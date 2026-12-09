@@ -30,14 +30,19 @@ import org.forgerock.opendj.server.config.meta.GlobalCfgDefn;
 import org.opends.server.DirectoryServerTestCase;
 import org.opends.server.TestCaseUtils;
 
+import org.opends.server.api.ClientConnection;
 import org.opends.server.api.LocalBackend;
+import org.opends.server.backends.ConfigurationBackend;
 import org.opends.server.backends.MemoryBackend;
+import org.opends.server.core.BackendConfigManager;
 import org.opends.server.core.DirectoryServer;
 import org.opends.server.core.PersistentSearch;
 import org.opends.server.protocols.internal.InternalClientConnection;
 import org.opends.server.protocols.internal.InternalSearchOperation;
 import org.opends.server.types.AcceptRejectWarn;
+import org.opends.server.types.AuthenticationInfo;
 import org.opends.server.types.Entry;
+import org.opends.server.types.Privilege;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
@@ -49,6 +54,10 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.fail;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 @Test(sequential = true)
 public class AliasTestCase extends DirectoryServerTestCase {
@@ -602,6 +611,39 @@ public class AliasTestCase extends DirectoryServerTestCase {
                                 i, isPersistentSearchRegistered(backend, "ou=psearch,o=test"), notified)
                         .isEqualTo("cn=changing,ou=psearch,o=test change " + i);
             }
+        }
+    }
+
+    @Test
+    public void test_config_alias_requires_config_read_before_lookup() throws Exception {
+        final DN targetBaseDN = DN.valueOf("o=config-alias-test");
+        final DN targetDN = DN.valueOf("cn=target,o=config-alias-test");
+        final ConfigurationBackend targetBackend = mock(ConfigurationBackend.class);
+        targetBackend.setBackendID("config-alias-test");
+
+        final Entry alias = mock(Entry.class);
+        when(alias.getName()).thenReturn(DN.valueOf("cn=alias,o=test"));
+        when(alias.isAlias()).thenReturn(true);
+        when(alias.getAliasedDN()).thenReturn(targetDN);
+
+        final ClientConnection client = mock(ClientConnection.class);
+        when(client.getAuthenticationInfo()).thenReturn(new AuthenticationInfo());
+        final InternalSearchOperation search = new InternalSearchOperation(
+                client, InternalClientConnection.nextOperationID(), InternalClientConnection.nextMessageID(),
+                org.opends.server.protocols.internal.Requests.newSearchRequest(DN.valueOf("o=test"),
+                        SearchScope.WHOLE_SUBTREE).setDereferenceAliasesPolicy(DereferenceAliasesPolicy.ALWAYS));
+        when(client.hasPrivilege(Privilege.CONFIG_READ, search)).thenReturn(false, true);
+
+        final BackendConfigManager manager = TestCaseUtils.getServerContext().getBackendConfigManager();
+        manager.registerBaseDN(targetBaseDN, targetBackend, true);
+        try {
+            assertThat(search.returnEntry(alias, null, false)).isTrue();
+            verify(targetBackend, never()).getEntry(targetDN);
+
+            assertThat(search.returnEntry(alias, null, false)).isTrue();
+            verify(targetBackend).getEntry(targetDN);
+        } finally {
+            manager.deregisterBaseDN(targetBaseDN);
         }
     }
 

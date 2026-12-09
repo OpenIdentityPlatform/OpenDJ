@@ -328,6 +328,8 @@ public class LocalBackendModifyDNOperation
       // Check for a request to cancel this operation.
       checkIfCanceled(false);
 
+      boolean proxyAuthEvaluated = LocalBackendWorkflowElement.authorizeConfigRead(currentBackend, this);
+
       // Get the current entry from the appropriate backend. If it doesn't
       // exist, then fail.
       currentEntry = currentBackend.getEntry(entryDN);
@@ -344,6 +346,10 @@ public class LocalBackendModifyDNOperation
 
       // Check to see if there are any controls in the request. If so, then
       // see if there is any special processing required.
+      if (!proxyAuthEvaluated)
+      {
+        LocalBackendWorkflowElement.evaluateProxyAuthControls(this);
+      }
       handleRequestControls();
 
       // Check to see if the client has permission to perform the
@@ -504,7 +510,6 @@ public class LocalBackendModifyDNOperation
    */
   private void handleRequestControls() throws DirectoryException
   {
-    LocalBackendWorkflowElement.evaluateProxyAuthControls(this);
     LocalBackendWorkflowElement.removeAllDisallowedControls(entryDN, this);
 
     for (ListIterator<Control> iter = getRequestControls().listIterator(); iter.hasNext();)

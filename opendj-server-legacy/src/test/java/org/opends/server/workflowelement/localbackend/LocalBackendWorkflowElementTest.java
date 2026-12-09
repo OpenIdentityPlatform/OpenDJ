@@ -13,25 +13,52 @@
  *
  * Copyright 2006-2010 Sun Microsystems, Inc.
  * Portions Copyright 2011-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.workflowelement.localbackend;
 
+import java.util.ArrayList;
+import java.util.List;
+
 import org.forgerock.opendj.ldap.DN;
 import org.forgerock.opendj.ldap.ModificationType;
+import org.forgerock.opendj.ldap.RDN;
 import org.forgerock.opendj.ldap.ResultCode;
 import org.forgerock.opendj.ldap.SearchScope;
 import org.forgerock.opendj.ldap.requests.ModifyRequest;
 import org.forgerock.opendj.ldap.requests.Requests;
 import org.opends.server.DirectoryServerTestCase;
 import org.opends.server.TestCaseUtils;
+import org.opends.server.api.ClientConnection;
+import org.opends.server.backends.ConfigurationBackend;
+import org.opends.server.controls.LDAPAssertionRequestControl;
+import org.opends.server.core.AddOperationBasis;
+import org.opends.server.core.BackendConfigManager;
+import org.opends.server.core.DeleteOperationBasis;
+import org.opends.server.core.ModifyDNOperationBasis;
 import org.opends.server.core.ModifyOperation;
+import org.opends.server.core.ModifyOperationBasis;
 import org.opends.server.core.SearchOperation;
 import org.opends.server.protocols.internal.SearchRequest;
+import org.opends.server.protocols.ldap.LDAPFilter;
+import org.opends.server.types.Attributes;
+import org.opends.server.types.AuthenticationInfo;
+import org.opends.server.types.Control;
 import org.opends.server.types.DirectoryException;
+import org.opends.server.types.Entry;
+import org.opends.server.types.Modification;
+import org.opends.server.types.Operation;
+import org.opends.server.types.OperationType;
+import org.opends.server.types.Privilege;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static java.util.Collections.singletonList;
 import static org.forgerock.opendj.ldap.ModificationType.*;
+import static org.mockito.Matchers.any;
+import static org.mockito.Matchers.eq;
+import static org.mockito.Mockito.*;
 import static org.opends.server.config.ConfigConstants.*;
 import static org.opends.server.protocols.internal.InternalClientConnection.*;
 import static org.opends.server.protocols.internal.Requests.*;
@@ -46,6 +73,88 @@ public class LocalBackendWorkflowElementTest extends DirectoryServerTestCase
   public void setUp() throws Exception
   {
     TestCaseUtils.startServer();
+  }
+
+  @DataProvider
+  public Object[][] configurationWriteOperations()
+  {
+    return new Object[][] {
+        { OperationType.ADD },
+        { OperationType.DELETE },
+        { OperationType.MODIFY },
+        { OperationType.MODIFY_DN }
+    };
+  }
+
+  @Test(dataProvider = "configurationWriteOperations")
+  public void testConfigReadDeniedBeforeWriteReads(OperationType operationType) throws Exception
+  {
+    ClientConnection connection = mock(ClientConnection.class);
+    when(connection.getAuthenticationInfo()).thenReturn(new AuthenticationInfo());
+    when(connection.hasPrivilege(eq(Privilege.CONFIG_READ), any(Operation.class))).thenReturn(false);
+
+    ConfigurationBackend backend = mock(ConfigurationBackend.class);
+    backend.setBackendID("config-write-order-test");
+    DN baseDN = DN.valueOf("o=config-write-order-test");
+    DN entryDN = baseDN.child(RDN.valueOf("cn=example"));
+
+    LDAPAssertionRequestControl assertion = spy(new LDAPAssertionRequestControl(true, mock(LDAPFilter.class)));
+    List<Control> controls = new ArrayList<>();
+    controls.add(assertion);
+
+    // Route target and parent lookups through the same mock as the local workflow.
+    BackendConfigManager manager = TestCaseUtils.getServerContext().getBackendConfigManager();
+    manager.registerBaseDN(baseDN, backend, true);
+    try
+    {
+      Operation operation = processConfigurationWrite(operationType, connection, controls, entryDN, backend);
+
+      verify(connection).hasPrivilege(Privilege.CONFIG_READ, operation);
+      assertEquals(operation.getResultCode(), ResultCode.INSUFFICIENT_ACCESS_RIGHTS);
+      verify(backend, never()).entryExists(any(DN.class));
+      verify(backend, never()).getEntry(any(DN.class));
+      verify(assertion, never()).getSearchFilter();
+    }
+    finally
+    {
+      manager.deregisterBaseDN(baseDN);
+    }
+  }
+
+  private Operation processConfigurationWrite(OperationType operationType, ClientConnection connection,
+      List<Control> controls, DN entryDN, ConfigurationBackend backend) throws Exception
+  {
+    long operationID = nextOperationID();
+    int messageID = nextMessageID();
+    switch (operationType)
+    {
+    case ADD:
+      Entry entry = TestCaseUtils.makeEntry(
+          "dn: " + entryDN, "objectClass: top", "objectClass: person", "cn: example", "sn: example");
+      LocalBackendAddOperation add =
+          new LocalBackendAddOperation(new AddOperationBasis(connection, operationID, messageID, controls, entry));
+      add.processLocalAdd(backend);
+      return add;
+    case DELETE:
+      LocalBackendDeleteOperation delete = new LocalBackendDeleteOperation(
+          new DeleteOperationBasis(connection, operationID, messageID, controls, entryDN));
+      delete.processLocalDelete(backend);
+      return delete;
+    case MODIFY:
+      List<Modification> modifications = singletonList(new Modification(REPLACE, Attributes.create("description", "new")));
+      LocalBackendModifyOperation modify = new LocalBackendModifyOperation(
+          new ModifyOperationBasis(connection, operationID, messageID, controls, entryDN, modifications));
+      modify.processLocalModify(backend);
+      return modify;
+    case MODIFY_DN:
+      LocalBackendModifyDNOperation modifyDN = new LocalBackendModifyDNOperation(
+          new ModifyDNOperationBasis(connection, operationID, messageID, controls, entryDN,
+              RDN.valueOf("cn=renamed"), true, null));
+      modifyDN.processLocalModifyDN(backend);
+      return modifyDN;
+    default:
+      throw new AssertionError(operationType);
+    }
   }
 
   /**

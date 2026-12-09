@@ -13,7 +13,7 @@
  *
  * Copyright 2007-2010 Sun Microsystems, Inc.
  * Portions Copyright 2011-2016 ForgeRock AS.
- * Portions Copyright 2026 3A Systems, LLC
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.types;
 
@@ -43,6 +43,7 @@ import org.opends.server.api.ClientConnection;
 import org.opends.server.backends.task.Task;
 import org.opends.server.backends.task.TaskBackend;
 import org.opends.server.backends.task.TaskState;
+import org.opends.server.controls.LDAPAssertionRequestControl;
 import org.opends.server.controls.ProxiedAuthV1Control;
 import org.opends.server.controls.ProxiedAuthV2Control;
 import org.opends.server.core.AddOperation;
@@ -60,6 +61,8 @@ import org.opends.server.protocols.internal.InternalClientConnection;
 import org.opends.server.protocols.internal.InternalSearchOperation;
 import org.opends.server.protocols.internal.Requests;
 import org.opends.server.protocols.internal.SearchRequest;
+import org.opends.server.protocols.ldap.LDAPControl;
+import org.opends.server.protocols.ldap.LDAPFilter;
 import com.forgerock.opendj.ldap.tools.LDAPModify;
 import com.forgerock.opendj.ldap.tools.LDAPPasswordModify;
 import com.forgerock.opendj.ldap.tools.LDAPSearch;
@@ -78,6 +81,7 @@ import static org.opends.server.protocols.internal.Requests.*;
 import static org.opends.server.types.NullOutputStream.nullPrintStream;
 import static org.opends.server.types.Privilege.*;
 import static org.opends.server.util.CollectionUtils.*;
+import static org.opends.server.util.ServerConstants.OID_LDAP_ASSERTION;
 import static org.testng.Assert.*;
 
 /**
@@ -182,6 +186,8 @@ public class PrivilegeTestCase extends TypesTestCase
       "ds-privilege-name: bypass-acl",
       "ds-privilege-name: unindexed-search",
       "ds-privilege-name: subentry-write",
+      "aci: (version 3.0; acl \"Proxy ACI User\"; allow (proxy) " +
+           "userdn=\"ldap:///cn=Proxy ACI User,o=test\";)",
       "ds-pwp-password-policy-dn: cn=Clear UserPassword Policy," +
            "cn=Password Policies,cn=config",
       "",
@@ -412,6 +418,28 @@ public class PrivilegeTestCase extends TypesTestCase
     assertPrivilege(searchOperation.getResultCode(), hasPrivilege);
   }
 
+  @Test(dataProvider = "testdata")
+  public void testConfigReadSearchBeforeAssertionDecoding(InternalClientConnection conn, boolean hasPrivilege)
+  {
+    // An Assertion with no control value cannot be decoded or evaluated.
+    SearchRequest request = Requests.newSearchRequest(DN.valueOf("cn=config"), SearchScope.BASE_OBJECT)
+        .addControl(new LDAPControl(OID_LDAP_ASSERTION, true));
+
+    InternalSearchOperation searchOperation = conn.processSearch(request);
+    assertEquals(searchOperation.getResultCode(), hasPrivilege ? PROTOCOL_ERROR : INSUFFICIENT_ACCESS_RIGHTS);
+  }
+
+  @Test
+  public void testConfigReadSearchWithAssertion() throws Exception
+  {
+    SearchRequest request = Requests.newSearchRequest(DN.valueOf("cn=config"), SearchScope.BASE_OBJECT)
+        .addControl(new LDAPAssertionRequestControl(true, LDAPFilter.decode("(objectClass=*)")));
+
+    InternalSearchOperation searchOperation = InternalClientConnection.getRootConnection().processSearch(request);
+    assertEquals(searchOperation.getResultCode(), SUCCESS);
+    assertEquals(searchOperation.getSearchEntries().size(), 1);
+  }
+
   /**
    * Tests to ensure that unindexed search operations properly respect the
    * UNINDEXED_SEARCH privilege.
@@ -478,6 +506,20 @@ public class PrivilegeTestCase extends TypesTestCase
     {
       assertEquals(compareOperation.getResultCode(), INSUFFICIENT_ACCESS_RIGHTS);
     }
+  }
+
+  @Test
+  public void testConfigReadCompareUsesProxyAuthorization() throws Exception
+  {
+    InternalClientConnection conn = newConn("cn=Proxy ACI User,o=test", false);
+    assertFalse(conn.hasPrivilege(Privilege.CONFIG_READ, null));
+
+    List<Control> controls = newArrayList(new ProxiedAuthV2Control(ByteString.valueOfUtf8("dn:cn=Privileged User,o=test")));
+    CompareOperation compareOperation = new CompareOperationBasis(conn, nextOperationID(), nextMessageID(),
+        controls, DN.valueOf("cn=config"), AttributeDescription.valueOf("cn"), ByteString.valueOfUtf8("config"));
+
+    compareOperation.run();
+    assertEquals(compareOperation.getResultCode(), COMPARE_TRUE);
   }
 
 

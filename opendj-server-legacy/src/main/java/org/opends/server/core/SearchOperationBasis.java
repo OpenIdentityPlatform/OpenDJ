@@ -34,7 +34,9 @@ import org.forgerock.opendj.ldap.schema.CoreSchema;
 import org.opends.server.api.AccessControlHandler;
 import org.opends.server.api.AuthenticationPolicyState;
 import org.opends.server.api.ClientConnection;
+import org.opends.server.api.LocalBackend;
 import org.opends.server.api.plugin.PluginResult;
+import org.opends.server.backends.ConfigurationBackend;
 import org.opends.server.controls.AccountUsableResponseControl;
 import org.opends.server.controls.MatchedValuesControl;
 import org.opends.server.protocols.ldap.LDAPFilter;
@@ -48,6 +50,7 @@ import org.opends.server.types.Control;
 import org.opends.server.types.DirectoryException;
 import org.opends.server.types.Entry;
 import org.opends.server.types.OperationType;
+import org.opends.server.types.Privilege;
 import org.opends.server.types.RawFilter;
 import org.opends.server.types.SearchFilter;
 import org.opends.server.types.SearchResultEntry;
@@ -799,7 +802,15 @@ public class SearchOperationBasis
       // getAliasedDN() parses the aliasedObjectName value, which throws the unchecked
       // LocalizedIllegalArgumentException when that value is not a valid DN.
       aliasedDN = alias.getAliasedDN();
-      aliasedEntry = DirectoryServer.getEntry(aliasedDN);
+      LocalBackend<?> targetBackend = DirectoryServer.getInstance().getServerContext().getBackendConfigManager()
+          .findLocalBackendForEntry(aliasedDN);
+      // Alias resolution fetches the target directly, outside the backend's search authorization.
+      if (targetBackend instanceof ConfigurationBackend
+          && !getClientConnection().hasPrivilege(Privilege.CONFIG_READ, this))
+      {
+        return true;
+      }
+      aliasedEntry = targetBackend != null ? targetBackend.getEntry(aliasedDN) : null;
     }
     catch (DirectoryException | LocalizedIllegalArgumentException e)
     {
