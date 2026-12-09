@@ -44,6 +44,7 @@ import com.google.common.io.Resources;
 import com.forgerock.opendj.cli.TableBuilder;
 import com.forgerock.opendj.cli.TablePrinter;
 import com.forgerock.opendj.cli.TableSerializer;
+import org.forgerock.i18n.LocalizableMessage;
 import org.forgerock.opendj.ldap.*;
 import org.forgerock.opendj.ldap.schema.AttributeType;
 import org.forgerock.opendj.ldap.schema.CoreSchema;
@@ -76,6 +77,7 @@ import org.opends.server.protocols.internal.SearchRequest;
 import org.opends.server.types.Attribute;
 import org.opends.server.types.BackupConfig;
 import org.opends.server.types.BackupDirectory;
+import org.opends.server.types.CanceledOperationException;
 import org.opends.server.types.DirectoryException;
 import org.opends.server.types.Entry;
 import org.opends.server.types.LDIFExportConfig;
@@ -901,6 +903,156 @@ public abstract class PluggableBackendImplTestCase<C extends PluggableBackendCfg
       AddOperation op = mock(AddOperation.class);
       backend.addEntry(deletedEntry, op);
     }
+  }
+
+  @Test
+  public void testSubtreeDeleteAuthorizesAllEntriesBeforeChangingStorage() throws Exception
+  {
+    DN parent = testBaseDN.child(RDN.valueOf("ou=delete-check"));
+    DN child = parent.child(RDN.valueOf("ou=child"));
+    DN grandchild = child.child(RDN.valueOf("ou=grandchild"));
+    addSubtreeDeleteTestEntry(parent);
+    addSubtreeDeleteTestEntry(child);
+    addSubtreeDeleteTestEntry(grandchild);
+
+    DeleteOperation operation = mock(DeleteOperation.class);
+    when(operation.getRequestControl(SubtreeDeleteControl.DECODER)).thenReturn(new SubtreeDeleteControl(true));
+    try
+    {
+      try
+      {
+        backend.deleteSubtree(parent, operation, entry ->
+        {
+          if (entry.getName().equals(grandchild))
+          {
+            throw new DirectoryException(ResultCode.INSUFFICIENT_ACCESS_RIGHTS,
+                LocalizableMessage.raw("Deletion denied by test policy"));
+          }
+        });
+        fail("The authorization failure should abort the entire delete");
+      }
+      catch (DirectoryException e)
+      {
+        assertEquals(e.getResultCode(), ResultCode.INSUFFICIENT_ACCESS_RIGHTS);
+        assertTrue(backend.entryExists(parent));
+        assertTrue(backend.entryExists(child));
+        assertTrue(backend.entryExists(grandchild));
+      }
+
+      Set<DN> checked = new HashSet<>();
+      backend.deleteSubtree(parent, operation, entry -> checked.add(entry.getName()));
+      assertEquals(checked, new HashSet<>(Arrays.asList(child, grandchild)));
+      assertFalse(backend.entryExists(parent));
+      assertFalse(backend.entryExists(child));
+      assertFalse(backend.entryExists(grandchild));
+    }
+    finally
+    {
+      if (backend.entryExists(parent))
+      {
+        backend.deleteEntry(parent, operation);
+      }
+    }
+  }
+
+  @Test
+  public void testSubtreeDeleteRejectsChangesDuringAuthorization() throws Exception
+  {
+    DN parent = testBaseDN.child(RDN.valueOf("ou=delete-snapshot"));
+    DN child = parent.child(RDN.valueOf("ou=child"));
+    DN added = parent.child(RDN.valueOf("ou=added"));
+    Entry addedEntry = subtreeDeleteTestEntry(added);
+    addSubtreeDeleteTestEntry(parent);
+    addSubtreeDeleteTestEntry(child);
+    DeleteOperation operation = mock(DeleteOperation.class);
+    when(operation.getRequestControl(SubtreeDeleteControl.DECODER)).thenReturn(new SubtreeDeleteControl(true));
+    try
+    {
+      backend.deleteSubtree(parent, operation, entry ->
+      {
+        try
+        {
+          backend.addEntry(addedEntry, mock(AddOperation.class));
+        }
+        catch (CanceledOperationException e)
+        {
+          throw new AssertionError(e);
+        }
+      });
+      fail("Deletion should be refused when the authorized subtree changes");
+    }
+    catch (DirectoryException e)
+    {
+      assertEquals(e.getResultCode(), ResultCode.BUSY);
+      assertTrue(backend.entryExists(parent));
+      assertTrue(backend.entryExists(child));
+      assertTrue(backend.entryExists(added));
+    }
+    finally
+    {
+      if (backend.entryExists(parent))
+      {
+        backend.deleteEntry(parent, operation);
+      }
+    }
+  }
+
+  @Test
+  public void testSubtreeDeleteRejectsSubordinateContentChangesDuringAuthorization() throws Exception
+  {
+    DN parent = testBaseDN.child(RDN.valueOf("ou=delete-content-check"));
+    DN child = parent.child(RDN.valueOf("ou=child"));
+    addSubtreeDeleteTestEntry(parent);
+    addSubtreeDeleteTestEntry(child);
+
+    Entry original = backend.getEntry(child);
+    Entry updated = original.duplicate(false);
+    String description = "Updated during authorization";
+    List<Modification> modifications = List.of(new Modification(ADD, create("description", description)));
+    updated.applyModifications(modifications);
+    ModifyOperation modify = mock(ModifyOperation.class);
+    when(modify.getModifications()).thenReturn(modifications);
+
+    DeleteOperation delete = mock(DeleteOperation.class);
+    when(delete.getRequestControl(SubtreeDeleteControl.DECODER)).thenReturn(new SubtreeDeleteControl(true));
+    try
+    {
+      DirectoryException rejected = expectThrows(DirectoryException.class, () -> backend.deleteSubtree(parent, delete,
+          entry ->
+          {
+            try
+            {
+              backend.replaceEntry(original, updated, modify);
+            }
+            catch (CanceledOperationException e)
+            {
+              throw new AssertionError(e);
+            }
+          }));
+      assertEquals(rejected.getResultCode(), ResultCode.BUSY);
+      assertTrue(backend.entryExists(parent));
+      Entry remaining = backend.getEntry(child);
+      assertNotNull(remaining);
+      assertTrue(remaining.hasValue(CoreSchema.getDescriptionAttributeType(), ByteString.valueOfUtf8(description)));
+    }
+    finally
+    {
+      if (backend.entryExists(parent))
+      {
+        backend.deleteEntry(parent, delete);
+      }
+    }
+  }
+
+  private void addSubtreeDeleteTestEntry(DN dn) throws Exception
+  {
+    backend.addEntry(subtreeDeleteTestEntry(dn), mock(AddOperation.class));
+  }
+
+  private Entry subtreeDeleteTestEntry(DN dn) throws Exception
+  {
+    return TestCaseUtils.makeEntry("dn: " + dn, "objectClass: organizationalUnit",
+        "ou: " + dn.rdn().getFirstAVA().getAttributeValue());
   }
 
   private void deleteEntry(DN dn) throws Exception

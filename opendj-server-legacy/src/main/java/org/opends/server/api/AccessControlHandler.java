@@ -261,6 +261,20 @@ public abstract class AccessControlHandler
 
 
   /**
+   * Indicates whether the delete operation's authorization identity can delete a subordinate entry.
+   * Access control handlers that do not implement this check deny subordinate deletion.
+   *
+   * @param deleteOperation the original delete operation
+   * @param subordinate the entry to authorize for deletion
+   * @return whether the subordinate can be deleted
+   * @throws DirectoryException if the authorization check fails
+   */
+  public boolean isAllowed(DeleteOperation deleteOperation, Entry subordinate) throws DirectoryException
+  {
+    return false;
+  }
+
+  /**
    * Indicates whether the provided extended operation is allowed
    * based on the access control configuration. This method should not
    * alter the provided extended operation in any way.

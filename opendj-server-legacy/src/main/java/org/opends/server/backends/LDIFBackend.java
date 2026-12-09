@@ -566,8 +566,34 @@ public class LDIFBackend
   }
 
   @Override
-  public void deleteEntry(DN entryDN, DeleteOperation deleteOperation)
-         throws DirectoryException
+  public void deleteEntry(DN entryDN, DeleteOperation deleteOperation) throws DirectoryException
+  {
+    deleteEntry(entryDN, deleteOperation, null);
+  }
+
+  @Override
+  public void deleteSubtree(DN entryDN, DeleteOperation deleteOperation, SubordinateDeleteCheck check)
+      throws DirectoryException
+  {
+    final Map<DN, Entry> authorized;
+    backendLock.readLock().lock();
+    try
+    {
+      authorized = snapshotSubordinates(entryDN, childDNs, entryMap);
+    }
+    finally
+    {
+      backendLock.readLock().unlock();
+    }
+    for (Entry entry : authorized.values())
+    {
+      check.check(entry);
+    }
+    deleteEntry(entryDN, deleteOperation, authorized);
+  }
+
+  private void deleteEntry(DN entryDN, DeleteOperation deleteOperation, Map<DN, Entry> authorized)
+      throws DirectoryException
   {
     backendLock.writeLock().lock();
 
@@ -597,59 +623,38 @@ public class LDIFBackend
         throw new DirectoryException(ResultCode.NO_SUCH_OBJECT, m, matchedDN, null);
       }
 
-      // See if the target entry has any children.  If so, then we'll only
-      // delete it if the request contains the subtree delete control (in
-      // which case we'll delete the entire subtree).
-      Set<DN> childDNSet = childDNs.get(entryDN);
-      if (childDNSet == null || childDNSet.isEmpty())
+      Set<DN> children = childDNs.get(entryDN);
+      boolean subtreeDelete = deleteOperation != null
+          && deleteOperation.getRequestControl(SubtreeDeleteControl.DECODER) != null;
+      if (children != null && !children.isEmpty() && !subtreeDelete)
       {
-        entryMap.remove(entryDN);
-        childDNs.remove(entryDN);
+        throw new DirectoryException(ResultCode.NOT_ALLOWED_ON_NONLEAF,
+            ERR_LDIF_BACKEND_DELETE_NONLEAF.get(entryDN));
+      }
 
-        if (parentDN != null)
+      if (subtreeDelete)
+      {
+        Map<DN, Entry> subordinates = snapshotSubordinates(entryDN, childDNs, entryMap);
+        verifySubordinates(entryDN, authorized, subordinates);
+        for (DN subordinate : subordinates.keySet())
         {
-          Set<DN> parentChildren = childDNs.get(parentDN);
-          if (parentChildren != null)
-          {
-            parentChildren.remove(entryDN);
-            if (parentChildren.isEmpty())
-            {
-              childDNs.remove(parentDN);
-            }
-          }
+          entryMap.remove(subordinate);
+          childDNs.remove(subordinate);
         }
       }
-      else
+
+      entryMap.remove(entryDN);
+      childDNs.remove(entryDN);
+      if (parentDN != null)
       {
-        boolean subtreeDelete = deleteOperation != null
-            && deleteOperation
-                .getRequestControl(SubtreeDeleteControl.DECODER) != null;
-
-        if (! subtreeDelete)
+        Set<DN> parentChildren = childDNs.get(parentDN);
+        if (parentChildren != null)
         {
-          LocalizableMessage m = ERR_LDIF_BACKEND_DELETE_NONLEAF.get(entryDN);
-          throw new DirectoryException(ResultCode.NOT_ALLOWED_ON_NONLEAF, m);
-        }
-
-        entryMap.remove(entryDN);
-        childDNs.remove(entryDN);
-
-        if (parentDN != null)
-        {
-          Set<DN> parentChildren = childDNs.get(parentDN);
-          if (parentChildren != null)
+          parentChildren.remove(entryDN);
+          if (parentChildren.isEmpty())
           {
-            parentChildren.remove(entryDN);
-            if (parentChildren.isEmpty())
-            {
-              childDNs.remove(parentDN);
-            }
+            childDNs.remove(parentDN);
           }
-        }
-
-        for (DN childDN : childDNSet)
-        {
-          subtreeDelete(childDN);
         }
       }
 
@@ -658,27 +663,6 @@ public class LDIFBackend
     finally
     {
       backendLock.writeLock().unlock();
-    }
-  }
-
-  /**
-   * Removes the specified entry and any subordinates that it may have from
-   * the backend.  This method assumes that the caller holds the backend write
-   * lock.
-   *
-   * @param  entryDN  The DN of the entry to remove, along with all of its
-   *                  subordinate entries.
-   */
-  private void subtreeDelete(DN entryDN)
-  {
-    entryMap.remove(entryDN);
-    Set<DN> childDNSet = childDNs.remove(entryDN);
-    if (childDNSet != null)
-    {
-      for (DN childDN : childDNSet)
-      {
-        subtreeDelete(childDN);
-      }
     }
   }
 

@@ -13,6 +13,7 @@
  *
  * Copyright 2006-2010 Sun Microsystems, Inc.
  * Portions Copyright 2014-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.backends.pluggable;
 
@@ -151,7 +152,12 @@ class DN2ID extends AbstractTree
   }
 
   SequentialCursor<Void, EntryID> openSubordinatesCursor(ReadableTransaction txn, DN dn) {
-    return transformKeysAndValues(new SubtreeCursor(openCursor0(txn, dn)), TO_VOID_KEY, TO_ENTRY_ID);
+    return transformKeysAndValues(openSubordinateRecords(txn, dn), TO_VOID_KEY, TO_ENTRY_ID);
+  }
+
+  SequentialCursor<ByteString, ByteString> openSubordinateRecords(ReadableTransaction txn, DN dn)
+  {
+    return new SubtreeCursor(openCursor0(txn, dn));
   }
 
   List<Pair<Long, Long>> renameSubtree(WriteableTransaction txn,

@@ -23,8 +23,13 @@ import java.util.List;
 import com.forgerock.opendj.ldap.tools.LDAPDelete;
 import org.forgerock.i18n.LocalizableMessage;
 import org.forgerock.opendj.ldap.ByteString;
+import org.forgerock.opendj.ldap.Connection;
 import org.forgerock.opendj.ldap.DN;
+import org.forgerock.opendj.ldap.LDAPConnectionFactory;
+import org.forgerock.opendj.ldap.LdapException;
 import org.forgerock.opendj.ldap.ResultCode;
+import org.forgerock.opendj.ldap.controls.ProxiedAuthV2RequestControl;
+import org.forgerock.opendj.ldap.controls.SubtreeDeleteRequestControl;
 import org.forgerock.opendj.server.config.meta.GlobalCfgDefn;
 import org.opends.server.TestCaseUtils;
 import org.opends.server.api.LocalBackend;
@@ -44,6 +49,7 @@ import org.opends.server.workflowelement.localbackend.LocalBackendDeleteOperatio
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.Test;
 
+import static org.forgerock.opendj.ldap.requests.Requests.newDeleteRequest;
 import static org.opends.server.TestCaseUtils.*;
 import static org.opends.server.core.AddOperationTestCase.setWritabilityMode;
 import static org.opends.server.protocols.internal.InternalClientConnection.*;
@@ -265,6 +271,82 @@ public class DeleteOperationTestCase extends OperationTestCase
   }
 
 
+
+  @Test
+  public void testSubtreeDeleteUsesProxiedAuthorizationIdentity() throws Exception
+  {
+    TestCaseUtils.initializeTestBackend(true);
+    String proxyDN = "cn=proxy,o=test";
+    String restrictedDN = "cn=restricted,o=test";
+    String allowedDN = "cn=allowed,o=test";
+    DN parent = DN.valueOf("ou=delete-authorization,o=test");
+    DN child = DN.valueOf("ou=child," + parent);
+    DN grandchild = DN.valueOf("ou=grandchild," + child);
+    List<DN> subtree = List.of(parent, child, grandchild);
+    String userRule = " userdn=\"ldap:///" + restrictedDN + " || ldap:///" + allowedDN + "\";)";
+
+    try (LDAPConnectionFactory factory = new LDAPConnectionFactory("localhost", getServerLdapPort());
+         Connection conn = factory.getConnection())
+    {
+      TestCaseUtils.addEntries(
+          "dn: " + proxyDN,
+          "objectClass: inetOrgPerson",
+          "cn: proxy",
+          "sn: proxy",
+          "userPassword: password",
+          "ds-privilege-name: proxied-auth",
+          "ds-privilege-name: bypass-acl",
+          "",
+          "dn: " + restrictedDN,
+          "objectClass: inetOrgPerson",
+          "cn: restricted",
+          "sn: restricted",
+          "",
+          "dn: " + allowedDN,
+          "objectClass: inetOrgPerson",
+          "cn: allowed",
+          "sn: allowed",
+          "",
+          "dn: " + parent,
+          "objectClass: organizationalUnit",
+          "ou: delete-authorization",
+          "aci: (targetcontrol=\"" + SubtreeDeleteRequestControl.OID + "\")"
+              + "(version 3.0; acl \"Allow subtree delete control\"; allow(read)" + userRule,
+          "aci: (version 3.0; acl \"Allow delete in subtree\"; allow(delete)" + userRule,
+          "",
+          "dn: " + child,
+          "objectClass: organizationalUnit",
+          "ou: child",
+          "",
+          "dn: " + grandchild,
+          "objectClass: organizationalUnit",
+          "ou: grandchild",
+          "aci: (version 3.0; acl \"Protect grandchild\"; deny(delete) userdn=\"ldap:///" + restrictedDN + "\";)");
+
+      conn.bind(proxyDN, "password".toCharArray());
+      LdapException denied = expectThrows(LdapException.class, () -> conn.delete(newDeleteRequest(parent)
+          .addControl(ProxiedAuthV2RequestControl.newControl("dn:" + restrictedDN))
+          .addControl(SubtreeDeleteRequestControl.newControl(true))));
+      assertEquals(denied.getResult().getResultCode(), ResultCode.INSUFFICIENT_ACCESS_RIGHTS,
+          denied.getResult().getDiagnosticMessage());
+      for (DN dn : subtree)
+      {
+        assertTrue(DirectoryServer.entryExists(dn), "Denied delete must preserve " + dn);
+      }
+
+      assertEquals(conn.delete(newDeleteRequest(parent)
+          .addControl(ProxiedAuthV2RequestControl.newControl("dn:" + allowedDN))
+          .addControl(SubtreeDeleteRequestControl.newControl(true))).getResultCode(), ResultCode.SUCCESS);
+      for (DN dn : subtree)
+      {
+        assertFalse(DirectoryServer.entryExists(dn), "Authorized delete must remove " + dn);
+      }
+    }
+    finally
+    {
+      TestCaseUtils.initializeTestBackend(true);
+    }
+  }
 
   /**
    * Tests the delete operation with a valid raw DN that is a suffix.

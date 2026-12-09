@@ -13,7 +13,7 @@
  *
  * Copyright 2006-2008 Sun Microsystems, Inc.
  * Portions Copyright 2014-2016 ForgeRock AS.
- * Portions Copyrighted 2026 3A Systems, LLC.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.backends;
 
@@ -338,9 +338,33 @@ public class MemoryBackend
   }
 
   @Override
-  public synchronized void deleteEntry(DN entryDN,
-                                       DeleteOperation deleteOperation)
-         throws DirectoryException
+  public synchronized void deleteEntry(DN entryDN, DeleteOperation deleteOperation) throws DirectoryException
+  {
+    deleteEntry(entryDN, deleteOperation, null);
+  }
+
+  @Override
+  public void deleteSubtree(DN entryDN, DeleteOperation deleteOperation, SubordinateDeleteCheck check)
+      throws DirectoryException
+  {
+    final Map<DN, Entry> authorized;
+    synchronized (this)
+    {
+      authorized = snapshotSubordinates(entryDN, childDNs, entryMap);
+    }
+    // Virtual and collective attributes can read this or another backend.
+    for (Entry entry : authorized.values())
+    {
+      check.check(entry == null ? null : entry.duplicate(true));
+    }
+    synchronized (this)
+    {
+      deleteEntry(entryDN, deleteOperation, authorized);
+    }
+  }
+
+  private void deleteEntry(DN entryDN, DeleteOperation deleteOperation, Map<DN, Entry> authorized)
+      throws DirectoryException
   {
     // Make sure the entry exists.  If not, then throw an exception.
     if (! entryMap.containsKey(entryDN))
@@ -354,31 +378,22 @@ public class MemoryBackend
         && deleteOperation.getRequestControl(SubtreeDeleteControl.DECODER) != null;
 
     Set<DN> children = childDNs.get(entryDN);
-    if (children != null && !children.isEmpty())
+    if (children != null && !children.isEmpty() && !subtreeDelete)
     {
-      // children exist
-      if (!subtreeDelete)
-      {
-        throw new DirectoryException(ResultCode.NOT_ALLOWED_ON_NONLEAF,
-            ERR_MEMORYBACKEND_CANNOT_DELETE_ENTRY_WITH_CHILDREN.get(entryDN));
-      }
-
-      Set<DN> childrenCopy = new HashSet<>(children);
-      for (DN childDN : childrenCopy)
-      {
-        try
-        {
-          deleteEntry(childDN, null);
-        }
-        catch (Exception ignore)
-        {
-          // This shouldn't happen, but we want the delete to continue anyway
-          // so just ignore it if it does for some reason.
-          logger.traceException(ignore);
-        }
-      }
+      throw new DirectoryException(ResultCode.NOT_ALLOWED_ON_NONLEAF,
+          ERR_MEMORYBACKEND_CANNOT_DELETE_ENTRY_WITH_CHILDREN.get(entryDN));
     }
 
+    if (subtreeDelete)
+    {
+      Map<DN, Entry> subordinates = snapshotSubordinates(entryDN, childDNs, entryMap);
+      verifySubordinates(entryDN, authorized, subordinates);
+      for (DN subordinate : subordinates.keySet())
+      {
+        childDNs.remove(subordinate);
+        entryMap.remove(subordinate);
+      }
+    }
 
     // Remove the entry from the backend.  Also remove the reference to it from
     // its parent, if applicable.

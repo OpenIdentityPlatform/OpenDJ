@@ -13,6 +13,7 @@
  *
  * Copyright 2008 Sun Microsystems, Inc.
  * Portions Copyright 2014-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.backends;
 
@@ -245,6 +246,13 @@ public class NullBackend extends LocalBackend<BackendCfg>
   public void deleteEntry(DN entryDN, DeleteOperation deleteOperation) throws DirectoryException
   {
     return;
+  }
+
+  @Override
+  public void deleteSubtree(DN entryDN, DeleteOperation deleteOperation, SubordinateDeleteCheck check)
+      throws DirectoryException
+  {
+    deleteEntry(entryDN, deleteOperation);
   }
 
   @Override

@@ -13,7 +13,7 @@
  *
  * Copyright 2007-2010 Sun Microsystems, Inc.
  * Portions Copyright 2013-2016 ForgeRock AS.
- * Portions Copyright 2025-2026 3A Systems, LLC
+ * Portions Copyright 2025-2026 3A Systems, LLC.
  */
 package org.opends.server.backends.pluggable;
 
@@ -506,12 +506,32 @@ public abstract class BackendImpl<C extends PluggableBackendCfg> extends LocalBa
   public void deleteEntry(DN entryDN, DeleteOperation deleteOperation)
       throws DirectoryException, CanceledOperationException
   {
-    EntryContainer ec = accessBegin(deleteOperation, entryDN);
+    deleteEntry(entryDN, deleteOperation, null);
+  }
 
-    ec.beginSharedAccess();
+  @Override
+  public void deleteSubtree(DN entryDN, DeleteOperation deleteOperation, SubordinateDeleteCheck check)
+      throws DirectoryException, CanceledOperationException
+  {
+    deleteEntry(entryDN, deleteOperation, check);
+  }
+
+  private void deleteEntry(DN entryDN, DeleteOperation deleteOperation, SubordinateDeleteCheck check)
+      throws DirectoryException, CanceledOperationException
+  {
+    EntryContainer ec = accessBegin(deleteOperation, entryDN);
     try
     {
-      ec.deleteEntry(entryDN, deleteOperation);
+      final byte[] authorized = check == null ? null : ec.authorizeSubtreeDelete(entryDN, deleteOperation, check);
+      ec.beginSharedAccess();
+      try
+      {
+        ec.deleteEntry(entryDN, deleteOperation, authorized);
+      }
+      finally
+      {
+        ec.endSharedAccess();
+      }
     }
     catch (StorageRuntimeException e)
     {
@@ -519,7 +539,6 @@ public abstract class BackendImpl<C extends PluggableBackendCfg> extends LocalBa
     }
     finally
     {
-      ec.endSharedAccess();
       accessEnd();
     }
   }

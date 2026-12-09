@@ -529,9 +529,14 @@ class ID2Entry extends AbstractTree
     {
       return null;
     }
-    final Entry entry = entryFromDatabase(value, dataConfig.getEntryEncodeConfig().getCompressedSchema());
+    final Entry entry = decodeStoredEntry(value);
     entry.processVirtualAttributes();
     return entry;
+  }
+
+  Entry decodeStoredEntry(ByteString value) throws Exception
+  {
+    return entryFromDatabase(value, dataConfig.getEntryEncodeConfig().getCompressedSchema());
   }
 
   /**

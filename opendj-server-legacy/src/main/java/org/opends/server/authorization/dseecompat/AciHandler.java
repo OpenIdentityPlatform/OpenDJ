@@ -15,7 +15,6 @@
  * Portions Copyright 2011-2016 ForgeRock AS.
  * Portions Copyright 2013 Manuel Gaupp
  * Portions Copyright 2024-2026 3A Systems, LLC.
- * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.authorization.dseecompat;
 
@@ -42,6 +41,7 @@ import org.opends.server.api.ClientConnection;
 import org.opends.server.backends.pluggable.SuffixContainer;
 import org.opends.server.controls.GetEffectiveRightsRequestControl;
 import org.opends.server.core.BindOperation;
+import org.opends.server.core.DeleteOperation;
 import org.opends.server.core.DirectoryServer;
 import org.opends.server.core.ExtendedOperation;
 import org.opends.server.core.ModifyDNOperation;
@@ -305,9 +305,13 @@ public final class AciHandler extends
   @Override
   public boolean isAllowed(LocalBackendDeleteOperation operation)
   {
-    AciContainer container =
-        new AciLDAPOperationContainer(operation, ACI_DELETE);
-    return isAllowed(container, operation);
+    return isAllowed(operation, operation.getEntryToDelete());
+  }
+
+  @Override
+  public boolean isAllowed(DeleteOperation operation, Entry subordinate)
+  {
+    return isAllowed(new AciLDAPOperationContainer(operation, ACI_DELETE, subordinate), operation);
   }
 
   /**

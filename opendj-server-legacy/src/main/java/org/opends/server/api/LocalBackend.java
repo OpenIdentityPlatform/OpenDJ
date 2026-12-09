@@ -18,8 +18,13 @@
 package org.opends.server.api;
 
 import static org.opends.messages.BackendMessages.*;
+import static org.opends.messages.CoreMessages.ERR_DELETE_AUTHZ_INSUFFICIENT_ACCESS_RIGHTS;
+import static org.opends.messages.CoreMessages.ERR_DELETE_CANNOT_LOCK_ENTRY;
 
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.Queue;
@@ -433,6 +438,86 @@ public abstract class LocalBackend<C extends Configuration> extends Backend<C>
    */
   public abstract void deleteEntry(DN entryDN, DeleteOperation deleteOperation)
          throws DirectoryException, CanceledOperationException;
+
+  /** Authorization check to run on each subordinate before removing a subtree. */
+  @FunctionalInterface
+  public interface SubordinateDeleteCheck
+  {
+    /**
+     * Checks access to a subordinate entry.
+     *
+     * @param entry the subordinate entry
+     * @throws DirectoryException if deletion is not allowed or access cannot be determined
+     */
+    void check(Entry entry) throws DirectoryException;
+  }
+
+  /**
+   * Deletes a subtree after checking permission to delete every subordinate.
+   * The caller must hold a subtree write lock and must have authorized deletion of the target.
+   * A backend must complete the checks before removing any entries.
+   *
+   * @param entryDN the target entry
+   * @param operation the original delete operation
+   * @param check the authorization check for each subordinate
+   * @throws DirectoryException if deletion is denied or fails
+   * @throws CanceledOperationException if the operation is canceled
+   */
+  public void deleteSubtree(DN entryDN, DeleteOperation operation, SubordinateDeleteCheck check)
+      throws DirectoryException, CanceledOperationException
+  {
+    throw new DirectoryException(ResultCode.INSUFFICIENT_ACCESS_RIGHTS,
+        ERR_DELETE_AUTHZ_INSUFFICIENT_ACCESS_RIGHTS.get(entryDN));
+  }
+
+  /**
+   * Takes a snapshot of the entries below the target in a map-backed backend.
+   * The caller holds the lock that protects both maps from changes.
+   *
+   * @param target the target DN
+   * @param childDNs the child DNs grouped by parent DN
+   * @param entries the entries indexed by DN
+   * @return the subordinate entries indexed by DN
+   */
+  protected static Map<DN, Entry> snapshotSubordinates(DN target, Map<DN, ? extends Set<DN>> childDNs,
+      Map<DN, Entry> entries)
+  {
+    Map<DN, Entry> subordinates = new HashMap<>();
+    Set<DN> children = childDNs.get(target);
+    if (children != null)
+    {
+      List<DN> pending = new ArrayList<>(children);
+      for (int i = 0; i < pending.size(); i++)
+      {
+        DN dn = pending.get(i);
+        subordinates.put(dn, entries.get(dn));
+        Set<DN> nextChildren = childDNs.get(dn);
+        if (nextChildren != null)
+        {
+          pending.addAll(nextChildren);
+        }
+      }
+    }
+    return subordinates;
+  }
+
+  /**
+   * Rejects deletion if the current entries differ from the entries that were checked.
+   *
+   * @param target the target DN for error reporting
+   * @param authorized the entries checked, or null for a trusted direct backend call
+   * @param current the current entries
+   * @throws DirectoryException if the subtree changed
+   */
+  protected static void verifySubordinates(DN target, Map<DN, Entry> authorized, Map<DN, Entry> current)
+      throws DirectoryException
+  {
+    if (authorized != null && (!authorized.keySet().equals(current.keySet())
+        || current.entrySet().stream().anyMatch(entry -> authorized.get(entry.getKey()) != entry.getValue())))
+    {
+      throw new DirectoryException(ResultCode.BUSY, ERR_DELETE_CANNOT_LOCK_ENTRY.get(target));
+    }
+  }
 
   /**
    * Replaces the specified entry with the provided entry in this

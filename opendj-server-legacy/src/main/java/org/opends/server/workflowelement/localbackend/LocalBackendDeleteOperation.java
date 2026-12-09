@@ -30,6 +30,7 @@ import org.opends.server.api.ClientConnection;
 import org.opends.server.api.SynchronizationProvider;
 import org.opends.server.controls.LDAPAssertionRequestControl;
 import org.opends.server.controls.LDAPPreReadRequestControl;
+import org.opends.server.controls.SubtreeDeleteControl;
 import org.opends.server.core.AccessControlConfigManager;
 import org.opends.server.core.BackendConfigManager;
 import org.opends.server.core.DeleteOperation;
@@ -303,7 +304,24 @@ public class LocalBackendDeleteOperation
         {
           return;
         }
-        backend.deleteEntry(entryDN, this);
+        if (backend.supportsControl(OID_SUBTREE_DELETE_CONTROL)
+            && getRequestControl(SubtreeDeleteControl.DECODER) != null)
+        {
+          final AccessControlHandler<?> accessControlHandler = getAccessControlHandler();
+          backend.deleteSubtree(entryDN, this, subordinate ->
+          {
+            if (subordinate == null || !accessControlHandler.isAllowed(this, subordinate))
+            {
+              // Report the requested DN without exposing which subordinate caused the denial.
+              throw new DirectoryException(ResultCode.INSUFFICIENT_ACCESS_RIGHTS,
+                  ERR_DELETE_AUTHZ_INSUFFICIENT_ACCESS_RIGHTS.get(entryDN));
+            }
+          });
+        }
+        else
+        {
+          backend.deleteEntry(entryDN, this);
+        }
         if (trx!=null) {
           trx.success(this);
         }

@@ -13,6 +13,7 @@
  *
  * Copyright 2006-2009 Sun Microsystems, Inc.
  * Portions Copyright 2011-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.core;
 
@@ -76,6 +77,12 @@ class DefaultAccessControlHandler
 
   @Override
   public boolean isAllowed(LocalBackendDeleteOperation deleteOperation)
+  {
+    return true;
+  }
+
+  @Override
+  public boolean isAllowed(DeleteOperation deleteOperation, Entry subordinate)
   {
     return true;
   }

@@ -14,12 +14,13 @@
  * Copyright 2006-2010 Sun Microsystems, Inc.
  * Portions Copyright 2011-2016 ForgeRock AS.
  * Portions copyright 2013 Manuel Gaupp
- * Portions Copyright 2026 3A Systems, LLC
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.backends.pluggable;
 
 import static org.forgerock.util.Utils.*;
 import static org.opends.messages.BackendMessages.*;
+import static org.opends.messages.CoreMessages.ERR_DELETE_CANNOT_LOCK_ENTRY;
 import static org.opends.server.backends.pluggable.DnKeyFormat.*;
 import static org.opends.server.backends.pluggable.IndexFilter.*;
 import static org.opends.server.backends.pluggable.VLVIndex.*;
@@ -28,6 +29,8 @@ import static org.opends.server.protocols.ldap.LDAPResultCode.*;
 import static org.opends.server.types.AdditionalLogItem.*;
 import static org.opends.server.util.StaticUtils.*;
 
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -70,6 +73,7 @@ import org.opends.messages.CoreMessages;
 import org.opends.server.api.AccessControlHandler;
 import org.opends.server.api.ClientConnection;
 import org.opends.server.api.EntryCache;
+import org.opends.server.api.LocalBackend.SubordinateDeleteCheck;
 import org.opends.server.api.VirtualAttributeProvider;
 import org.opends.server.api.plugin.PluginResult.SubordinateDelete;
 import org.opends.server.api.plugin.PluginResult.SubordinateModifyDN;
@@ -1878,12 +1882,13 @@ public class EntryContainer
    * @param deleteOperation The delete operation with which this action is
    *                        associated.  This may be <CODE>null</CODE> for
    *                        deletes performed internally.
+   * @param authorized      The checked subtree fingerprint, or null for a leaf delete or trusted backend call.
    * @throws DirectoryException If a problem occurs while trying to remove the
    *                            entry.
    * @throws StorageRuntimeException If an error occurs in the storage.
    * @throws CanceledOperationException if this operation should be cancelled.
    */
-  void deleteEntry(final DN entryDN, final DeleteOperation deleteOperation)
+  void deleteEntry(final DN entryDN, final DeleteOperation deleteOperation, final byte[] authorized)
           throws DirectoryException, StorageRuntimeException, CanceledOperationException
   {
     final IndexBuffer indexBuffer = new IndexBuffer();
@@ -1929,33 +1934,9 @@ public class EntryContainer
              * dn2id collecting all the IDs of the entries to be deleted. Then update dn2uri, id2entry,
              * id2childrenCount, and finally the attribute indexes.
              */
-            final List<Long> entriesToBeDeleted = new ArrayList<>();
-            try (final SequentialCursor<Void, EntryID> cursor = dn2id.openSubordinatesCursor(txn, entryDN))
-            {
-              // Delete the target entry in dn2id.
-              if (!cursor.isDefined())
-              {
-                throw new DirectoryException(ResultCode.NO_SUCH_OBJECT,
-                                             ERR_DELETE_NO_SUCH_OBJECT.get(entryDN),
-                                             getMatchedDN(txn, entryDN),
-                                             null);
-              }
-              entriesToBeDeleted.add(cursor.getValue().longValue());
-              cursor.delete();
-
-              // Now delete the subordinate entries in dn2id.
-              while (cursor.next())
-              {
-                if (!isSubtreeDelete)
-                {
-                  throw new DirectoryException(ResultCode.NOT_ALLOWED_ON_NONLEAF,
-                                               ERR_DELETE_NOT_ALLOWED_ON_NONLEAF.get(entryDN));
-                }
-                entriesToBeDeleted.add(cursor.getValue().longValue());
-                cursor.delete();
-                deleteOperation.checkIfCanceled(false);
-              }
-            }
+            final List<Long> entriesToBeDeleted = isSubtreeDelete && authorized != null
+                ? deleteAuthorizedDNs(txn, entryDN, deleteOperation, authorized)
+                : deleteDNs(txn, entryDN, deleteOperation, isSubtreeDelete);
             // The target entry will have the lowest entryID so it will remain the first element.
             Collections.sort(entriesToBeDeleted);
 
@@ -2039,6 +2020,180 @@ public class EntryContainer
       writeTrustState(indexBuffer);
       throwAllowedExceptionTypes(e, DirectoryException.class, CanceledOperationException.class);
     }
+  }
+
+  private List<Long> deleteDNs(WriteableTransaction txn, DN entryDN, DeleteOperation operation, boolean subtree)
+      throws DirectoryException, CanceledOperationException
+  {
+    List<Long> deleted = new ArrayList<>();
+    try (SequentialCursor<Void, EntryID> cursor = dn2id.openSubordinatesCursor(txn, entryDN))
+    {
+      if (!cursor.isDefined())
+      {
+        throw new DirectoryException(ResultCode.NO_SUCH_OBJECT, ERR_DELETE_NO_SUCH_OBJECT.get(entryDN),
+            getMatchedDN(txn, entryDN), null);
+      }
+      deleted.add(cursor.getValue().longValue());
+      cursor.delete();
+      while (cursor.next())
+      {
+        if (!subtree)
+        {
+          throw new DirectoryException(ResultCode.NOT_ALLOWED_ON_NONLEAF, ERR_DELETE_NOT_ALLOWED_ON_NONLEAF.get(entryDN));
+        }
+        deleted.add(cursor.getValue().longValue());
+        cursor.delete();
+        operation.checkIfCanceled(false);
+      }
+    }
+    return deleted;
+  }
+
+  private List<Long> deleteAuthorizedDNs(WriteableTransaction txn, DN entryDN, DeleteOperation operation,
+      byte[] authorized) throws DirectoryException, CanceledOperationException
+  {
+    final EntryID target = dn2id.get(txn, entryDN);
+    if (target == null)
+    {
+      throw new DirectoryException(ResultCode.NO_SUCH_OBJECT, ERR_DELETE_NO_SUCH_OBJECT.get(entryDN),
+          getMatchedDN(txn, entryDN), null);
+    }
+
+    // Some storage engines cannot roll back a write. Resolve and verify every key before deleting any of them.
+    final List<Pair<ByteString, ByteString>> records = verifySubtreeDelete(txn, entryDN, operation, authorized);
+    final List<Long> deleted = new ArrayList<>();
+    deleted.add(target.longValue());
+    dn2id.remove(txn, entryDN);
+    for (Pair<ByteString, ByteString> record : records)
+    {
+      txn.delete(dn2id.getName(), record.getFirst());
+      deleted.add(record.getSecond().toLong());
+      operation.checkIfCanceled(false);
+    }
+    return deleted;
+  }
+
+  byte[] authorizeSubtreeDelete(DN entryDN, DeleteOperation operation, SubordinateDeleteCheck check)
+      throws DirectoryException, CanceledOperationException
+  {
+    List<Pair<ByteString, ByteString>> records = readForSubtreeDelete(txn -> subordinateRecords(txn, entryDN, operation));
+    MessageDigest digest = newSubtreeDigest();
+    for (int first = 0; first < records.size();)
+    {
+      final int end = first + Math.min(64, records.size() - first);
+      final List<Pair<ByteString, ByteString>> batch = records.subList(first, end);
+      List<Entry> entries = readForSubtreeDelete(txn ->
+      {
+        List<Entry> loaded = new ArrayList<>(batch.size());
+        for (Pair<ByteString, ByteString> record : batch)
+        {
+          operation.checkIfCanceled(false);
+          loaded.add(id2entry.decodeStoredEntry(readSubordinate(txn, entryDN, record, digest)));
+        }
+        return loaded;
+      });
+
+      // ACI evaluation and virtual attributes may read this container or another backend.
+      for (Entry entry : entries)
+      {
+        operation.checkIfCanceled(false);
+        entry.processVirtualAttributes();
+        check.check(entry);
+      }
+      first = end;
+    }
+    return digest.digest();
+  }
+
+  private <T> T readForSubtreeDelete(ReadOperation<T> operation)
+      throws DirectoryException, CanceledOperationException
+  {
+    beginSharedAccess();
+    try
+    {
+      return storage.read(operation);
+    }
+    catch (Exception e)
+    {
+      throwAllowedExceptionTypes(e, DirectoryException.class, CanceledOperationException.class);
+      return null; // throwAllowedExceptionTypes always throws.
+    }
+    finally
+    {
+      endSharedAccess();
+    }
+  }
+
+  private List<Pair<ByteString, ByteString>> verifySubtreeDelete(ReadableTransaction txn, DN entryDN,
+      DeleteOperation operation, byte[] authorized) throws DirectoryException, CanceledOperationException
+  {
+    List<Pair<ByteString, ByteString>> records = subordinateRecords(txn, entryDN, operation);
+    MessageDigest digest = newSubtreeDigest();
+    for (Pair<ByteString, ByteString> record : records)
+    {
+      operation.checkIfCanceled(false);
+      readSubordinate(txn, entryDN, record, digest);
+    }
+    if (!Arrays.equals(authorized, digest.digest()))
+    {
+      throw subtreeChanged(entryDN);
+    }
+    return records;
+  }
+
+  private List<Pair<ByteString, ByteString>> subordinateRecords(ReadableTransaction txn, DN entryDN,
+      DeleteOperation operation) throws CanceledOperationException
+  {
+    List<Pair<ByteString, ByteString>> records = new ArrayList<>();
+    try (SequentialCursor<ByteString, ByteString> cursor = dn2id.openSubordinateRecords(txn, entryDN))
+    {
+      while (cursor.isDefined() && cursor.next())
+      {
+        operation.checkIfCanceled(false);
+        records.add(Pair.of(cursor.getKey(), cursor.getValue()));
+      }
+    }
+    return records;
+  }
+
+  private ByteString readSubordinate(ReadableTransaction txn, DN entryDN, Pair<ByteString, ByteString> record,
+      MessageDigest digest) throws DirectoryException
+  {
+    final ByteString value = txn.read(id2entry.getName(), record.getSecond());
+    if (value == null)
+    {
+      throw subtreeChanged(entryDN);
+    }
+    updateSubtreeDigest(digest, record.getFirst());
+    updateSubtreeDigest(digest, record.getSecond());
+    updateSubtreeDigest(digest, value);
+    return value;
+  }
+
+  private static void updateSubtreeDigest(MessageDigest digest, ByteString value)
+  {
+    digest.update((byte) (value.length() >>> 24));
+    digest.update((byte) (value.length() >>> 16));
+    digest.update((byte) (value.length() >>> 8));
+    digest.update((byte) value.length());
+    digest.update(value.toByteArray());
+  }
+
+  private static MessageDigest newSubtreeDigest()
+  {
+    try
+    {
+      return MessageDigest.getInstance("SHA-256");
+    }
+    catch (NoSuchAlgorithmException e)
+    {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  private static DirectoryException subtreeChanged(DN entryDN)
+  {
+    return new DirectoryException(ResultCode.BUSY, ERR_DELETE_CANNOT_LOCK_ENTRY.get(entryDN));
   }
 
   /**
