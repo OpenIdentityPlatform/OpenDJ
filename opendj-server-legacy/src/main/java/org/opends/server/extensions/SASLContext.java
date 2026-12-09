@@ -13,7 +13,7 @@
  *
  * Copyright 2008-2009 Sun Microsystems, Inc.
  * Portions Copyright 2011-2016 ForgeRock AS.
- * Portions Copyrighted 2026 3A Systems, LLC.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.extensions;
 
@@ -117,8 +117,11 @@ public class SASLContext implements CallbackHandler,
   /** The SASL mechanism name. */
   private final String mechanism;
 
-  /** The authorization entry used in the authentication. */
+  /** The authentication entry used in the bind. */
   private Entry authEntry;
+
+  /** True while the DIGEST-MD5 provider is checking the supplied password response. */
+  private boolean checkingDigestPassword;
 
   /** The authorization entry used in the authentication. */
   private Entry authzEntry;
@@ -387,6 +390,11 @@ public class SASLContext implements CallbackHandler,
     {
       logger.traceException(e);
 
+      // SunSASL reports a digest mismatch without a cause and wraps computation failures.
+      if (checkingDigestPassword && e.getCause() == null)
+      {
+        bindOp.setSASLAuthUserEntry(authEntry);
+      }
       final LocalizableMessage msg = ERR_SASL_PROTOCOL_ERROR.get(mechanism,
           getExceptionMessage(e));
       handleError(msg);
@@ -626,6 +634,8 @@ public class SASLContext implements CallbackHandler,
    */
   private void authorizeCallback(final AuthorizeCallback callback)
   {
+    // Reaching authorization means the provider has accepted the credentials.
+    checkingDigestPassword = false;
     final String responseAuthzID = callback.getAuthorizationID();
 
     // If the authEntry is null, then we are processing a GSSAPI SASL bind,
@@ -1167,6 +1177,7 @@ public class SASLContext implements CallbackHandler,
     // Use the first password.
     final char[] password = clearPasswords.get(0).toString().toCharArray();
     passwordCallback.setPassword(password);
+    checkingDigestPassword = true;
   }
 
 

@@ -13,10 +13,19 @@
  *
  * Copyright 2006-2008 Sun Microsystems, Inc.
  * Portions Copyright 2014-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.extensions;
 
+import java.lang.reflect.Field;
+import java.security.NoSuchAlgorithmException;
 import java.util.List;
+
+import javax.security.auth.callback.Callback;
+import javax.security.auth.callback.NameCallback;
+import javax.security.auth.callback.PasswordCallback;
+import javax.security.sasl.SaslException;
+import javax.security.sasl.SaslServer;
 
 import org.forgerock.opendj.config.server.ConfigException;
 import org.forgerock.opendj.ldap.ByteString;
@@ -24,9 +33,11 @@ import org.forgerock.opendj.ldap.DN;
 import org.forgerock.opendj.ldap.ResultCode;
 import org.forgerock.opendj.server.config.meta.DigestMD5SASLMechanismHandlerCfgDefn;
 import org.opends.server.TestCaseUtils;
+import org.opends.server.api.AuthenticationPolicyState;
 import org.opends.server.core.BindOperation;
 import org.opends.server.core.DeleteOperation;
 import org.opends.server.core.DirectoryServer;
+import org.opends.server.core.PasswordPolicyState;
 import org.opends.server.protocols.internal.InternalClientConnection;
 import com.forgerock.opendj.ldap.tools.LDAPSearch;
 import org.opends.server.types.AuthenticationInfo;
@@ -38,6 +49,9 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.mockito.Matchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import static org.opends.server.TestCaseUtils.*;
 import static org.opends.server.protocols.internal.InternalClientConnection.*;
 import static org.opends.server.types.NullOutputStream.nullPrintStream;
@@ -237,6 +251,90 @@ public class DigestMD5SASLMechanismHandlerTestCase
 
     String[] args = args("authid=dn:uid=test.user,o=test", "authzid=dn:uid=test.user,o=test", "password");
     assertEquals(LDAPSearch.run(nullPrintStream(), System.err, args), 0);
+  }
+
+
+
+  @Test
+  public void testLockoutCountsOnlyPasswordFailures() throws Exception
+  {
+    TestCaseUtils.initializeTestBackend(true);
+    Entry policy = TestCaseUtils.addEntry(
+        "dn: cn=Digest Lockout,cn=Password Policies,cn=config",
+        "objectClass: top",
+        "objectClass: ds-cfg-password-policy",
+        "cn: Digest Lockout",
+        "ds-cfg-java-class: org.opends.server.core.PasswordPolicyFactory",
+        "ds-cfg-password-attribute: userPassword",
+        "ds-cfg-default-password-storage-scheme: cn=Clear,cn=Password Storage Schemes,cn=config",
+        "ds-cfg-lockout-failure-count: 1");
+    try
+    {
+      Entry user = TestCaseUtils.addEntry(
+          "dn: uid=digest.user,o=test",
+          "objectClass: inetOrgPerson",
+          "uid: digest.user",
+          "cn: Digest User",
+          "sn: User",
+          "userPassword: password",
+          "ds-pwp-password-policy-dn: " + policy.getName());
+      try
+      {
+        assertProviderFailureDoesNotCount(user.getName());
+
+        String authid = "authid=u:digest.user";
+        String authzid = "authzid=u:digest.user";
+        String[] valid = args(authid, authzid, "password");
+        assertNotEquals(LDAPSearch.run(nullPrintStream(), nullPrintStream(),
+            args(authid, "authzid=u:nonexistent", "password")), 0);
+        assertEquals(LDAPSearch.run(nullPrintStream(), nullPrintStream(), valid), 0);
+
+        assertNotEquals(LDAPSearch.run(nullPrintStream(), nullPrintStream(),
+            args(authid, authzid, "wrongpassword")), 0);
+        PasswordPolicyState state = (PasswordPolicyState) AuthenticationPolicyState.forUser(
+            DirectoryServer.getEntry(user.getName()), false);
+        assertEquals(state.getAuthFailureTimes().size(), 1);
+        assertTrue(state.lockedDueToFailures());
+        assertNotEquals(LDAPSearch.run(nullPrintStream(), nullPrintStream(), valid), 0);
+      }
+      finally
+      {
+        TestCaseUtils.deleteEntry(user);
+      }
+    }
+    finally
+    {
+      TestCaseUtils.deleteEntry(policy);
+    }
+  }
+
+
+
+  private static void assertProviderFailureDoesNotCount(DN userDN) throws Exception
+  {
+    InternalClientConnection connection = new InternalClientConnection(new AuthenticationInfo());
+    BindOperation bind = connection.processSASLBind(DN.rootDN(), SASL_MECHANISM_DIGEST_MD5, null);
+    assertEquals(bind.getResultCode(), ResultCode.SASL_BIND_IN_PROGRESS);
+
+    SASLContext context = (SASLContext) connection.getSASLAuthStateInfo();
+    SaslServer provider = mock(SaslServer.class);
+    when(provider.evaluateResponse(any(byte[].class))).thenAnswer(invocation -> {
+      PasswordCallback password = new PasswordCallback("Password", false);
+      context.handle(new Callback[] { new NameCallback("Authentication ID", "dn:" + userDN), password });
+      assertNotNull(password.getPassword());
+      password.clearPassword();
+      throw new SaslException("Digest computation failed", new NoSuchAlgorithmException());
+    });
+    context.dispose();
+    Field saslServer = SASLContext.class.getDeclaredField("saslServer");
+    saslServer.setAccessible(true);
+    saslServer.set(context, provider);
+
+    bind = connection.processSASLBind(DN.rootDN(), SASL_MECHANISM_DIGEST_MD5, ByteString.valueOfUtf8("test response"));
+    assertEquals(bind.getResultCode(), ResultCode.INVALID_CREDENTIALS);
+    PasswordPolicyState state = (PasswordPolicyState) AuthenticationPolicyState.forUser(
+        DirectoryServer.getEntry(userDN), false);
+    assertEquals(state.getAuthFailureTimes().size(), 0, "A provider failure must not count as a password failure");
   }
 
 
