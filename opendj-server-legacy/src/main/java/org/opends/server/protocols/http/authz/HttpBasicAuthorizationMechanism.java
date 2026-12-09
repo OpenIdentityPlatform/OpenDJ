@@ -12,15 +12,15 @@
  * information: "Portions Copyright [year] [name of copyright owner]".
  *
  * Copyright 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.protocols.http.authz;
 
 import static org.forgerock.http.filter.Filters.chainOf;
-import static org.forgerock.opendj.adapter.server3x.Adapters.newRootConnectionFactory;
 import static org.forgerock.opendj.ldap.LdapException.newLdapException;
 import static org.forgerock.opendj.ldap.ResultCode.INVALID_CREDENTIALS;
 import static org.forgerock.opendj.ldap.ResultCode.OPERATIONS_ERROR;
-import static org.forgerock.opendj.ldap.requests.Requests.newSimpleBindRequest;
+import static org.forgerock.opendj.ldap.ResultCode.SUCCESS;
 import static org.forgerock.opendj.rest2ldap.authz.Authorization.newConditionalHttpBasicAuthenticationFilter;
 import static org.forgerock.opendj.rest2ldap.authz.ConditionalFilters.newConditionalFilter;
 import static org.forgerock.opendj.rest2ldap.authz.CredentialExtractors.httpBasicExtractor;
@@ -39,10 +39,11 @@ import org.forgerock.http.Filter;
 import org.forgerock.http.Handler;
 import org.forgerock.http.protocol.Request;
 import org.forgerock.http.protocol.Response;
+import org.forgerock.opendj.ldap.ByteString;
 import org.forgerock.opendj.ldap.Connection;
-import org.forgerock.opendj.ldap.ConnectionFactory;
+import org.forgerock.opendj.ldap.DN;
 import org.forgerock.opendj.ldap.LdapException;
-import org.forgerock.opendj.ldap.responses.BindResult;
+import org.forgerock.opendj.ldap.ResultCode;
 import org.forgerock.opendj.rest2ldap.AuthenticatedConnectionContext;
 import org.forgerock.opendj.rest2ldap.authz.AuthenticationStrategy;
 import org.forgerock.opendj.rest2ldap.authz.ConditionalFilters.ConditionalFilter;
@@ -55,12 +56,14 @@ import org.opends.server.api.IdentityMapper;
 import org.opends.server.core.ServerContext;
 import org.opends.server.protocols.http.HttpLogContext;
 import org.opends.server.protocols.http.LDAPContext;
+import org.opends.server.protocols.internal.InternalClientConnection;
+import org.opends.server.types.AuthenticationInfo;
 import org.opends.server.types.DirectoryException;
 import org.opends.server.types.Entry;
 
 /**
  * Implements the HTTP Basic authorization by first resolving the user's identity with an {@link IdentityMapper} and
- * then by performing a simple {@link BindRequest}. On success, an {@link AuthenticatedConnectionContext} is created.
+ * then by performing a simple LDAP bind. On success, an {@link AuthenticatedConnectionContext} is created.
  */
 final class HttpBasicAuthorizationMechanism extends HttpAuthorizationMechanism<HTTPBasicAuthorizationMechanismCfg>
 {
@@ -73,8 +76,7 @@ final class HttpBasicAuthorizationMechanism extends HttpAuthorizationMechanism<H
   {
     super(config.dn(), HTTP_BASIC_PRIORITY);
     final ConditionalFilter httpBasicFilter = newConditionalHttpBasicAuthenticationFilter(
-        new IdentityMapperAuthenticationStrategy(newRootConnectionFactory(),
-                                                 getIdentityMapper(config.getIdentityMapperDN())),
+        new IdentityMapperAuthenticationStrategy(getIdentityMapper(config.getIdentityMapperDN())),
         config.isAltAuthenticationEnabled()
                   ? newCustomHeaderExtractor(config.getAltUsernameHeader(), config.getAltPasswordHeader())
                   : httpBasicExtractor());
@@ -106,18 +108,16 @@ final class HttpBasicAuthorizationMechanism extends HttpAuthorizationMechanism<H
   }
 
   /**
-   * Performs a simple {@link BindRequest} using the user's DN resolved by an {@link IdentityMapper}. For optimization
+   * Performs a simple LDAP bind using the user's DN resolved by an {@link IdentityMapper}. For optimization
    * purpose, returns an {@link AuthenticatedConnectionContext} encapsulated in the {@link SecurityContext} By doing so
    * we're removing the redundant lookup which should otherwise have happen in the {@link InternalProxyAuthzFilter}.
    */
   private static final class IdentityMapperAuthenticationStrategy implements AuthenticationStrategy
   {
-    private final ConnectionFactory rootConnectionFactory;
     private final IdentityMapper<?> identityMapper;
 
-    IdentityMapperAuthenticationStrategy(ConnectionFactory rootConnectionFactory, IdentityMapper<?> identityMapper)
+    IdentityMapperAuthenticationStrategy(IdentityMapper<?> identityMapper)
     {
-      this.rootConnectionFactory = checkNotNull(rootConnectionFactory, "rootConnectionFactory cannot be null");
       this.identityMapper = checkNotNull(identityMapper, "identityMapper cannot be null");
     }
 
@@ -128,7 +128,7 @@ final class HttpBasicAuthorizationMechanism extends HttpAuthorizationMechanism<H
       try
       {
         final Entry userEntry = getMappedIdentity(username);
-        doBind(userEntry.getName().toString(), password);
+        verifyPassword(userEntry.getName(), password);
         final Connection connection = parentContext.asContext(LDAPContext.class)
                                                    .getInternalConnectionFactory()
                                                    .getAuthenticatedConnection(userEntry);
@@ -161,17 +161,21 @@ final class HttpBasicAuthorizationMechanism extends HttpAuthorizationMechanism<H
       }
       throw newLdapException(INVALID_CREDENTIALS);
     }
+  }
 
-    private void doBind(String name, String password) throws LdapException
+  static void verifyPassword(DN userDN, String password) throws LdapException
+  {
+    // Bind on a per-request connection because the server stores the password-change restriction on it.
+    InternalClientConnection connection = new InternalClientConnection(new AuthenticationInfo());
+    ResultCode result = connection.processSimpleBind(userDN, ByteString.valueOfUtf8(password)).getResultCode();
+    if (result != SUCCESS)
     {
-      try (final Connection connection = rootConnectionFactory.getConnection())
-      {
-        final BindResult result = connection.bind(newSimpleBindRequest(name, password.toCharArray()));
-        if (!result.isSuccess())
-        {
-          throw newLdapException(INVALID_CREDENTIALS);
-        }
-      }
+      throw newLdapException(result);
+    }
+    if (connection.mustChangePassword())
+    {
+      // HTTP Basic would create an unrestricted request connection for this user.
+      throw newLdapException(INVALID_CREDENTIALS);
     }
   }
 }
