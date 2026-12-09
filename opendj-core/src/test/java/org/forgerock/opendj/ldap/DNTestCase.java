@@ -22,18 +22,28 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.fail;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotSame;
+import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.Collection;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.TreeMap;
 import java.util.UUID;
 
 import org.forgerock.i18n.LocalizedIllegalArgumentException;
+import org.forgerock.opendj.ldap.schema.Schema;
+import org.forgerock.opendj.ldap.schema.SchemaBuilder;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
+
+import com.forgerock.opendj.util.SubstringReader;
 
 /**
  * This class defines a set of tests for the org.forgerock.opendj.ldap.DN class.
@@ -1025,6 +1035,92 @@ public class DNTestCase extends SdkTestCase {
         } catch (LocalizedIllegalArgumentException expected) {
             // Expected.
         }
+    }
+
+    @Test
+    public void valueOfShouldParseLargeParentsWithoutCachingThem() {
+        final String parent = "ou=" + "a".repeat(1024) + ",dc=example,dc=com";
+        final DN firstParent = DN.valueOf("cn=Alice," + parent).parent();
+        final DN secondParent = DN.valueOf("cn=Bob," + parent).parent();
+
+        assertEquals(secondParent, firstParent);
+        assertNotSame(secondParent, firstParent);
+        assertSame(secondParent.parent(), firstParent.parent());
+    }
+
+    @Test
+    public void valueOfShouldUseRequestedSchemaForCachedParents() {
+        final Schema defaultMatching = new SchemaBuilder(Schema.getCoreSchema())
+                .addAttributeType("( test-label-oid NAME 'testLabel' SUP cn )", false)
+                .toSchema();
+        final Schema caseExactMatching = new SchemaBuilder(Schema.getCoreSchema())
+                .addAttributeType("( test-label-oid NAME 'testLabel' SUP cn EQUALITY caseExactMatch )", false)
+                .toSchema();
+
+        DN.valueOf("cn=Alice,testLabel=Example", defaultMatching);
+        final DN parent = DN.valueOf("cn=Bob,testLabel=Example", caseExactMatching).parent();
+
+        assertSame(parent.rdn().getFirstAVA().getAttributeType(), caseExactMatching.getAttributeType("testLabel"));
+    }
+
+    @Test
+    public void unequalDepthShouldNotNormalizeDNs() throws ReflectiveOperationException {
+        final DN parent = DN.rootDN().child("dc", "org");
+        final DN child = parent.child("cn", "Alice");
+        final Field normalizedDN = DN.class.getDeclaredField("normalizedDN");
+        normalizedDN.setAccessible(true);
+
+        assertFalse(child.equals(parent));
+        assertNull(normalizedDN.get(parent));
+        assertNull(normalizedDN.get(child));
+    }
+
+    @Test
+    public void dnShouldKeepItsIdentityWhenTheCallerReusesTheRdnArray() {
+        final AVA[] avas = { new AVA("uid", "alice") };
+        final DN dn = DN.rootDN().child(new RDN(avas));
+        final int originalHash = dn.hashCode();
+
+        avas[0] = new AVA("uid", "bob");
+
+        final DN expected = DN.rootDN().child("uid", "alice");
+        assertTrue(dn.equals(expected));
+        assertEquals(dn.compareTo(expected), 0);
+        assertEquals(dn.hashCode(), originalHash);
+        assertEquals(dn.hashCode(), expected.hashCode());
+        assertTrue(dn.equals(expected));
+    }
+
+    @Test
+    public void hashingShouldNotCacheNormalizedDNs() throws ReflectiveOperationException {
+        final DN base = DN.rootDN().child("dc", "org").child("dc", "example");
+        final DN entry = base.child(RDN.valueOf("uid=7+cn=Smith\\, Alice"));
+        final Field normalizedDN = DN.class.getDeclaredField("normalizedDN");
+        normalizedDN.setAccessible(true);
+
+        final int entryHash = entry.hashCode();
+        for (DN node = entry; !node.isRootDN(); node = node.parent()) {
+            assertNull(normalizedDN.get(node));
+        }
+
+        assertEquals(entry.toNormalizedByteString().hashCode(), entryHash);
+        assertEquals(base.hashCode(), base.toNormalizedByteString().hashCode());
+        assertEquals(DN.rootDN().hashCode(), ByteString.empty().hashCode());
+        assertEquals(DN.valueOf("CN=smith\\, alice+UID=7,dc=example,dc=org").hashCode(), entryHash);
+    }
+
+    @Test
+    public void decodeShouldLimitCacheInsertionsToTheLongestEligibleParents() throws ReflectiveOperationException {
+        final String suffix = "ou=x,".repeat(40) + "dc=test";
+        final String input = "cn=entry,ou=" + "a".repeat(512) + "," + suffix;
+        final Map<String, DN> cache = new LinkedHashMap<>();
+        final Method decode = DN.class.getDeclaredMethod("decode", SubstringReader.class, Schema.class, Map.class);
+        decode.setAccessible(true);
+
+        final DN dn = (DN) decode.invoke(null, new SubstringReader(input), Schema.getDefaultSchema(), cache);
+        assertEquals(cache.size(), 32);
+        assertSame(cache.get(suffix), dn.parent().parent());
+        assertFalse(cache.containsKey("dc=test"));
     }
 
     /**

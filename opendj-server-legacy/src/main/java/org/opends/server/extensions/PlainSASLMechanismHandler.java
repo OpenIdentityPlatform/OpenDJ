@@ -40,6 +40,7 @@ import org.opends.server.api.IdentityMapper;
 import org.opends.server.api.SASLMechanismHandler;
 import org.opends.server.core.BindOperation;
 import org.opends.server.core.DirectoryServer;
+import org.opends.server.core.RequestDN;
 import org.opends.server.protocols.internal.InternalClientConnection;
 import org.opends.server.types.AuthenticationInfo;
 import org.opends.server.types.DirectoryException;
@@ -180,7 +181,7 @@ public class PlainSASLMechanismHandler
       DN userDN;
       try
       {
-        userDN = DN.valueOf(authcID.substring(3));
+        userDN = RequestDN.decodeBeforeAuthentication(authcID.substring(3));
       }
       catch (LocalizedIllegalArgumentException e)
       {
@@ -269,7 +270,7 @@ public class PlainSASLMechanismHandler
         DN authzDN;
         try
         {
-          authzDN = DN.valueOf(authzID.substring(3));
+          authzDN = RequestDN.decodeBeforeAuthentication(authzID.substring(3));
         }
         catch (LocalizedIllegalArgumentException e)
         {

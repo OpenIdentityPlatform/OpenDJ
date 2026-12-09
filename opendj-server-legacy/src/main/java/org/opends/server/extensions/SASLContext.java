@@ -54,6 +54,7 @@ import org.opends.server.core.AccessControlConfigManager;
 import org.opends.server.core.BindOperation;
 import org.opends.server.core.DirectoryServer;
 import org.opends.server.core.PasswordPolicyState;
+import org.opends.server.core.RequestDN;
 import org.opends.server.protocols.internal.InternalClientConnection;
 import org.opends.server.protocols.ldap.LDAPClientConnection;
 import org.opends.server.types.AuthenticationInfo;
@@ -698,7 +699,7 @@ public class SASLContext implements CallbackHandler,
 
     try
     {
-      authzDN = DN.valueOf(responseAuthzID.substring(3));
+      authzDN = RequestDN.decodeBeforeAuthentication(responseAuthzID.substring(3));
     }
     catch (final LocalizedIllegalArgumentException e)
     {
@@ -1060,7 +1061,7 @@ public class SASLContext implements CallbackHandler,
       DN userDN;
       try
       {
-        userDN = DN.valueOf(userName.substring(3));
+        userDN = RequestDN.decodeBeforeAuthentication(userName.substring(3));
       }
       catch (final LocalizedIllegalArgumentException e)
       {

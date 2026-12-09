@@ -41,6 +41,7 @@ import org.forgerock.opendj.server.config.server.SASLMechanismHandlerCfg;
 import org.opends.server.core.BindOperation;
 import org.opends.server.core.DirectoryServer;
 import org.opends.server.core.PasswordPolicyState;
+import org.opends.server.core.RequestDN;
 import org.opends.server.types.AuthenticationInfo;
 import org.opends.server.types.DirectoryException;
 import org.opends.server.types.Entry;
@@ -277,7 +278,7 @@ public class CRAMMD5SASLMechanismHandler
       DN userDN;
       try
       {
-        userDN = DN.valueOf(userName.substring(3));
+        userDN = RequestDN.decodeBeforeAuthentication(userName.substring(3));
       }
       catch (LocalizedIllegalArgumentException e)
       {

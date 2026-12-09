@@ -13,6 +13,7 @@
  *
  * Copyright 2009-2010 Sun Microsystems, Inc.
  * Portions copyright 2011-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.forgerock.opendj.ldap;
 
@@ -396,7 +397,12 @@ public final class ByteString implements ByteSequence {
      * @return A hash code for the provided byte array sub-sequence.
      */
     static int hashCode(final byte[] b, final int offset, final int length) {
-        int hashCode = 1;
+        return hashCode(1, b, offset, length);
+    }
+
+    /** Extends the hash of a preceding byte sequence by the given bytes. */
+    static int hashCode(final int initialHash, final byte[] b, final int offset, final int length) {
+        int hashCode = initialHash;
         int i = offset;
         int count = length;
         while (count-- != 0) {

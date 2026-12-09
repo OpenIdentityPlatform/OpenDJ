@@ -311,7 +311,7 @@ public class SearchOperationBasis
     {
       if (baseDN == null)
       {
-        baseDN = DN.valueOf(rawBaseDN);
+        baseDN = RequestDN.decode(rawBaseDN, clientConnection);
       }
     }
     catch (LocalizedIllegalArgumentException e)

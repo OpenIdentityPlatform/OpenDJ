@@ -13,8 +13,7 @@
  *
  * Copyright 2008-2010 Sun Microsystems, Inc.
  * Portions Copyright 2011-2016 ForgeRock AS.
- * Portions Copyright 2026 3A Systems, LLC.
- * Portions copyright 2024-2025 3A Systems,LLC.
+ * Portions Copyright 2024-2026 3A Systems, LLC.
  */
 package org.opends.server.workflowelement.localbackend;
 
@@ -46,6 +45,7 @@ import org.opends.server.core.DirectoryServer;
 import org.opends.server.core.ModifyDNOperation;
 import org.opends.server.core.ModifyDNOperationWrapper;
 import org.opends.server.core.PersistentSearch;
+import org.opends.server.core.RequestDN;
 import org.opends.server.protocols.ldap.LDAPControl;
 import org.opends.server.types.Attribute;
 import org.opends.server.types.Attributes;
@@ -264,6 +264,19 @@ public class LocalBackendModifyDNOperation
     }
 
     DN newDN = parentDN.child(newRDN);
+    if (!isInternalOperation() && !isSynchronizationOperation())
+    {
+      try
+      {
+        RequestDN.checkModifyDNDestination(newDN);
+      }
+      catch (RequestDN.LimitExceededException e)
+      {
+        setResultCode(ResultCode.INVALID_DN_SYNTAX);
+        appendErrorMessage(e.getMessageObject());
+        return;
+      }
+    }
 
     // Get the backend for the current entry, and the backend for the new
     // entry. If either is null, or if they are different, then fail.

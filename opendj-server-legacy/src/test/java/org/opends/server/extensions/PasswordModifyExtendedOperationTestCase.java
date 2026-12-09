@@ -13,10 +13,12 @@
  *
  * Copyright 2006-2010 Sun Microsystems, Inc.
  * Portions Copyright 2013-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.extensions;
 
 import static org.forgerock.opendj.ldap.ModificationType.*;
+import static org.opends.messages.CoreMessages.ERR_REQUEST_DN_TOO_DEEP;
 import static org.opends.server.TestCaseUtils.*;
 import static org.opends.server.extensions.ExtensionsConstants.*;
 import static org.opends.server.protocols.internal.InternalClientConnection.*;
@@ -980,6 +982,65 @@ public class PasswordModifyExtendedOperationTestCase
     InternalClientConnection conn = getRootConnection();
     ExtendedOperation extOp = conn.processExtendedOperation(OID_PASSWORD_MODIFY_REQUEST, requestValue);
     assertNotSame(extOp.getResultCode(), ResultCode.SUCCESS);
+  }
+
+
+
+  @Test
+  public void testAnonymousRequestCanMapALongUnprefixedUsername() throws Exception
+  {
+    TestCaseUtils.initializeTestBackend(true);
+    final Entry user = addDefaultTestEntry();
+    final String configDN = "cn=Password Modify,cn=Extended Operations,cn=config";
+    final String mapperAttribute = "ds-cfg-identity-mapper";
+    final ModifyRequest selectRegexMapper = Requests.newModifyRequest(configDN).addModification(REPLACE,
+        mapperAttribute, "cn=Regular Expression,cn=Identity Mappers,cn=config");
+    assertEquals(getRootConnection().processModify(selectRegexMapper).getResultCode(), ResultCode.SUCCESS);
+
+    try
+    {
+      final ByteStringBuilder builder = new ByteStringBuilder();
+      final ASN1Writer writer = ASN1.getWriter(builder);
+      writer.writeStartSequence();
+      writer.writeOctetString(TYPE_PASSWORD_MODIFY_USER_ID, "test.user@" + "a".repeat(16 * 1024));
+      writer.writeOctetString(TYPE_PASSWORD_MODIFY_OLD_PASSWORD, "password");
+      writer.writeOctetString(TYPE_PASSWORD_MODIFY_NEW_PASSWORD, "newPassword");
+      writer.writeEndSequence();
+
+      final InternalClientConnection connection = new InternalClientConnection(new AuthenticationInfo());
+      final ExtendedOperation operation =
+          connection.processExtendedOperation(OID_PASSWORD_MODIFY_REQUEST, builder.toByteString());
+      assertEquals(operation.getResultCode(), ResultCode.SUCCESS);
+      verifyPasswordPerformingInternalBind(user.getName(), "newPassword");
+    }
+    finally
+    {
+      final ModifyRequest restoreMapper = Requests.newModifyRequest(configDN).addModification(REPLACE,
+          mapperAttribute, "cn=Exact Match,cn=Identity Mappers,cn=config");
+      assertEquals(getRootConnection().processModify(restoreMapper).getResultCode(), ResultCode.SUCCESS);
+    }
+  }
+
+
+
+  @Test
+  public void testAnonymousRequestChecksExplicitAndImplicitIdentityDNs() throws Exception
+  {
+    final String deepDN = "ou=unit,".repeat(128) + "o=test";
+    for (String userIdentity : new String[] { "dn:" + deepDN, deepDN })
+    {
+      ByteStringBuilder builder = new ByteStringBuilder();
+      ASN1Writer writer = ASN1.getWriter(builder);
+      writer.writeStartSequence();
+      writer.writeOctetString(TYPE_PASSWORD_MODIFY_USER_ID, userIdentity);
+      writer.writeEndSequence();
+
+      InternalClientConnection connection = new InternalClientConnection(new AuthenticationInfo());
+      ExtendedOperation operation = connection.processExtendedOperation(OID_PASSWORD_MODIFY_REQUEST,
+          builder.toByteString());
+      assertEquals(operation.getResultCode(), ResultCode.INVALID_DN_SYNTAX);
+      assertTrue(operation.getErrorMessage().toString().contains(ERR_REQUEST_DN_TOO_DEEP.get(128).toString()));
+    }
   }
 
 

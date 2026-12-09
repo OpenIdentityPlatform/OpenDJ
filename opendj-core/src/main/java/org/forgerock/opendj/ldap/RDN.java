@@ -278,7 +278,11 @@ public final class RDN implements Iterable<AVA>, Comparable<RDN> {
      */
     public RDN(final AVA... avas) {
         Reject.ifNull(avas);
-        this.avas = validateAvas(avas);
+        this.avas = validateAvas(avas.clone());
+    }
+
+    private RDN(final AVA ava) {
+        this.avas = new AVA[] { ava };
     }
 
     private AVA[] validateAvas(final AVA[] avas) {

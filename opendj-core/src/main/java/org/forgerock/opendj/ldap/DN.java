@@ -17,6 +17,8 @@
  */
 package org.forgerock.opendj.ldap;
 
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedList;
@@ -63,11 +65,14 @@ public final class DN implements Iterable<RDN>, Comparable<DN> {
     private static final DN ROOT_DN = new DN(CoreSchema.getInstance(), null, null);
 
     /**
-     * This is the size of the per-thread per-schema DN cache. We should
+     * This is the size of the per-thread DN cache. We should
      * be conservative here in case there are many threads. We will only
      * cache parent DNs, so there's no need for it to be big.
      */
     private static final int DN_CACHE_SIZE = 32;
+
+    /** Bounds the cost of copying and hashing suffixes for the cache. */
+    private static final int DN_CACHE_MAX_KEY_LENGTH = 512;
 
     private static final ThreadLocal<Map<String, DN>> CACHE = new ThreadLocal<Map<String, DN>>() {
         @SuppressWarnings("serial")
@@ -237,7 +242,7 @@ public final class DN implements Iterable<RDN>, Comparable<DN> {
 
         // First check if DN is already cached.
         final Map<String, DN> cache = CACHE.get();
-        final DN cachedDN = cache.get(dn);
+        final DN cachedDN = dn.length() <= DN_CACHE_MAX_KEY_LENGTH ? cache.get(dn) : null;
         if (cachedDN != null && cachedDN.schema == schema) {
             return cachedDN;
         }
@@ -276,8 +281,10 @@ public final class DN implements Iterable<RDN>, Comparable<DN> {
                     ERR_DN_TYPE_NOT_FOUND.get(reader.getString(), e.getMessageObject()));
         }
 
+        final String dn = reader.getString();
         LinkedList<Pair<Integer, RDN>> parentRDNs = null;
-        DN parent = null;
+        DN parent = ROOT_DN;
+        int cacheableParents = 0;
         while (reader.remaining() > 0) {
             // Only a separator may follow an RDN. RFC 2253 also allowed ';', so accept it as ',' rather than
             // stopping there and silently returning the DN parsed so far.
@@ -290,30 +297,29 @@ public final class DN implements Iterable<RDN>, Comparable<DN> {
             if (reader.remaining() == 0) {
                 throw new LocalizedIllegalArgumentException(ERR_ATTR_SYNTAX_DN_ATTR_NO_NAME.get(reader.getString()));
             }
-            reader.mark();
-            final String parentString = reader.read(reader.remaining());
-            parent = cache.get(parentString);
-            if (parent != null) {
-                break;
+            final int parentStart = reader.pos();
+            if (reader.remaining() <= DN_CACHE_MAX_KEY_LENGTH) {
+                final DN cachedParent = cache.get(dn.substring(parentStart));
+                if (cachedParent != null && cachedParent.schema == schema) {
+                    parent = cachedParent;
+                    break;
+                }
+                cacheableParents++;
             }
-            reader.reset();
             if (parentRDNs == null) {
                 parentRDNs = new LinkedList<>();
             }
-            parentRDNs.add(Pair.of(reader.pos(), RDN.decode(reader, schema)));
-        }
-        if (parent == null) {
-            parent = ROOT_DN;
+            parentRDNs.add(Pair.of(parentStart, RDN.decode(reader, schema)));
         }
 
         if (parentRDNs != null) {
             Iterator<Pair<Integer, RDN>> iter = parentRDNs.descendingIterator();
-            int parentsLeft = parentRDNs.size();
             while (iter.hasNext()) {
                 Pair<Integer, RDN> parentRDN = iter.next();
                 parent = new DN(schema, parent, parentRDN.getSecond());
-                if (parentsLeft-- < DN_CACHE_SIZE) {
-                    cache.put(reader.getString().substring(parentRDN.getFirst()), parent);
+                // Build parents shortest first. Skip the eligible keys that would be evicted by this loop.
+                if (cacheableParents > 0 && cacheableParents-- <= DN_CACHE_SIZE) {
+                    cache.put(dn.substring(parentRDN.getFirst()), parent);
                 }
             }
         }
@@ -323,7 +329,8 @@ public final class DN implements Iterable<RDN>, Comparable<DN> {
     private final RDN rdn;
     private DN parent;
     private final int size;
-    private int hashCode = -1;
+    private int hashCode;
+    private volatile boolean hashCodeComputed;
 
     /**
      * The normalized byte string representation of this DN, which is not
@@ -351,7 +358,11 @@ public final class DN implements Iterable<RDN>, Comparable<DN> {
         this.parent = parent;
         this.rdn = rdn;
         this.size = size;
-        this.stringValue = rdn == null ? "" : null;
+        if (rdn == null) {
+            this.stringValue = "";
+            this.hashCode = ByteString.empty().hashCode();
+            this.hashCodeComputed = true;
+        }
     }
 
     /**
@@ -372,14 +383,9 @@ public final class DN implements Iterable<RDN>, Comparable<DN> {
         } else if (isRootDN()) {
             return dn;
         } else {
-            final RDN[] rdns = new RDN[dn.size()];
-            int i = rdns.length;
-            for (DN next = dn; next.rdn != null; next = next.parent) {
-                rdns[--i] = next.rdn;
-            }
             DN newDN = this;
-            for (i = 0; i < rdns.length; i++) {
-                newDN = new DN(this.schema, newDN, rdns[i]);
+            for (RDN childRDN : dn.rdnsFromRoot()) {
+                newDN = new DN(this.schema, newDN, childRDN);
             }
             return newDN;
         }
@@ -460,6 +466,10 @@ public final class DN implements Iterable<RDN>, Comparable<DN> {
         }
         if (obj instanceof DN) {
             DN otherDN = (DN) obj;
+            if (size != otherDN.size
+                    || (hashCodeComputed && otherDN.hashCodeComputed && hashCode != otherDN.hashCode)) {
+                return false;
+            }
             return toNormalizedByteString().equals(otherDN.toNormalizedByteString());
         }
         return false;
@@ -467,10 +477,28 @@ public final class DN implements Iterable<RDN>, Comparable<DN> {
 
     @Override
     public int hashCode() {
-        if (hashCode == -1) {
-            hashCode = toNormalizedByteString().hashCode();
+        return hashCodeComputed ? hashCode : computeHashCode();
+    }
+
+    private int computeHashCode() {
+        // The normalized bytes for a child extend its parent's bytes by one encoded RDN.
+        // Compute missing hashes from the closest cached ancestor without retaining those bytes.
+        final Deque<DN> pending = new ArrayDeque<>();
+        DN ancestor = this;
+        while (!ancestor.hashCodeComputed) {
+            pending.push(ancestor);
+            ancestor = ancestor.parent;
         }
-        return hashCode;
+
+        int hash = ancestor.hashCode;
+        final ByteStringBuilder rdnBytes = new ByteStringBuilder();
+        for (DN dn : pending) {
+            dn.rdn.toNormalizedByteString(rdnBytes.clear());
+            hash = ByteString.hashCode(hash, rdnBytes.getBackingArray(), 0, rdnBytes.length());
+            dn.hashCode = hash;
+            dn.hashCodeComputed = true;
+        }
+        return hash;
     }
 
     /**
@@ -910,6 +938,15 @@ public final class DN implements Iterable<RDN>, Comparable<DN> {
         return stringValue;
     }
 
+    private RDN[] rdnsFromRoot() {
+        final RDN[] rdns = new RDN[size];
+        int i = rdns.length;
+        for (DN dn = this; dn.rdn != null; dn = dn.parent) {
+            rdns[--i] = dn.rdn;
+        }
+        return rdns;
+    }
+
     /**
      * Retrieves a normalized byte string representation of this DN.
      * <p>
@@ -928,9 +965,9 @@ public final class DN implements Iterable<RDN>, Comparable<DN> {
                 final ByteStringBuilder builder = new ByteStringBuilder(size * 8);
                 if (parent.normalizedDN != null) {
                     builder.appendBytes(parent.normalizedDN);
-                } else {
-                    for (int i = size() - 1; i > 0; i--) {
-                        parent(i).rdn().toNormalizedByteString(builder);
+                } else if (size > 1) {
+                    for (RDN parentRDN : parent.rdnsFromRoot()) {
+                        parentRDN.toNormalizedByteString(builder);
                     }
                 }
                 rdn.toNormalizedByteString(builder);
@@ -957,10 +994,10 @@ public final class DN implements Iterable<RDN>, Comparable<DN> {
         // because we do not care about ordering comparisons.
         // (so we do not append the RDN_SEPARATOR first)
         final StringBuilder builder = new StringBuilder();
-        int i = size() - 1;
-        parent(i).rdn().toNormalizedUrlSafeString(builder);
-        for (i--; i >= 0; i--) {
-            final RDN rdn = parent(i).rdn();
+        final RDN[] rdns = rdnsFromRoot();
+        rdns[0].toNormalizedUrlSafeString(builder);
+        for (int i = 1; i < rdns.length; i++) {
+            final RDN rdn = rdns[i];
             // Only add a separator if the RDN is not RDN.maxValue() or RDN.minValue().
             if (rdn.size() != 0) {
                 builder.append(RDN_CHAR_SEPARATOR);

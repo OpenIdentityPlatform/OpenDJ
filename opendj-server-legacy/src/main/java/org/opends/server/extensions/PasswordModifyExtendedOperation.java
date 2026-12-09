@@ -13,6 +13,7 @@
  *
  * Copyright 2006-2010 Sun Microsystems, Inc.
  * Portions Copyright 2011-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.extensions;
 
@@ -64,6 +65,7 @@ import org.opends.server.core.DirectoryServer;
 import org.opends.server.core.ExtendedOperation;
 import org.opends.server.core.ModifyOperation;
 import org.opends.server.core.PasswordPolicyState;
+import org.opends.server.core.RequestDN;
 import org.opends.server.protocols.internal.InternalClientConnection;
 import org.opends.server.schema.AuthPasswordSyntax;
 import org.opends.server.schema.UserPasswordSyntax;
@@ -256,21 +258,36 @@ public class PasswordModifyExtendedOperation
         // There was a userIdentity field in the request.
         String authzIDStr      = userIdentity.toString();
         String lowerAuthzIDStr = toLowerCase(authzIDStr);
-        if (lowerAuthzIDStr.startsWith("dn:"))
+        final boolean explicitDN = lowerAuthzIDStr.startsWith("dn:");
+        final boolean explicitUsername = lowerAuthzIDStr.startsWith("u:");
+        if (!explicitUsername && (explicitDN || authzIDStr.indexOf('=') >= 0))
         {
+          // An unprefixed non-root DN must contain an attribute assignment.
           try
           {
-            userDN = DN.valueOf(authzIDStr.substring(3));
+            final ByteString rawDN = explicitDN ? userIdentity.subSequence(3, userIdentity.length()) : userIdentity;
+            userDN = RequestDN.decode(rawDN, operation.getClientConnection());
           }
-          catch (LocalizedIllegalArgumentException de)
+          catch (RequestDN.LimitExceededException e)
           {
-            logger.traceException(de);
-
             operation.setResultCode(ResultCode.INVALID_DN_SYNTAX);
-            operation.appendErrorMessage(ERR_EXTOP_PASSMOD_CANNOT_DECODE_AUTHZ_DN.get(authzIDStr));
+            operation.appendErrorMessage(e.getMessageObject());
             return;
           }
+          catch (LocalizedIllegalArgumentException e)
+          {
+            logger.traceException(e);
+            if (explicitDN)
+            {
+              operation.setResultCode(ResultCode.INVALID_DN_SYNTAX);
+              operation.appendErrorMessage(ERR_EXTOP_PASSMOD_CANNOT_DECODE_AUTHZ_DN.get(authzIDStr));
+              return;
+            }
+          }
+        }
 
+        if (explicitDN)
+        {
           // If the provided DN is an alternate DN for a root user, then replace it with the actual root DN.
           DN actualRootDN = DirectoryServer.getActualRootBindDN(userDN);
           if (actualRootDN != null)
@@ -284,7 +301,7 @@ public class PasswordModifyExtendedOperation
             return;
           }
         }
-        else if (lowerAuthzIDStr.startsWith("u:"))
+        else if (explicitUsername)
         {
           try
           {
@@ -310,20 +327,6 @@ public class PasswordModifyExtendedOperation
         }
         else
         {
-          /*
-           * the userIdentity provided does not follow Authorization Identity form. RFC3062
-           * declaration "may or may not be an LDAPDN" allows for pretty much anything in that
-           * field. we gonna try to parse it as DN first then if that fails as user ID.
-           */
-          try
-          {
-            userDN = DN.valueOf(authzIDStr);
-          }
-          catch (LocalizedIllegalArgumentException ignored)
-          {
-            logger.traceException(ignored);
-          }
-
           if (userDN != null && !userDN.isRootDN()) {
             // If the provided DN is an alternate DN for a root user, then replace it with the actual root DN.
             DN actualRootDN = DirectoryServer.getActualRootBindDN(userDN);

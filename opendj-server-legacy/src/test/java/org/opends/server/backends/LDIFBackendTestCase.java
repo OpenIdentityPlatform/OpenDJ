@@ -13,6 +13,7 @@
  *
  * Copyright 2008 Sun Microsystems, Inc.
  * Portions Copyright 2014-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.backends;
 
@@ -27,6 +28,7 @@ import java.util.UUID;
 import org.forgerock.opendj.ldap.ConditionResult;
 import org.forgerock.opendj.ldap.ResultCode;
 import org.forgerock.opendj.ldap.SearchScope;
+import org.forgerock.opendj.ldap.requests.ModifyDNRequest;
 import org.opends.server.TestCaseUtils;
 import org.opends.server.api.LocalBackend;
 import org.opends.server.api.LocalBackend.BackendOperation;
@@ -43,6 +45,7 @@ import org.opends.server.tasks.TasksTestCase;
 import com.forgerock.opendj.ldap.tools.LDAPModify;
 import com.forgerock.opendj.ldap.tools.LDAPSearch;
 import org.forgerock.opendj.ldap.DN;
+import org.opends.server.tools.RemoteConnection;
 import org.opends.server.types.DirectoryException;
 import org.opends.server.types.Entry;
 import org.testng.annotations.BeforeClass;
@@ -455,6 +458,38 @@ public class LDIFBackendTestCase
     DeleteOperation deleteOperation = conn.processDelete(afterDN);
     assertEquals(deleteOperation.getResultCode(), ResultCode.SUCCESS);
     assertFalse(DirectoryServer.entryExists(afterDN));
+  }
+
+
+
+  @Test
+  public void testModifyDNRejectsAnOversizedDestinationAndKeepsTheSource() throws Exception
+  {
+    final String sourceDN = "ou=leaf with bounded name,o=ldif";
+    final String newSuperior = "ou=People,o=ldif";
+    final String newRDN = "ou=" + "é".repeat(64 * 1024 - 5);
+    final DN destinationDN = DN.valueOf(newRDN + "," + newSuperior);
+    TestCaseUtils.addEntry(
+        "dn: " + sourceDN,
+        "objectClass: top",
+        "objectClass: organizationalUnit",
+        "ou: leaf with bounded name");
+
+    try (RemoteConnection connection = new RemoteConnection("127.0.0.1", TestCaseUtils.getServerLdapPort()))
+    {
+      connection.bind("cn=Directory Manager", "password");
+      final ModifyDNRequest request = newModifyDNRequest(sourceDN, newRDN)
+          .setNewSuperior(newSuperior).setDeleteOldRDN(true);
+      assertEquals(connection.modifyDN(request, false).getModifyDNResponseProtocolOp().getResultCode(),
+          ResultCode.INVALID_DN_SYNTAX.intValue());
+      assertTrue(DirectoryServer.entryExists(DN.valueOf(sourceDN)));
+      assertFalse(DirectoryServer.entryExists(destinationDN));
+    }
+    finally
+    {
+      getRootConnection().processDelete(DN.valueOf(sourceDN));
+      getRootConnection().processDelete(destinationDN);
+    }
   }
 
 

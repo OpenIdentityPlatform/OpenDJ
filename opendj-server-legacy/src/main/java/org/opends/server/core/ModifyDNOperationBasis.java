@@ -214,7 +214,7 @@ public class ModifyDNOperationBasis
   {
     try
     {
-      return dn != null ? DN.valueOf(dn) : null;
+      return dn != null ? RequestDN.decode(dn, clientConnection) : null;
     }
     catch (LocalizedIllegalArgumentException e)
     {

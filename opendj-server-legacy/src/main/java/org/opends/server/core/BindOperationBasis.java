@@ -295,7 +295,7 @@ public class BindOperationBasis
     {
       if (bindDN == null)
       {
-        bindDN = DN.valueOf(rawBindDN);
+        bindDN = RequestDN.decodeBeforeAuthentication(rawBindDN);
       }
     }
     catch (LocalizedIllegalArgumentException e)

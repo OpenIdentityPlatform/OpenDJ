@@ -13,6 +13,7 @@
  *
  * Copyright 2007-2010 Sun Microsystems, Inc.
  * Portions Copyright 2013-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.core;
 
@@ -171,7 +172,7 @@ public class CompareOperationBasis
     if (entryDN == null) {
       try
       {
-        entryDN = DN.valueOf(rawEntryDN);
+        entryDN = RequestDN.decode(rawEntryDN, clientConnection);
       }
       catch (LocalizedIllegalArgumentException e)
       {
@@ -338,7 +339,7 @@ public class CompareOperationBasis
       {
         if (entryDN == null)
         {
-          entryDN = DN.valueOf(rawEntryDN);
+          entryDN = RequestDN.decode(rawEntryDN, clientConnection);
         }
       }
       catch (LocalizedIllegalArgumentException e)

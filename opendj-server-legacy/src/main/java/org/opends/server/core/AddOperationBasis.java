@@ -188,7 +188,7 @@ public class AddOperationBasis
     {
       if (entryDN == null)
       {
-        entryDN = DN.valueOf(rawEntryDN);
+        entryDN = RequestDN.decode(rawEntryDN, clientConnection);
       }
     }
     catch (LocalizedIllegalArgumentException e)

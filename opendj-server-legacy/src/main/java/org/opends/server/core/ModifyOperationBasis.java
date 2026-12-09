@@ -13,6 +13,7 @@
  *
  * Copyright 2007-2010 Sun Microsystems, Inc.
  * Portions Copyright 2012-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.core;
 
@@ -164,7 +165,7 @@ public class ModifyOperationBasis
   {
     if (entryDN == null){
       try {
-        entryDN = DN.valueOf(rawEntryDN);
+        entryDN = RequestDN.decode(rawEntryDN, clientConnection);
       }
       catch (LocalizedIllegalArgumentException e) {
         logger.traceException(e);

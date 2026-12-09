@@ -13,6 +13,7 @@
  *
  * Copyright 2006-2008 Sun Microsystems, Inc.
  * Portions Copyright 2013-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.extensions;
 
@@ -37,6 +38,7 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.opends.messages.CoreMessages.ERR_REQUEST_DN_TOO_DEEP;
 import static org.opends.server.protocols.internal.InternalClientConnection.*;
 import static org.opends.server.types.NullOutputStream.nullPrintStream;
 import static org.testng.Assert.*;
@@ -450,6 +452,29 @@ public class PlainSASLMechanismHandlerTestCase
          anonymousConn.processSASLBind(ByteString.empty(), "PLAIN",
                                        saslCredentials);
     assertEquals(bindOperation.getResultCode(), ResultCode.INVALID_CREDENTIALS);
+  }
+
+
+
+  @Test
+  public void testBindChecksBothIdentityDNs()
+  {
+    final String deepIdentity = "dn:" + "ou=unit,".repeat(128) + "o=test";
+    final String validIdentity = "dn:cn=Directory Manager";
+    final ByteString[] credentials = {
+        ByteString.valueOfUtf8("\u0000" + deepIdentity + "\u0000password"),
+        ByteString.valueOfUtf8(deepIdentity + "\u0000" + validIdentity + "\u0000password")
+    };
+
+    for (ByteString credential : credentials)
+    {
+      InternalClientConnection connection = new InternalClientConnection(new AuthenticationInfo());
+      BindOperation bind = connection.processSASLBind(ByteString.empty(), "PLAIN", credential);
+      assertEquals(bind.getResultCode(), ResultCode.INVALID_CREDENTIALS);
+      assertNotNull(bind.getAuthFailureReason());
+      String failure = bind.getAuthFailureReason().toString();
+      assertTrue(failure.contains(ERR_REQUEST_DN_TOO_DEEP.get(128).toString()), failure);
+    }
   }
 
 
