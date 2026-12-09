@@ -13,6 +13,7 @@
  *
  * Copyright 2008-2010 Sun Microsystems, Inc.
  * Portions Copyright 2014-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.backends.task;
 
@@ -24,17 +25,29 @@ import java.util.UUID;
 
 import org.forgerock.opendj.ldap.ResultCode;
 import org.opends.server.TestCaseUtils;
+import org.opends.server.api.ClientConnection;
 import org.opends.server.backends.BackendTestCase;
+import org.opends.server.core.AddOperation;
 import org.opends.server.core.DirectoryServer;
 import org.opends.server.tasks.DummyTask;
+import org.opends.server.tasks.InitializeTargetTask;
+import org.opends.server.tasks.InitializeTask;
+import org.opends.server.tasks.PurgeConflictsHistoricalTask;
+import org.opends.server.tasks.ResetChangeNumberTask;
+import org.opends.server.tasks.SetGenerationIdTask;
 import org.opends.server.tasks.TasksTestCase;
+import org.opends.server.types.DirectoryException;
+import org.opends.server.types.Entry;
+import org.opends.server.types.Privilege;
 import org.forgerock.opendj.ldap.DN;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.mockito.Mockito.*;
 import static org.opends.server.TestCaseUtils.*;
+import static org.opends.server.config.ConfigConstants.ATTR_TASK_INITIALIZE_DOMAIN_DN;
 import static org.opends.server.util.ServerConstants.*;
 import static org.testng.Assert.*;
 
@@ -42,6 +55,91 @@ import static org.testng.Assert.*;
 public class TaskBackendTestCase
        extends BackendTestCase
 {
+  @DataProvider
+  public Object[][] replicationTaskSubmissionPrivileges()
+  {
+    return new Object[][] {
+        { false, null, ResultCode.INSUFFICIENT_ACCESS_RIGHTS },
+        { true, null, ResultCode.INSUFFICIENT_ACCESS_RIGHTS },
+        { false, Privilege.DATA_SYNC, ResultCode.INVALID_DN_SYNTAX },
+        { true, Privilege.DATA_SYNC, ResultCode.INVALID_DN_SYNTAX },
+        { false, Privilege.CONFIG_WRITE, ResultCode.INVALID_DN_SYNTAX },
+        { true, Privilege.CONFIG_WRITE, ResultCode.INVALID_DN_SYNTAX }
+    };
+  }
+
+  @Test(dataProvider = "replicationTaskSubmissionPrivileges")
+  public void checkReplicationTaskPrivilegesBeforeDomainValidation(boolean recurring, Privilege privilege,
+      ResultCode expected) throws Exception
+  {
+    // Both definitions refer to a nonexistent domain, so neither task can run.
+    String id = recurring ? "ds-recurring-task-id" : "ds-task-id";
+    String parent = recurring ? "Recurring Tasks" : "Scheduled Tasks";
+    Entry entry = makeEntry(
+        "dn: " + id + "=privilege-check,cn=" + parent + ",cn=tasks",
+        "objectClass: top",
+        "objectClass: extensibleObject",
+        id + ": privilege-check",
+        "ds-recurring-task-schedule: * * * * *",
+        "ds-task-class-name: " + InitializeTask.class.getName(),
+        ATTR_TASK_INITIALIZE_DOMAIN_DN + ": o=nonexistent-replication-domain");
+    TaskBackend backend = (TaskBackend) getServerContext().getBackendConfigManager()
+        .findLocalBackendForEntry(DN.valueOf("cn=tasks"));
+
+    DirectoryException rejection = expectThrows(DirectoryException.class,
+        () -> backend.addEntry(entry, addOperationWithPrivilege(privilege)));
+    assertEquals(rejection.getResultCode(), expected);
+  }
+
+  @Test
+  public void rejectReplicationTasksWithoutPrivileges()
+  {
+    AddOperation operation = addOperationWithPrivilege(null);
+    Task[] tasks = { new InitializeTask(), new InitializeTargetTask(), new ResetChangeNumberTask(),
+        new SetGenerationIdTask(), new PurgeConflictsHistoricalTask() };
+    for (Task task : tasks)
+    {
+      DirectoryException rejection = expectThrows(DirectoryException.class, () -> task.authorizeSubmission(operation));
+      assertEquals(rejection.getResultCode(), ResultCode.INSUFFICIENT_ACCESS_RIGHTS, task.getClass().getSimpleName());
+    }
+  }
+
+  @Test
+  public void allowCancelledReplicationTaskRecordWithoutExecutionPrivilege() throws Exception
+  {
+    Entry entry = makeEntry(
+        "dn: ds-task-id=cancelled-privilege-check,cn=Scheduled Tasks,cn=tasks",
+        "objectClass: top",
+        "objectClass: extensibleObject",
+        "ds-task-id: cancelled-privilege-check",
+        "ds-task-class-name: " + InitializeTask.class.getName(),
+        "ds-task-state: canceled_before_starting");
+    TaskBackend backend = (TaskBackend) getServerContext().getBackendConfigManager()
+        .findLocalBackendForEntry(DN.valueOf("cn=tasks"));
+
+    backend.addEntry(entry, addOperationWithPrivilege(null));
+    try
+    {
+      assertEquals(TasksTestCase.getTask(entry.getName()).getTaskState(), TaskState.CANCELED_BEFORE_STARTING);
+    }
+    finally
+    {
+      backend.deleteEntry(entry.getName(), null);
+    }
+  }
+
+  private static AddOperation addOperationWithPrivilege(Privilege privilege)
+  {
+    ClientConnection connection = mock(ClientConnection.class);
+    AddOperation operation = mock(AddOperation.class);
+    when(operation.getClientConnection()).thenReturn(connection);
+    if (privilege != null)
+    {
+      when(connection.hasPrivilege(privilege, operation)).thenReturn(true);
+    }
+    return operation;
+  }
+
   /**
    * Ensures that the Directory Server is running, and that we are allowed to
    * schedule the dummy task.

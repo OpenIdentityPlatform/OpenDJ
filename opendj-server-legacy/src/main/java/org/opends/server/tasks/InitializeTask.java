@@ -25,7 +25,6 @@ import org.forgerock.i18n.slf4j.LocalizedLogger;
 import org.forgerock.opendj.ldap.DN;
 import org.forgerock.opendj.ldap.ResultCode;
 import org.opends.messages.TaskMessages;
-import org.opends.server.backends.task.Task;
 import org.opends.server.backends.task.TaskState;
 import org.opends.server.replication.plugin.LDAPReplicationDomain;
 import org.opends.server.types.DirectoryException;
@@ -36,7 +35,7 @@ import org.opends.server.types.Entry;
  * be used to import data over the replication protocol from another
  * server hosting the same replication domain.
  */
-public class InitializeTask extends Task
+public class InitializeTask extends ReplicationTask
 {
   private static final LocalizedLogger logger = LocalizedLogger.getLoggerForThisClass();
 
@@ -81,7 +80,6 @@ public class InitializeTask extends Task
       return;
     }
 
-    // FIXME -- Do we need any special authorization here?
     Entry taskEntry = getTaskEntry();
 
     domainString = TaskUtils.getSingleValueString(taskEntry.getAllAttributes(ATTR_TASK_INITIALIZE_DOMAIN_DN));

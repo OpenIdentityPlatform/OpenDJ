@@ -13,6 +13,7 @@
  *
  * Copyright 2006-2009 Sun Microsystems, Inc.
  * Portions Copyright 2013-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.tasks;
 
@@ -25,7 +26,6 @@ import org.forgerock.i18n.slf4j.LocalizedLogger;
 import org.forgerock.opendj.ldap.DN;
 import org.forgerock.opendj.ldap.ResultCode;
 import org.opends.messages.TaskMessages;
-import org.opends.server.backends.task.Task;
 import org.opends.server.backends.task.TaskState;
 import org.opends.server.replication.plugin.LDAPReplicationDomain;
 import org.opends.server.replication.service.ReplicationDomain;
@@ -37,7 +37,7 @@ import org.opends.server.types.Entry;
  * be used to import data over the replication protocol from another
  * server hosting the same replication domain.
  */
-public class SetGenerationIdTask extends Task
+public class SetGenerationIdTask extends ReplicationTask
 {
   private static final LocalizedLogger logger = LocalizedLogger.getLoggerForThisClass();
   private String  domainString;
@@ -59,7 +59,6 @@ public class SetGenerationIdTask extends Task
       return;
     }
 
-    // FIXME -- Do we need any special authorization here?
     Entry taskEntry = getTaskEntry();
 
     // Retrieves the eventual generation-ID

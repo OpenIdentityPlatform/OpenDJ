@@ -1883,6 +1883,11 @@ public class TaskScheduler
       throw new DirectoryException(ResultCode.UNWILLING_TO_PERFORM, message);
     }
 
+    // Access to cancel a task is governed by the access controls on its entry.
+    if (operation != null && !TaskState.isCancelled(task.getTaskState()))
+    {
+      task.authorizeSubmission(operation);
+    }
     task.setOperation(operation);
 
     // Avoid task specific initialization for completed tasks.
@@ -1910,9 +1915,13 @@ public class TaskScheduler
   public RecurringTask entryToRecurringTask(Entry entry)
          throws DirectoryException
   {
-    return new RecurringTask(serverContext, this, entry);
+    return entryToRecurringTask(entry, null);
   }
 
+  RecurringTask entryToRecurringTask(Entry entry, Operation operation) throws DirectoryException
+  {
+    return new RecurringTask(serverContext, this, entry, operation);
+  }
 
 
   /**

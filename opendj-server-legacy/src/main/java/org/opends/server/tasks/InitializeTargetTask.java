@@ -13,6 +13,7 @@
  *
  * Copyright 2006-2010 Sun Microsystems, Inc.
  * Portions Copyright 2013-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.tasks;
 
@@ -26,7 +27,6 @@ import org.forgerock.i18n.slf4j.LocalizedLogger;
 import org.forgerock.opendj.ldap.DN;
 import org.forgerock.opendj.ldap.ResultCode;
 import org.opends.messages.TaskMessages;
-import org.opends.server.backends.task.Task;
 import org.opends.server.backends.task.TaskState;
 import org.opends.server.replication.plugin.LDAPReplicationDomain;
 import org.opends.server.types.DirectoryException;
@@ -36,7 +36,7 @@ import org.opends.server.types.Entry;
  * This class provides an implementation of a Directory Server task that can
  * be used to import data from an LDIF file into a backend.
  */
-public class InitializeTargetTask extends Task
+public class InitializeTargetTask extends ReplicationTask
 {
   private static final LocalizedLogger logger = LocalizedLogger.getLoggerForThisClass();
 
@@ -60,7 +60,6 @@ public class InitializeTargetTask extends Task
       return;
     }
 
-    // FIXME -- Do we need any special authorization here?
     Entry taskEntry = getTaskEntry();
 
     domainString = TaskUtils.getSingleValueString(taskEntry.getAllAttributes(ATTR_TASK_INITIALIZE_TARGET_DOMAIN_DN));

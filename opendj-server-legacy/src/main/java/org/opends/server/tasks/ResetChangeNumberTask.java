@@ -12,6 +12,7 @@
  * information: "Portions Copyright [year] [name of copyright owner]".
  *
  * Copyright 2015-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.tasks;
 
@@ -25,7 +26,6 @@ import org.forgerock.i18n.LocalizableMessage;
 import org.forgerock.i18n.slf4j.LocalizedLogger;
 import org.forgerock.opendj.ldap.DN;
 import org.forgerock.opendj.ldap.schema.Schema;
-import org.opends.server.backends.task.Task;
 import org.opends.server.backends.task.TaskState;
 import org.opends.server.core.DirectoryServer;
 import org.opends.server.replication.common.CSN;
@@ -40,7 +40,7 @@ import org.opends.server.types.Entry;
  * be used to rebuild the change number index with a given change number and a
  * change represented by its CSN.
  */
-public class ResetChangeNumberTask extends Task
+public class ResetChangeNumberTask extends ReplicationTask
 {
   private static final LocalizedLogger logger = LocalizedLogger.getLoggerForThisClass();
 

@@ -13,6 +13,7 @@
  *
  * Copyright 2006-2009 Sun Microsystems, Inc.
  * Portions Copyright 2014-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.backends.task;
 
@@ -1022,6 +1023,17 @@ public abstract class Task implements Comparable<Task>
         message.send();
       }
     }
+  }
+
+  /**
+   * Checks task-specific privileges when a client submits or updates a task.
+   *
+   * @param operation The client operation submitting or updating the task.
+   * @throws DirectoryException If the client lacks the required privileges.
+   */
+  protected void authorizeSubmission(Operation operation) throws DirectoryException
+  {
+    // Tasks may override this method to require additional privileges.
   }
 
   /**

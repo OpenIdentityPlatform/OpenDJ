@@ -25,7 +25,6 @@ import org.forgerock.i18n.slf4j.LocalizedLogger;
 import org.forgerock.opendj.ldap.DN;
 import org.forgerock.opendj.ldap.ResultCode;
 import org.opends.messages.TaskMessages;
-import org.opends.server.backends.task.Task;
 import org.opends.server.backends.task.TaskState;
 import org.opends.server.replication.common.CSN;
 import org.opends.server.replication.plugin.LDAPReplicationDomain;
@@ -38,7 +37,7 @@ import org.opends.server.util.TimeThread;
  * be used to purge the replication historical informations stored in the
  * user entries to solve conflicts.
  */
-public class PurgeConflictsHistoricalTask extends Task
+public class PurgeConflictsHistoricalTask extends ReplicationTask
 {
   /** The default value for the maximum duration of the purge expressed in seconds. */
   public static final int DEFAULT_MAX_DURATION = 60 * 60;
@@ -81,7 +80,6 @@ public class PurgeConflictsHistoricalTask extends Task
       return;
     }
 
-    // FIXME -- Do we need any special authorization here?
     Entry taskEntry = getTaskEntry();
 
     domainString = TaskUtils.getSingleValueString(

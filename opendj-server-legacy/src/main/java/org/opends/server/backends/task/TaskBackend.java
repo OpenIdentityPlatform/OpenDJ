@@ -457,7 +457,7 @@ public class TaskBackend
     // treat the provided entry like a recurring task.
     if (parentDN.equals(recurringTaskParentDN))
     {
-      RecurringTask recurringTask = taskScheduler.entryToRecurringTask(e);
+      RecurringTask recurringTask = taskScheduler.entryToRecurringTask(e, addOperation);
       taskScheduler.addRecurringTask(recurringTask, true);
       return;
     }

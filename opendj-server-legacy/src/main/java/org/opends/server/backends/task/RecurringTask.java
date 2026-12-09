@@ -48,6 +48,7 @@ import org.opends.server.types.Attributes;
 import org.opends.server.types.DirectoryException;
 import org.opends.server.types.Entry;
 import org.opends.server.types.InitializationException;
+import org.opends.server.types.Operation;
 
 /**
  * This class defines a information about a recurring task, which will be used
@@ -137,6 +138,12 @@ public class RecurringTask
   public RecurringTask(ServerContext serverContext, TaskScheduler taskScheduler, Entry recurringTaskEntry)
          throws DirectoryException
   {
+    this(serverContext, taskScheduler, recurringTaskEntry, null);
+  }
+
+  RecurringTask(ServerContext serverContext, TaskScheduler taskScheduler, Entry recurringTaskEntry,
+                Operation operation) throws DirectoryException
+  {
     this.serverContext = serverContext;
     this.taskScheduler = taskScheduler;
     this.recurringTaskEntry = recurringTaskEntry;
@@ -201,6 +208,11 @@ public class RecurringTask
       throw new DirectoryException(ResultCode.CONSTRAINT_VIOLATION, message, e);
     }
 
+
+    if (operation != null)
+    {
+      task.authorizeSubmission(operation);
+    }
 
     // Make sure that we can initialize the task with the information in the
     // provided entry.

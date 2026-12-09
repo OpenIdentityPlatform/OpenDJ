@@ -494,7 +494,7 @@ Read the server configuration
 Change the server configuration
 
 `data-sync`::
-Perform data synchronization
+Submit replication administration tasks when the applicable ACI permits the operation. Administrators with `config-write` can also submit these tasks.
 
 `disconnect-client`*::
 Close any client connection
