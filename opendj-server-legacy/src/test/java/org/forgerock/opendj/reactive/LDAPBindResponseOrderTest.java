@@ -114,6 +114,13 @@ public class LDAPBindResponseOrderTest extends DirectoryServerTestCase {
                 searchHandedOffBeforeBind.set(searchResponses.responseHandedOff);
                 super.onNext(response);
             }
+
+            @Override
+            public void onComplete() {
+                // Close the mock writer's subscription before awaitDone() lets the next request proceed.
+                cancel();
+                super.onComplete();
+            }
         };
         try {
             final SearchOperation search = submitSearch(1, searchResponses);
