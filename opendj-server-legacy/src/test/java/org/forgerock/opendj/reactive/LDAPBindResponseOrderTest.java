@@ -28,6 +28,7 @@ import static org.testng.Assert.fail;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.nio.channels.ClosedChannelException;
 import java.util.Collections;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -180,6 +181,42 @@ public class LDAPBindResponseOrderTest extends DirectoryServerTestCase {
             searchResponses.finishResponse.complete(null);
             bindResponses.cancel();
             searchResponses.cancel();
+        }
+    }
+
+    @Test
+    public void recordedSearchWriteErrorPreventsDeferredBindFromEnteringQueue() throws Exception {
+        final PausedSearchResponses searchResponses = new PausedSearchResponses();
+        final TestSubscriber<Response> bindResponses = new TestSubscriber<>();
+        final AtomicReference<Operation> queuedBind = new AtomicReference<>();
+        try {
+            final SearchOperation search = submitSearch(1, searchResponses);
+            final org.opends.server.types.SearchResultEntry entry = searchEntry();
+            final CompletableFuture<Void> firstEntry =
+                    CompletableFuture.runAsync(() -> connection.sendSearchEntry(search, entry));
+            searchResponses.responseStarted.get(5, TimeUnit.SECONDS);
+
+            final ClosedChannelException failure = new ClosedChannelException();
+            final LDAPClientConnection2.BlockingBackpressureSubscription publisher =
+                    search.getAttachment("reactive.search.out");
+            publisher.onError(failure);
+            searchResponses.assertEmpty();
+
+            final LdapRequestEnvelope bind = bindRequest();
+            CompletableFuture.runAsync(() -> connection.handle(queuedBind::set, bind).subscribe(bindResponses))
+                    .get(5, TimeUnit.SECONDS);
+            bindResponses.assertEmpty();
+            assertNull(queuedBind.get(), "Bind reached the work queue while the Search handoff was pending");
+
+            searchResponses.finishResponse.complete(null);
+            firstEntry.get(5, TimeUnit.SECONDS);
+            searchResponses.assertValue(SearchResultEntry.class::isInstance).assertError(failure).assertNotComplete();
+            bindResponses.awaitDone(5, TimeUnit.SECONDS).assertNoValues().assertError(failure).assertNotComplete();
+            assertNull(queuedBind.get(), "Bind reached the work queue after a Search write error");
+        } finally {
+            searchResponses.finishResponse.complete(null);
+            searchResponses.cancel();
+            bindResponses.cancel();
         }
     }
 

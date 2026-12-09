@@ -73,6 +73,7 @@ public final class LdapMessages {
     public static final class LdapRequestEnvelope extends LdapMessageEnvelope<ASN1Reader> {
         private final ByteString rawDn;
         private final int ldapVersion;
+        private volatile Runnable bindResponseHandoff;
 
         private LdapRequestEnvelope(final byte messageType, final int messageId, final int ldapVersion,
                 final ByteString rawDn, final ASN1Reader content) {
@@ -97,6 +98,19 @@ public final class LdapMessages {
          */
         public ByteString getRawDn() {
             return rawDn;
+        }
+
+        /** Registers an action to run when the transport takes the final Bind response for writing. */
+        public void onBindResponseHandoff(Runnable handoff) {
+            bindResponseHandoff = handoff;
+        }
+
+        /** Notifies the request handler that the final Bind response has reached the transport. */
+        public void notifyBindResponseHandoff() {
+            final Runnable handoff = bindResponseHandoff;
+            if (handoff != null) {
+                handoff.run();
+            }
         }
     }
 

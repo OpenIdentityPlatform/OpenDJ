@@ -203,7 +203,19 @@ public final class PersistentSearch
    *          The reason why this persistent search is terminated, reported to the client.
    * @return The result of the cancellation.
    */
-  public synchronized CancelResult cancelAndNotifyClient(LocalizableMessage reason)
+  public CancelResult cancelAndNotifyClient(LocalizableMessage reason)
+  {
+    return cancelAndNotifyClient(ResultCode.UNAVAILABLE, reason);
+  }
+
+  /**
+   * Cancels this persistent search and sends its final result to the client.
+   *
+   * @param resultCode the result code to send for the search
+   * @param reason the reason why the search was cancelled
+   * @return the result of the cancellation
+   */
+  public synchronized CancelResult cancelAndNotifyClient(ResultCode resultCode, LocalizableMessage reason)
   {
     if (isCancelled)
     {
@@ -214,7 +226,7 @@ public final class PersistentSearch
 
     try
     {
-      searchOperation.setResultCode(ResultCode.UNAVAILABLE);
+      searchOperation.setResultCode(resultCode);
       searchOperation.appendErrorMessage(reason);
       // The response is sent before the cancellation on purpose: the search operation left the set
       // of operations in progress when its search phase ended, so the connection only knows it as

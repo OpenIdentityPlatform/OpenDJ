@@ -28,6 +28,19 @@ import org.opends.server.types.Operation;
 public class WorkQueueStrategy implements QueueingStrategy {
 
   /**
+   * Returns a strategy that reports BUSY when the work queue is full.
+   *
+   * @return a strategy suitable for request handlers running on I/O threads
+   */
+  public static QueueingStrategy rejectWhenFull() {
+    return operation -> {
+      if (!DirectoryServer.tryEnqueueRequest(operation)) {
+        throw new DirectoryException(ResultCode.BUSY, ResultCode.BUSY.getName());
+      }
+    };
+  }
+
+  /**
    * Put the request in the work queue.
    *
    * @param operation Operation to put in the work queue.

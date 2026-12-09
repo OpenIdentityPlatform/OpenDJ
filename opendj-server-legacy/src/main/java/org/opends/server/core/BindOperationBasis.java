@@ -492,13 +492,22 @@ public class BindOperationBasis
     ClientConnection clientConnection = getClientConnection();
     clientConnection.setUnauthenticated();
 
-    // Abandon any operations that may be in progress for the client.
-    clientConnection.cancelAllOperationsExcept(CANCEL_ALL_BY_BIND_REQUEST, getMessageID());
-
     // This flag is set to true as soon as a workflow has been executed.
     boolean workflowExecuted = false;
     try
     {
+      final boolean canProceed = clientConnection.prepareBindResponse(this);
+
+      // Abandon outstanding operations even if this bind returns BUSY.
+      cancelOutstandingOperations();
+
+      if (!canProceed)
+      {
+        setResultCode(ResultCode.BUSY);
+        clientConnection.setSASLAuthStateInfo(null);
+        return;
+      }
+
       // Invoke the pre-parse bind plugins.
       if (!processOperationResult(getPluginConfigManager().invokePreParseBindPlugins(this)))
       {
@@ -546,48 +555,29 @@ public class BindOperationBasis
       setProcessingStopTime();
       logBindResponse(this);
 
-      // If the bind processing is finished, then unset the "bind in progress"
-      // flag to allow other operations to be processed on the connection.
       if (getResultCode() != ResultCode.SASL_BIND_IN_PROGRESS)
       {
         clientConnection.finishSaslBind();
       }
-      clientConnection.finishBind();
-
-      clientConnection.sendResponse(this);
-
-      invokePostResponsePlugins(workflowExecuted);
+      clientConnection.sendBindResponse(this, workflowExecuted ? this::invokePostResponsePlugins : null);
     }
   }
 
-  /**
-   * Invokes the post response plugins. If a workflow has been executed
-   * then invoke the post response plugins provided by the workflow
-   * elements of the workflow, otherwise invoke the post response plugins
-   * that have been registered with the current operation.
-   *
-   * @param workflowExecuted <code>true</code> if a workflow has been executed
-   */
-  private void invokePostResponsePlugins(boolean workflowExecuted)
+  /** Cancels other operations before processing the Bind or returning an admission failure. */
+  public final void cancelOutstandingOperations()
   {
-    // Invoke the post response plugins
-    if (workflowExecuted)
+    getClientConnection().cancelAllOperationsExcept(CANCEL_ALL_BY_BIND_REQUEST, getMessageID());
+  }
+
+  /** Invokes the post-response plugins provided by the executed workflow. */
+  private void invokePostResponsePlugins()
+  {
+    List<?> localOperations = getAttachment(Operation.LOCALBACKENDOPERATIONS);
+    if (localOperations != null)
     {
-      // The post responses are provided by the workflow elements of the workflow.
-      List localOperations = (List) getAttachment(Operation.LOCALBACKENDOPERATIONS);
-      if (localOperations != null)
+      for (Object localOp : localOperations)
       {
-        for (Object localOp : localOperations)
-        {
-          LocalBackendBindOperation localOperation = (LocalBackendBindOperation) localOp;
-          // Invoke the post-response bind plugins.
-          getPluginConfigManager().invokePostResponseBindPlugins(localOperation);
-        }
-      }
-      else
-      {
-        // The current operation does not implement any bind post response
-        // interface so we cannot invoke any post-response plugin.
+        getPluginConfigManager().invokePostResponseBindPlugins((LocalBackendBindOperation) localOp);
       }
     }
   }

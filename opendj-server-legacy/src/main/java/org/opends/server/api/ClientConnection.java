@@ -33,6 +33,7 @@ import org.forgerock.opendj.ldap.schema.AttributeType;
 import org.forgerock.opendj.ldap.schema.Schema;
 import org.opends.server.api.plugin.PluginResult;
 import org.opends.server.core.AuthenticatedUsers;
+import org.opends.server.core.BindOperation;
 import org.opends.server.core.CoreConfigManager;
 import org.opends.server.core.DirectoryServer;
 import org.opends.server.core.PersistentSearch;
@@ -448,6 +449,35 @@ public abstract class ClientConnection
    * @param  operation  The operation for which to send the response.
    */
   public abstract void sendResponse(Operation operation);
+
+  /**
+   * Reserves resources needed to send the Bind response and run its callback.
+   * A Bind that cannot reserve capacity returns BUSY before running its workflow.
+   *
+   * @param operation  The Bind operation being processed.
+   * @return Whether the Bind can proceed.
+   */
+  public boolean prepareBindResponse(BindOperation operation)
+  {
+    return true;
+  }
+
+  /**
+   * Submits a Bind response, resumes request admission, and invokes the continuation.
+   * Connections that defer submission also defer request admission and the continuation.
+   *
+   * @param operation  The Bind operation for which to send the response.
+   * @param afterResponse  The action to run after submitting the response, or null.
+   */
+  public void sendBindResponse(BindOperation operation, Runnable afterResponse)
+  {
+    finishBind();
+    sendResponse(operation);
+    if (afterResponse != null)
+    {
+      afterResponse.run();
+    }
+  }
 
 
 

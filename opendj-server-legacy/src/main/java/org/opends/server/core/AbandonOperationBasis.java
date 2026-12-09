@@ -13,6 +13,7 @@
  *
  * Copyright 2007-2008 Sun Microsystems, Inc.
  * Portions Copyright 2013-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.core;
 
@@ -21,6 +22,7 @@ import static org.opends.server.core.DirectoryServer.*;
 import static org.opends.server.loggers.AccessLogger.*;
 
 import java.util.List;
+import java.util.function.Function;
 
 import org.forgerock.i18n.LocalizableMessage;
 import org.forgerock.opendj.ldap.DN;
@@ -41,6 +43,7 @@ public class AbandonOperationBasis extends AbstractOperation
 {
   /** The message ID of the operation that should be abandoned. */
   private final int idToAbandon;
+  private final Function<CancelRequest, CancelResult> cancelTarget;
 
   /**
    * Creates a new abandon operation with the provided information.
@@ -61,9 +64,32 @@ public class AbandonOperationBasis extends AbstractOperation
       List<Control> requestControls,
       int idToAbandon)
   {
+    this(clientConnection, operationID, messageID, requestControls, idToAbandon,
+        request -> clientConnection.cancelOperation(idToAbandon, request));
+  }
+
+  /**
+   * Creates an abandon operation with a cancellation action bound to its target.
+   *
+   * @param clientConnection the client connection for this operation
+   * @param operationID the operation ID
+   * @param messageID the message ID of this Abandon request
+   * @param requestControls the controls included in the request
+   * @param idToAbandon the message ID of the target operation
+   * @param cancelTarget the action that cancels the target of this Abandon
+   */
+  public AbandonOperationBasis(
+      ClientConnection clientConnection,
+      long operationID,
+      int messageID,
+      List<Control> requestControls,
+      int idToAbandon,
+      Function<CancelRequest, CancelResult> cancelTarget)
+  {
     super(clientConnection, operationID, messageID, requestControls);
 
     this.idToAbandon = idToAbandon;
+    this.cancelTarget = cancelTarget;
     this.cancelResult = new CancelResult(ResultCode.CANNOT_CANCEL,
         ERR_CANNOT_CANCEL_ABANDON.get());
   }
@@ -129,6 +155,16 @@ public class AbandonOperationBasis extends AbstractOperation
   @Override
   public final void run()
   {
+    runWithCancellation(cancelTarget);
+  }
+
+  /**
+   * Processes this request using the supplied cancellation action.
+   *
+   * @param cancelTarget the action that cancels the target of this Abandon
+   */
+  public final void runWithCancellation(Function<CancelRequest, CancelResult> cancelTarget)
+  {
     setResultCode(ResultCode.UNDEFINED);
 
     // Start the processing timer.
@@ -160,8 +196,7 @@ abandonProcessing:
       CancelRequest _cancelRequest = new CancelRequest(notifyRequestor,
                                                        cancelReason);
 
-      CancelResult result = clientConnection.cancelOperation(idToAbandon,
-                                                             _cancelRequest);
+      CancelResult result = cancelTarget.apply(_cancelRequest);
 
       setResultCode(result.getResultCode());
       appendErrorMessage(result.getResponseMessage());

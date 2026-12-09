@@ -12,10 +12,13 @@
  * information: "Portions Copyright [year] [name of copyright owner]".
  *
  * Copyright 2016 ForgeRock AS.
- * Portions Copyright 2025 3A Systems,LLC
+ * Portions Copyright 2025-2026 3A Systems, LLC.
  */
 package org.forgerock.opendj.grizzly;
 
+import static org.forgerock.opendj.io.LDAP.OP_TYPE_BIND_RESPONSE;
+
+import java.nio.channels.ClosedChannelException;
 import java.util.concurrent.CancellationException;
 
 import io.reactivex.rxjava3.exceptions.UndeliverableException;
@@ -34,11 +37,14 @@ final class LdapResponseMessageWriter implements Subscriber<LdapResponseMessage>
 
     private final Connection<?> connection;
     private final Completable.Subscriber downstream;
+    private final Runnable bindResponseHandoff;
     private Subscription upstream;
 
-    LdapResponseMessageWriter(final Connection<?> connection, final Completable.Subscriber downstream) {
+    LdapResponseMessageWriter(final Connection<?> connection, final Completable.Subscriber downstream,
+            final Runnable bindResponseHandoff) {
         this.connection = connection;
         this.downstream = downstream;
+        this.bindResponseHandoff = bindResponseHandoff;
     }
 
     @Override
@@ -55,6 +61,10 @@ final class LdapResponseMessageWriter implements Subscriber<LdapResponseMessage>
 
     @Override
     public void onNext(final LdapResponseMessage message) {
+        if (bindResponseHandoff != null && message.getMessageType() == OP_TYPE_BIND_RESPONSE) {
+            // The client can receive the result before write() returns.
+            bindResponseHandoff.run();
+        }
         connection.write(message, this);
     }
 
@@ -83,7 +93,15 @@ final class LdapResponseMessageWriter implements Subscriber<LdapResponseMessage>
         upstream.cancel();
         try {
             downstream.onError(error);
-        } catch (UndeliverableException e) {}
+        } catch (UndeliverableException e) {
+            // The downstream may already have terminated.
+        } finally {
+            // A closed-channel error can come from the response publisher while writes are still queued.
+            // A graceful close would wait for those writes.
+            if (error instanceof ClosedChannelException) {
+                connection.terminateSilently();
+            }
+        }
     }
 
     @Override

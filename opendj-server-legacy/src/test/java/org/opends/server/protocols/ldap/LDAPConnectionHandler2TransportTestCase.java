@@ -15,7 +15,6 @@
  */
 package org.opends.server.protocols.ldap;
 
-import static java.util.Arrays.stream;
 import static java.util.Collections.singletonList;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.forgerock.opendj.ldap.LDAPConnectionFactory.SSL_CONTEXT;
@@ -25,6 +24,9 @@ import static org.forgerock.opendj.ldap.controls.PersistentSearchChangeType.MODI
 import static org.forgerock.opendj.ldap.requests.Requests.*;
 import static org.mockito.Mockito.*;
 import static org.opends.messages.CoreMessages.INFO_CONNHANDLER_CLOSED_BY_SHUTDOWN;
+import static org.opends.server.protocols.ldap.LDAPConstants.OP_TYPE_SEARCH_RESULT_ENTRY;
+import static org.opends.server.util.ServerConstants.OID_START_TLS_REQUEST;
+import static org.opends.server.util.ServerConstants.OID_WHO_AM_I_REQUEST;
 import static org.testng.Assert.*;
 
 import java.io.IOException;
@@ -42,24 +44,34 @@ import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
+import io.reactivex.rxjava3.subjects.CompletableSubject;
 import org.forgerock.i18n.LocalizableMessage;
+import org.forgerock.opendj.ldap.ByteString;
 import org.forgerock.opendj.ldap.Connection;
 import org.forgerock.opendj.ldap.DN;
+import org.forgerock.opendj.ldap.DereferenceAliasesPolicy;
 import org.forgerock.opendj.ldap.LDAPConnectionFactory;
+import org.forgerock.opendj.ldap.LdapException;
 import org.forgerock.opendj.ldap.LdapPromise;
 import org.forgerock.opendj.ldap.ResultCode;
 import org.forgerock.opendj.ldap.SSLContextBuilder;
 import org.forgerock.opendj.ldap.SearchResultHandler;
+import org.forgerock.opendj.ldap.SearchScope;
 import org.forgerock.opendj.ldap.controls.PersistentSearchRequestControl;
 import org.forgerock.opendj.ldap.responses.Result;
 import org.forgerock.opendj.ldap.responses.SearchResultEntry;
@@ -71,11 +83,18 @@ import org.forgerock.opendj.server.config.server.LDAPConnectionHandlerCfg;
 import org.forgerock.opendj.server.config.server.TraditionalWorkQueueCfg;
 import org.forgerock.util.Options;
 import org.glassfish.grizzly.Buffer;
+import org.glassfish.grizzly.CompletionHandler;
 import org.glassfish.grizzly.ConnectionProbe;
+import org.glassfish.grizzly.filterchain.BaseFilter;
+import org.glassfish.grizzly.filterchain.FilterChain;
+import org.glassfish.grizzly.filterchain.FilterChainBuilder;
+import org.glassfish.grizzly.filterchain.FilterChainContext;
+import org.glassfish.grizzly.filterchain.NextAction;
 import org.glassfish.grizzly.memory.Buffers;
 import org.glassfish.grizzly.nio.transport.TCPNIOConnection;
 import org.glassfish.grizzly.nio.transport.TCPNIOServerConnection;
 import org.glassfish.grizzly.nio.transport.TCPNIOTransport;
+import org.glassfish.grizzly.utils.CompletionHandlerAdapter;
 import org.opends.admin.ads.util.BlindTrustManager;
 import org.opends.server.DirectoryServerTestCase;
 import org.opends.server.TestCaseUtils;
@@ -87,6 +106,8 @@ import org.opends.server.extensions.InitializationUtils;
 import org.opends.server.extensions.TraditionalWorkQueue;
 import org.opends.server.protocols.internal.InternalClientConnection;
 import org.opends.server.tools.LDAPReader;
+import org.opends.server.tools.LDAPWriter;
+import org.opends.server.types.DirectoryException;
 import org.opends.server.types.Entry;
 import org.opends.server.types.Operation;
 import org.opends.server.util.TestTimer;
@@ -122,11 +143,176 @@ public class LDAPConnectionHandler2TransportTestCase extends DirectoryServerTest
    * close, which the notice queued behind unread data takes about 1.3 s to reach.
    */
   private static final long CLOSED_DRAIN_ENDS_MS = 1000;
+  /** The response publisher buffers 32 entries and Grizzly requests two writes ahead. */
+  private static final int ENTRIES_PER_CONCURRENT_SEARCH = 35;
 
   @BeforeClass
   public void setUp() throws Exception
   {
     TestCaseUtils.startServer();
+  }
+
+  @Test
+  public void concurrentSearchesCompleteAfterWriteBackpressureClears() throws Exception
+  {
+    // A memory backend serializes its searches, so give the two operations separate backends.
+    final String firstBackend = "transport-search-a";
+    final String secondBackend = "transport-search-b";
+    final SearchRequestProtocolOp firstSearch = populateSearchBackend(firstBackend);
+    final SearchRequestProtocolOp secondSearch = populateSearchBackend(secondBackend);
+
+    final int port = TestCaseUtils.findFreePort();
+    final LDAPConnectionHandler2 handler = start(configuration(port, true, true, true, 2));
+    final CompletableSubject allowWriteCompletions = CompletableSubject.create();
+
+    try (Socket client = new Socket("127.0.0.1", port))
+    {
+      client.setSoTimeout((int) TIMEOUT_MS);
+      final LDAPReader reader = new LDAPReader(client);
+      final LDAPWriter writer = new LDAPWriter(client);
+      writer.writeMessage(new LDAPMessage(1, new BindRequestProtocolOp(
+          ByteString.valueOfUtf8("cn=Directory Manager"), 3, ByteString.valueOfUtf8("password"))));
+      assertEquals(reader.readMessage().getBindResponseProtocolOp().getResultCode(), ResultCode.SUCCESS.intValue());
+
+      deferWriteCompletions(acceptedConnection(handler), allowWriteCompletions);
+      final ClientConnection connection = handler.getClientConnections().iterator().next();
+      final Semaphore writeSlots = (Semaphore) field(connection, "blockedResponseWriter");
+      final CountDownLatch bufferFull = new CountDownLatch(2);
+      setField(connection, "blockedResponseWriter", new Semaphore(writeSlots.availablePermits())
+      {
+        @Override
+        public boolean tryAcquire()
+        {
+          final boolean acquired = super.tryAcquire();
+          bufferFull.countDown();
+          return acquired;
+        }
+      });
+
+      writer.writeMessage(new LDAPMessage(2, firstSearch));
+      writer.writeMessage(new LDAPMessage(3, secondSearch));
+      assertTrue(bufferFull.await(TIMEOUT_MS, TimeUnit.MILLISECONDS), "both response buffers should fill");
+      allowWriteCompletions.onComplete();
+
+      final int[] receivedEntries = new int[2];
+      final Set<Integer> completed = new HashSet<>();
+      for (int i = 0; i < 2 * (ENTRIES_PER_CONCURRENT_SEARCH + 1); i++)
+      {
+        final LDAPMessage response = reader.readMessage();
+        assertNotNull(response, "connection closed before both Search results arrived");
+        final int messageId = response.getMessageID();
+        assertTrue(messageId >= 2 && messageId <= 3, "unexpected Search message ID: " + messageId);
+        if (response.getProtocolOpType() == OP_TYPE_SEARCH_RESULT_ENTRY)
+        {
+          receivedEntries[messageId - 2]++;
+        }
+        else
+        {
+          assertEquals(response.getSearchResultDoneProtocolOp().getResultCode(), ResultCode.SUCCESS.intValue());
+          assertEquals(receivedEntries[messageId - 2], ENTRIES_PER_CONCURRENT_SEARCH);
+          assertTrue(completed.add(messageId), "duplicate SearchResultDone: " + messageId);
+        }
+      }
+      assertEquals(completed.size(), 2);
+
+      writer.writeMessage(new LDAPMessage(4, new ExtendedRequestProtocolOp(OID_WHO_AM_I_REQUEST)));
+      assertEquals(reader.readMessage().getExtendedResponseProtocolOp().getResultCode(), ResultCode.SUCCESS.intValue());
+    }
+    finally
+    {
+      allowWriteCompletions.onComplete();
+      stop(handler);
+      TestCaseUtils.clearMemoryBackend(firstBackend);
+      TestCaseUtils.clearMemoryBackend(secondBackend);
+    }
+  }
+
+  private static SearchRequestProtocolOp populateSearchBackend(String backendId) throws Exception
+  {
+    final String base = "o=" + backendId;
+    TestCaseUtils.initializeMemoryBackend(backendId, base, true);
+    final List<Entry> entries = new ArrayList<>();
+    for (int i = 0; i < ENTRIES_PER_CONCURRENT_SEARCH; i++)
+    {
+      entries.add(TestCaseUtils.makeEntry("dn: cn=result-" + i + "," + base,
+          "objectClass: top", "objectClass: organizationalRole", "cn: result-" + i));
+    }
+    TestCaseUtils.addEntries(entries);
+    return new SearchRequestProtocolOp(ByteString.valueOfUtf8(base), SearchScope.SINGLE_LEVEL,
+        DereferenceAliasesPolicy.NEVER, 0, 0, false, LDAPFilter.decode("(objectClass=*)"), Collections.emptySet());
+  }
+
+  /** Controls publisher demand independently of the operating system's socket buffers. */
+  private static void deferWriteCompletions(TCPNIOConnection connection, CompletableSubject allowWriteCompletions)
+  {
+    final FilterChain chain = (FilterChain) connection.getProcessor();
+    connection.setProcessor(FilterChainBuilder.stateless().addAll(chain).add(chain.size() - 1, new BaseFilter()
+    {
+      @Override
+      @SuppressWarnings("unchecked")
+      public NextAction handleWrite(FilterChainContext context)
+      {
+        final CompletionHandler<Object> completion = context.getTransportContext().getCompletionHandler();
+        if (completion != null && !allowWriteCompletions.hasComplete())
+        {
+          context.getTransportContext().setCompletionHandler(new CompletionHandlerAdapter<Object, Object>(null, completion)
+          {
+            @Override
+            public void completed(Object ignored)
+            {
+              // Grizzly can recycle the write result as soon as this callback returns.
+              allowWriteCompletions.subscribe(() -> super.completed(null));
+            }
+          });
+        }
+        return context.getInvokeAction();
+      }
+    }).build());
+  }
+
+  @Test
+  public void rejectedBindAndStartTlsAllowAnotherRequest() throws Exception
+  {
+    final int port = TestCaseUtils.findFreePort();
+    final AtomicBoolean reject = new AtomicBoolean();
+    final LDAPConnectionHandler2 handler = start(new LDAPConnectionHandler2(operation -> {
+      if (reject.getAndSet(false))
+      {
+        throw new DirectoryException(ResultCode.BUSY, ResultCode.BUSY.getName());
+      }
+      DirectoryServer.enqueueRequest(operation);
+    }, "Queue Rejection Test Handler"), configuration(port, true, true, true, 2));
+
+    try (Socket client = new Socket("127.0.0.1", port))
+    {
+      client.setSoTimeout((int) TIMEOUT_MS);
+      final LDAPReader reader = new LDAPReader(client);
+      final LDAPWriter writer = new LDAPWriter(client);
+      final BindRequestProtocolOp authenticatedBind =
+          new BindRequestProtocolOp(ByteString.valueOfUtf8("cn=Directory Manager"), 3, ByteString.valueOfUtf8("password"));
+      final BindRequestProtocolOp anonymousBind = new BindRequestProtocolOp(ByteString.empty(), 3, ByteString.empty());
+
+      writer.writeMessage(new LDAPMessage(1, authenticatedBind));
+      assertEquals(reader.readMessage().getBindResponseProtocolOp().getResultCode(), ResultCode.SUCCESS.intValue());
+
+      reject.set(true);
+      writer.writeMessage(new LDAPMessage(2, anonymousBind));
+      assertEquals(reader.readMessage().getBindResponseProtocolOp().getResultCode(), ResultCode.BUSY.intValue());
+      writer.writeMessage(new LDAPMessage(3, new ExtendedRequestProtocolOp(OID_WHO_AM_I_REQUEST)));
+      final ExtendedResponseProtocolOp whoAmI = reader.readMessage().getExtendedResponseProtocolOp();
+      assertEquals(whoAmI.getResultCode(), ResultCode.SUCCESS.intValue());
+      assertEquals(whoAmI.getValue(), ByteString.valueOfUtf8("dn:"));
+
+      reject.set(true);
+      writer.writeMessage(new LDAPMessage(4, new ExtendedRequestProtocolOp(OID_START_TLS_REQUEST)));
+      assertEquals(reader.readMessage().getExtendedResponseProtocolOp().getResultCode(), ResultCode.BUSY.intValue());
+      writer.writeMessage(new LDAPMessage(5, anonymousBind));
+      assertEquals(reader.readMessage().getBindResponseProtocolOp().getResultCode(), ResultCode.SUCCESS.intValue());
+    }
+    finally
+    {
+      stop(handler);
+    }
   }
 
   @DataProvider
@@ -297,7 +483,7 @@ public class LDAPConnectionHandler2TransportTestCase extends DirectoryServerTest
   }
 
   @Test(dataProvider = "liveRemovalOperations")
-  public void liveDisableOrDeleteCompletesWhileTheListenerWaitsForQueueSpace(boolean delete) throws Exception
+  public void liveDisableOrDeleteCompletesAfterListenerRejectsRequestForFullQueue(boolean delete) throws Exception
   {
     final int port = TestCaseUtils.findFreePort();
     final Entry entry = configurationEntry(port, true, true, true, 1);
@@ -307,12 +493,18 @@ public class LDAPConnectionHandler2TransportTestCase extends DirectoryServerTest
         (TraditionalWorkQueueCfg) DirectoryServer.getInstance().getServerContext().getRootConfig().getWorkQueue();
     final CountDownLatch running = new CountDownLatch(1);
     final CountDownLatch releaseWorker = new CountDownLatch(1);
+    final CountDownLatch fillerDequeued = new CountDownLatch(1);
     final Operation active = mock(Operation.class);
+    final Operation filler = mock(Operation.class);
     doAnswer(invocation -> {
       running.countDown();
       releaseWorker.await();
       return null;
     }).when(active).run();
+    doAnswer(invocation -> {
+      fillerDequeued.countDown();
+      return null;
+    }).when(filler).run();
 
     final Options tls = Options.defaultOptions()
         .set(SSL_CONTEXT, new SSLContextBuilder().setTrustManager(new BlindTrustManager()).getSSLContext());
@@ -328,7 +520,6 @@ public class LDAPConnectionHandler2TransportTestCase extends DirectoryServerTest
           .filter(candidate -> dn.equals(candidate.getComponentEntryDN()))
           .map(LDAPConnectionHandler2.class::cast)
           .findFirst().orElseThrow();
-      final Thread selector = acceptedConnection(handler).getSelectorRunner().getRunnerThread();
       final TestTimer timer = new TestTimer.Builder().maxSleep(TIMEOUT_MS, MILLISECONDS)
           .sleepTimes(10, MILLISECONDS).toTimer();
       try
@@ -340,21 +531,21 @@ public class LDAPConnectionHandler2TransportTestCase extends DirectoryServerTest
         final LdapPromise<Result> change = delete ? admin.deleteAsync(newDeleteRequest(dn))
             : admin.modifyAsync(newModifyRequest(dn).addModification(REPLACE, "ds-cfg-enabled", "false"));
         timer.repeatUntilSuccess(() -> assertEquals(queue.size(), 1, "the configuration operation was not queued"));
-        queue.submitOperation(mock(Operation.class));
+        queue.submitOperation(filler);
         // The second operation keeps the queue full even after the worker takes the configuration operation.
         setWorkQueueCapacity(queue, 1);
         final LdapPromise<?> read = target.readEntryAsync(DN.rootDN(), singletonList("objectClass"));
-        timer.repeatUntilSuccess(() -> assertTrue(selector.getState() == Thread.State.WAITING
-            && stream(selector.getStackTrace()).anyMatch(frame ->
-                frame.getClassName().equals(TraditionalWorkQueue.class.getName())
-                    && frame.getMethodName().equals("submitOperation")), "the selector did not block in the queue"));
+        final LdapException rejected = expectThrows(LdapException.class, () -> read.getOrThrow(TIMEOUT_MS, MILLISECONDS));
+        assertEquals(rejected.getResult().getResultCode(), ResultCode.BUSY);
 
         releaseWorker.countDown();
         assertTrue(change.getOrThrow(TIMEOUT_MS, MILLISECONDS).isSuccess());
+        assertTrue(fillerDequeued.await(TIMEOUT_MS, MILLISECONDS), "the queue did not resume");
         assertSavedConfiguration(dn, delete);
         assertNotNull(admin.readEntryAsync(DN.rootDN(), singletonList("objectClass"))
             .getOrThrow(TIMEOUT_MS, MILLISECONDS), "the administrative connection no longer serves requests");
-        assertNotNull(read.getOrThrow(TIMEOUT_MS, MILLISECONDS), "the established connection did not resume");
+        assertNotNull(target.readEntryAsync(DN.rootDN(), singletonList("objectClass"))
+            .getOrThrow(TIMEOUT_MS, MILLISECONDS), "the established connection did not serve a retry");
 
         handler.join(TIMEOUT_MS);
         assertFalse(handler.isAlive(), "the disabled or deleted handler did not finish closing");
@@ -1025,7 +1216,12 @@ public class LDAPConnectionHandler2TransportTestCase extends DirectoryServerTest
 
   private static LDAPConnectionHandler2 start(LDAPConnectionHandlerCfg config) throws Exception
   {
-    final LDAPConnectionHandler2 handler = new LDAPConnectionHandler2();
+    return start(new LDAPConnectionHandler2(), config);
+  }
+
+  private static LDAPConnectionHandler2 start(LDAPConnectionHandler2 handler, LDAPConnectionHandlerCfg config)
+      throws Exception
+  {
     handler.initializeConnectionHandler(DirectoryServer.getInstance().getServerContext(), config);
     handler.start();
     return handler;

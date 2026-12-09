@@ -35,6 +35,7 @@ import java.security.cert.Certificate;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -43,10 +44,14 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.function.IntSupplier;
 
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLPeerUnverifiedException;
@@ -69,11 +74,13 @@ import org.forgerock.opendj.ldap.responses.Response;
 import org.forgerock.opendj.ldap.responses.Responses;
 import org.forgerock.opendj.ldap.responses.Result;
 import org.forgerock.opendj.ldap.spi.LdapMessages.LdapRequestEnvelope;
+import org.forgerock.util.Reject;
 import org.opends.server.api.ClientConnection;
 import org.opends.server.api.ConnectionHandler;
 import org.opends.server.api.DirectoryThread;
 import org.opends.server.core.AbandonOperationBasis;
 import org.opends.server.core.AddOperationBasis;
+import org.opends.server.core.BindOperation;
 import org.opends.server.core.BindOperationBasis;
 import org.opends.server.core.CompareOperationBasis;
 import org.opends.server.core.DeleteOperationBasis;
@@ -88,7 +95,6 @@ import org.opends.server.core.SearchOperation;
 import org.opends.server.core.SearchOperationBasis;
 import org.opends.server.core.UnbindOperationBasis;
 import org.opends.server.extensions.TLSCapableConnection;
-import org.opends.server.protocols.ldap.AbandonRequestProtocolOp;
 import org.opends.server.protocols.ldap.AddRequestProtocolOp;
 import org.opends.server.protocols.ldap.BindRequestProtocolOp;
 import org.opends.server.protocols.ldap.CompareRequestProtocolOp;
@@ -121,6 +127,7 @@ import com.forgerock.reactive.ReactiveHandler;
 import com.forgerock.reactive.Stream;
 
 import io.reactivex.rxjava3.core.Completable;
+import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.exceptions.Exceptions;
 import io.reactivex.rxjava3.subjects.CompletableSubject;
 
@@ -131,8 +138,16 @@ import io.reactivex.rxjava3.subjects.CompletableSubject;
 public final class LDAPClientConnection2 extends ClientConnection implements TLSCapableConnection,
         ReactiveHandler<QueueingStrategy, LdapRequestEnvelope, Stream<Response>> {
     private static final String REACTIVE_OUT = "reactive.out";
-    private static final CancelRequest CANCEL_OPERATIONS_FOR_BIND =
-            new CancelRequest(true, INFO_CANCELED_BY_BIND_REQUEST.get());
+    private static final String REACTIVE_SEARCH_OUT = "reactive.search.out";
+    private static final String REACTIVE_BIND_RESPONSE = "reactive.bind.response";
+
+    /** Finish a bounded number of Abandon and rejected Bind requests off the I/O thread. */
+    private static final ThreadPoolExecutor QUEUE_OVERFLOW_EXECUTOR = new ThreadPoolExecutor(
+            0, 1, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(32), task -> {
+                final Thread worker = new DirectoryThread(task, "LDAP queue overflow");
+                worker.setDaemon(true);
+                return worker;
+            });
 
     /** Submit deferred Binds without making the Search writer wait for work-queue capacity. */
     private static final ThreadPoolExecutor DEFERRED_BIND_SUBMISSIONS = new ThreadPoolExecutor(
@@ -141,6 +156,20 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
                 worker.setDaemon(true);
                 return worker;
             });
+
+    /** Share capacity for deferred Bind callbacks across the LDAP listeners. */
+    private static final int MAX_DEFERRED_BIND_CALLBACKS = 32;
+    private static final BindCallbackExecutor DEFERRED_BIND_CALLBACKS = new BindCallbackExecutor(
+            MAX_DEFERRED_BIND_CALLBACKS, new ThreadPoolExecutor(
+                    0, 1, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(MAX_DEFERRED_BIND_CALLBACKS), task -> {
+                        final Thread worker = new DirectoryThread(task, "LDAP Bind post-response");
+                        worker.setDaemon(true);
+                        return worker;
+                    }));
+
+    /** Reserve at least half of the shared work queue's workers for operations that can make progress. */
+    private static final WriteWaitBudget WRITE_WAIT_BUDGET =
+            new WriteWaitBudget(() -> DirectoryServer.getWorkQueue().getNumWorkerThreads() / 2);
 
     /** The tracer object for the debug logger. */
     private static final LocalizedLogger logger = LocalizedLogger.getLoggerForThisClass();
@@ -153,6 +182,10 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
     private volatile Future<?> firstRequestTimer;
     /** The next operation ID that should be used for this connection. */
     private final AtomicLong nextOperationID;
+    private final AtomicLong searchCancellationGeneration = new AtomicLong();
+
+    /** The Bind publisher owns request admission until it hands off its result or terminates. */
+    private final AtomicReference<BlockingBackpressureSubscription> pendingBindResponse = new AtomicReference<>();
 
     /**
      * Indicates whether the Directory Server believes this connection to be valid and available for communication.
@@ -173,8 +206,12 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
     /** The set of all operations currently in progress on this connection. */
     private final ConcurrentHashMap<Integer, Operation> operationsInProgress;
 
-    /** Search responses can still be in flight after the operation leaves the work queue. */
-    private final Set<BlockingBackpressureSubscription> searchResponses = ConcurrentHashMap.newKeySet();
+    /** Tracks every ongoing Search response handoff, even after its message ID has been reused. */
+    private final Set<BlockingBackpressureSubscription> activeSearchResponses = ConcurrentHashMap.newKeySet();
+
+    /** Search response publishers can remain active after their operation has finished. */
+    private final ConcurrentHashMap<Integer, BlockingBackpressureSubscription> searchResponsePublishers =
+            new ConcurrentHashMap<>();
 
     /**
      * The number of operations performed on this connection. Used to compare with the resource limits of the network
@@ -197,6 +234,9 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
 
     /** The connection ID assigned to this connection. */
     private final long connectionID;
+
+    /** Allow two concurrent response producers on one connection to wait for buffer space. */
+    private final Semaphore blockedResponseWriter = new Semaphore(2);
 
     /** The lock used to provide threadsafe access to the set of operations in progress. */
     private final Object opsInProgressLock;
@@ -404,11 +444,27 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
      */
     @Override
     public void sendResponse(Operation operation) {
-        // Since this is the final response for this operation, we can go
-        // ahead and remove it from the "operations in progress" list. It
-        // can't be canceled after this point, and this will avoid potential
-        // race conditions in which the client immediately sends another
-        // request with the same message ID as was used for this operation.
+        sendResponse(operation, null);
+    }
+
+    @Override
+    public boolean prepareBindResponse(BindOperation operation) {
+        // Retire older Search results while Bind still prevents new requests on the connection.
+        final List<Completable> handoffs = retireSearchCancellationResponses();
+        final BindCallbackExecutor.Reservation reservation = handoffs.isEmpty()
+                ? null : DEFERRED_BIND_CALLBACKS.tryReserve();
+        operation.setAttachment(REACTIVE_BIND_RESPONSE, new PreparedBindResponse(handoffs, reservation));
+        return handoffs.isEmpty() || reservation != null;
+    }
+
+    @Override
+    public void sendBindResponse(BindOperation operation, Runnable afterResponse) {
+        sendResponse(operation, afterResponse);
+    }
+
+    private void sendResponse(Operation operation, Runnable afterResponse) {
+        // Remove the operation before sending its final response so the client can reuse the message ID
+        // once it receives the response. A Search response publisher remains registered until it terminates.
 
         if (keepStats) {
             long time;
@@ -427,10 +483,106 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
         // A persistent search is the other way around: its search operation is no longer in
         // progress once the search phase is over, and yet it still owes the client a response if
         // the server terminates it.
-        if (removeOperationInProgress(operation)
+        if (completeCancelledPersistentSearch(operation)) {
+            return;
+        }
+        if (operation.getOperationType() == OperationType.BIND) {
+            submitBindResponse(operation, afterResponse);
+        } else if (removeOperationInProgress(operation)
                 || hasPersistentSearch(operation.getMessageID())) {
             getAttachedResponses(operation).complete(operationToResponse(operation));
         }
+    }
+
+    private void submitBindResponse(Operation operation, Runnable afterResponse) {
+        final PreparedBindResponse prepared = operation.removeAttachment(REACTIVE_BIND_RESPONSE);
+        boolean submitted = false;
+        try {
+            if (removeOperationInProgress(operation)) {
+                final PreparedBindResponse bindResponse = prepared != null
+                        ? prepared : new PreparedBindResponse(retireSearchCancellationResponses(), null);
+                bindResponse.submit(getAttachedResponses(operation), operationToResponse(operation), afterResponse);
+                submitted = true;
+            }
+        } finally {
+            if (!submitted && prepared != null) {
+                prepared.release();
+            }
+        }
+    }
+
+    private List<Completable> retireSearchCancellationResponses() {
+        searchCancellationGeneration.incrementAndGet();
+        final List<Completable> handoffs = new ArrayList<>();
+        // Search publishers can outlive both the operation and the persistent registration.
+        for (BlockingBackpressureSubscription search : searchResponsePublishers.values()) {
+            final Completable handoff = search.suppressCancellationResponse();
+            if (handoff != null) {
+                handoffs.add(handoff);
+            }
+        }
+        return handoffs;
+    }
+
+    private static final class PreparedBindResponse {
+        private final List<Completable> handoffs;
+        private final BindCallbackExecutor.Reservation reservation;
+
+        PreparedBindResponse(List<Completable> handoffs, BindCallbackExecutor.Reservation reservation) {
+            this.handoffs = handoffs;
+            this.reservation = reservation;
+        }
+
+        void submit(BlockingBackpressureSubscription out, Response response, Runnable afterResponse) {
+            if (handoffs.isEmpty()) {
+                out.complete(response);
+                if (afterResponse != null) {
+                    afterResponse.run();
+                }
+                return;
+            }
+            // A result already being handed to Grizzly must be queued before BindResponse.
+            final Completable handoffsComplete = Completable.merge(handoffs);
+            if (afterResponse == null) {
+                release();
+                handoffsComplete.subscribe(() -> out.complete(response), out::onError);
+            } else {
+                // The Search handoff can finish on an I/O thread.
+                handoffsComplete.subscribe(
+                        () -> reservation.executeAfter(() -> out.complete(response), afterResponse),
+                        error -> {
+                            release();
+                            out.onError(error);
+                        });
+            }
+        }
+
+        void release() {
+            if (reservation != null) {
+                reservation.close();
+            }
+        }
+    }
+
+    private boolean completeCancelledPersistentSearch(Operation operation) {
+        if (operation.getResultCode() != ResultCode.CANCELLED) {
+            return false;
+        }
+        final BlockingBackpressureSubscription responses = operation.getAttachment(REACTIVE_SEARCH_OUT);
+        final CancelResult initialCancellation = operation.getCancelResult();
+        if (responses == null || initialCancellation == null
+                || initialCancellation.getResultCode() != ResultCode.TOO_LATE) {
+            return false;
+        }
+
+        final int messageID = operation.getMessageID();
+        removeOperationInProgress(operation);
+        final Response result = searchResponsePublishers.get(messageID) == responses
+                ? operationToResponse(operation) : null;
+        // The Abandon worker must be able to publish the result even if the Search response buffer is full.
+        responses.discardAndComplete(result);
+        getAttachedResponses(operation).onComplete();
+        return true;
     }
 
     /**
@@ -559,7 +711,7 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
     }
 
     private BlockingBackpressureSubscription getAttachedResponses(final Operation operation) {
-        return (BlockingBackpressureSubscription) operation.getAttachment(REACTIVE_OUT);
+        return operation.getAttachment(REACTIVE_OUT);
     }
 
     private Response toResponse(final SearchResultEntry searchEntry) {
@@ -605,7 +757,7 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
     @Override
     protected boolean sendIntermediateResponseMessage(IntermediateResponse intermediateResponse) {
         final Operation operation = intermediateResponse.getOperation();
-        final BlockingBackpressureSubscription out = getAttachedResponses(operation);
+        final BlockingBackpressureSubscription emitter = getAttachedResponses(operation);
 
         final Response response = Responses.newGenericIntermediateResponse(intermediateResponse.getOID(),
                 intermediateResponse.getValue());
@@ -613,7 +765,7 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
             response.addControl(Converters.from(control));
         }
 
-        out.onNext(response);
+        emitter.onNext(response);
 
         // The only reason we shouldn't continue processing is if the
         // connection is closed.
@@ -781,6 +933,15 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
                     LocalizableMessage message = WARN_LDAP_CLIENT_DUPLICATE_MESSAGE_ID.get(messageID);
                     throw new DirectoryException(ResultCode.PROTOCOL_ERROR, message);
                 }
+
+                final BlockingBackpressureSubscription responses = operation.getAttachment(REACTIVE_SEARCH_OUT);
+                if (responses != null) {
+                    searchResponsePublishers.put(messageID, responses);
+                    // The subscriber can cancel before the Search has been registered.
+                    if (responses.cancelled) {
+                        searchResponsePublishers.remove(messageID, responses);
+                    }
+                }
             }
 
             // Try to add the operation to the work queue,
@@ -812,26 +973,38 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
      */
     @Override
     public boolean removeOperationInProgress(int messageID) {
-        return operationRemoved(operationsInProgress.remove(messageID));
-    }
-
-    @Override
-    public boolean removeOperationInProgress(Operation operation) {
-        return operationsInProgress.remove(operation.getMessageID(), operation) && operationRemoved(operation);
-    }
-
-    private boolean operationRemoved(Operation operation) {
+        Operation operation = operationsInProgress.remove(messageID);
         if (operation == null) {
             return false;
         }
 
-        if (operation.getOperationType() == OperationType.ABANDON && keepStats
-                && operation.getResultCode() == ResultCode.CANCELLED) {
-            statTracker.updateAbandonedOperation();
+        operationRemoved(operation);
+        return true;
+    }
+
+    @Override
+    public boolean removeOperationInProgress(Operation operation) {
+        if (!operationsInProgress.remove(operation.getMessageID(), operation)) {
+            return false;
         }
 
-        lastCompletionTime.set(TimeThread.getTime());
+        operationRemoved(operation);
         return true;
+    }
+
+    private void operationRemoved(Operation operation) {
+        lastCompletionTime.set(TimeThread.getTime());
+        if (operation.getOperationType() == OperationType.ABANDON) {
+            if (keepStats && operation.getResultCode() == ResultCode.CANCELLED) {
+                statTracker.updateAbandonedOperation();
+            }
+            getAttachedResponses(operation).onComplete();
+        } else {
+            final BlockingBackpressureSubscription responses = operation.getAttachment(REACTIVE_SEARCH_OUT);
+            if (responses != null && responses.discardResponses) {
+                cancelPersistentSearch(operation.getMessageID(), responses);
+            }
+        }
     }
 
     /**
@@ -846,21 +1019,89 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
      */
     @Override
     public CancelResult cancelOperation(int messageID, CancelRequest cancelRequest) {
-        Operation op = operationsInProgress.get(messageID);
-        if (op != null) {
-            return op.cancel(cancelRequest);
+        return cancelOperation(messageID, cancelRequest, null, true, searchCancellationGeneration.get());
+    }
+
+    private CancelResult cancelOperation(int messageID, CancelRequest cancelRequest,
+            BlockingBackpressureSubscription expectedSearch, boolean waitForSearch, long generation) {
+        final Operation operation = getOperationInProgress(messageID);
+        if (operation != null) {
+            final BlockingBackpressureSubscription responses = operation.getAttachment(REACTIVE_SEARCH_OUT);
+            if (expectedSearch != null && responses != expectedSearch) {
+                return new CancelResult(ResultCode.NO_SUCH_OPERATION, null);
+            }
+
+            if (responses != null && (expectedSearch != null || !cancelRequest.notifyOriginalRequestor())) {
+                operation.abort(cancelRequest);
+                if (operation.getCancelRequest() == cancelRequest && !cancelRequest.notifyOriginalRequestor()) {
+                    responses.discardAndComplete();
+                    cancelPersistentSearch(messageID, responses);
+                }
+            }
+            if (expectedSearch != null) {
+                CancelResult result = operation.getCancelResult();
+                // The overflow worker cannot wait for a Search on the normal work queue.
+                // A Search that returned TOO_LATE may still have responses or a live persistent registration.
+                if (waitForSearch && (result == null || result.getResultCode() != ResultCode.TOO_LATE)) {
+                    result = operation.cancel(cancelRequest);
+                }
+                if (result == null) {
+                    return new CancelResult(ResultCode.CANCELLED, null);
+                }
+                if (result.getResultCode() == ResultCode.TOO_LATE) {
+                    final CancelResult pending = cancelPendingSearch(messageID, cancelRequest, expectedSearch, generation);
+                    return pending.getResultCode() == ResultCode.NO_SUCH_OPERATION ? result : pending;
+                }
+                return result;
+            }
+            return operation.cancel(cancelRequest);
         }
 
-        // See if the operation is in the list of persistent searches.
-        for (PersistentSearch ps : getPersistentSearches()) {
-            if (ps.getMessageID() == messageID) {
-                // We only need to find the first persistent search
-                // associated with the provided message ID. The persistent search
-                // will ensure that all other related persistent searches are cancelled.
-                return ps.cancel();
+        return expectedSearch == null ? cancelPersistentSearch(messageID, null)
+                : cancelPendingSearch(messageID, cancelRequest, expectedSearch, generation);
+    }
+
+    private CancelResult cancelPendingSearch(int messageID, CancelRequest request,
+            BlockingBackpressureSubscription expectedSearch, long generation) {
+        if (searchResponsePublishers.get(messageID) != expectedSearch) {
+            return new CancelResult(ResultCode.NO_SUCH_OPERATION, null);
+        }
+
+        final PersistentSearch persistent = findPersistentSearch(messageID, expectedSearch);
+        if (request.notifyOriginalRequestor()) {
+            if (persistent == null) {
+                return new CancelResult(ResultCode.NO_SUCH_OPERATION, null);
+            }
+            if (expectedSearch.prepareCancellationResponse(generation, searchCancellationGeneration)) {
+                return persistent.cancelAndNotifyClient(ResultCode.CANCELLED, request.getCancelReason());
             }
         }
-        return new CancelResult(ResultCode.NO_SUCH_OPERATION, null);
+        expectedSearch.discardAndComplete();
+        return persistent == null ? new CancelResult(ResultCode.CANCELLED, null) : persistent.cancel();
+    }
+
+    private CancelResult cancelPersistentSearch(int messageID, BlockingBackpressureSubscription expectedSearch) {
+        final PersistentSearch persistentSearch = findPersistentSearch(messageID, expectedSearch);
+        if (persistentSearch == null) {
+            return new CancelResult(ResultCode.NO_SUCH_OPERATION, null);
+        }
+        final BlockingBackpressureSubscription responses = persistentSearch.getSearchOperation()
+                .getAttachment(REACTIVE_SEARCH_OUT);
+        if (responses != null) {
+            responses.discardAndComplete();
+        }
+        // Cancelling one registration also cancels the other registrations for the same Search operation.
+        return persistentSearch.cancel();
+    }
+
+    private PersistentSearch findPersistentSearch(int messageID, BlockingBackpressureSubscription expectedSearch) {
+        for (PersistentSearch search : getPersistentSearches()) {
+            if (search.getMessageID() == messageID && (expectedSearch == null
+                    || search.getSearchOperation().getAttachment(REACTIVE_SEARCH_OUT) == expectedSearch)) {
+                return search;
+            }
+        }
+        return null;
     }
 
     /**
@@ -871,10 +1112,14 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
      */
     @Override
     public void cancelAllOperations(CancelRequest cancelRequest) {
+        final List<BlockingBackpressureSubscription> abandonResponses = new ArrayList<>();
         // Make sure that no one can add any new operations.
         synchronized (opsInProgressLock) {
             try {
                 for (Operation o : operationsInProgress.values()) {
+                    if (o.getOperationType() == OperationType.ABANDON) {
+                        abandonResponses.add(getAttachedResponses(o));
+                    }
                     try {
                         o.abort(cancelRequest);
 
@@ -900,6 +1145,7 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
                 logger.traceException(e);
             }
         }
+        abandonResponses.forEach(BlockingBackpressureSubscription::onComplete);
     }
 
     /**
@@ -913,6 +1159,7 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
      */
     @Override
     public void cancelAllOperationsExcept(CancelRequest cancelRequest, int messageID) {
+        final Set<BlockingBackpressureSubscription> responsesToDiscard = new HashSet<>();
         // Make sure that no one can add any new operations.
         synchronized (opsInProgressLock) {
             try {
@@ -936,14 +1183,23 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
                         }
                     }
 
-                    operationsInProgress.remove(msgID);
+                    if (operationsInProgress.remove(msgID, o)) {
+                        responsesToDiscard.add(getAttachedResponses(o));
+                    }
                     lastCompletionTime.set(TimeThread.getTime());
                 }
             } catch (Exception e) {
                 logger.traceException(e);
             }
         }
-        // A persistent search can be publishing to the transport while it is being cancelled.
+        // A Search can still have unsent responses after its operation has left the work queue.
+        searchResponsePublishers.forEach((id, responses) -> {
+            if (id != messageID) {
+                responsesToDiscard.add(responses);
+            }
+        });
+        responsesToDiscard.forEach(BlockingBackpressureSubscription::discardAndComplete);
+        // Cancellation callbacks and transport failures can reenter the connection.
         for (PersistentSearch persistentSearch : getPersistentSearches()) {
             if (persistentSearch.getMessageID() != messageID) {
                 persistentSearch.cancel();
@@ -1023,27 +1279,38 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
             requestReceived = true;
             cancelFirstRequestTimer();
         }
-        final Publisher<Response> responses = subscriber -> {
-            final boolean search = message.getMessageType() == OP_TYPE_SEARCH_REQUEST;
-            final BlockingBackpressureSubscription out =
-                    new BlockingBackpressureSubscription(connectionHandler.getMaxBlockedWriteTimeLimit(), subscriber,
-                            search);
-            if (search) {
-                searchResponses.add(out);
-            }
-            try {
-                subscriber.onSubscribe(out);
-                if (!out.cancelled) {
-                    processLDAPMessage(queueingStrategy, LDAPReader.readMessage(message.getContent()), out);
-                }
-            } catch (Throwable error) {
-                Exceptions.throwIfFatal(error);
-                out.terminate(error);
-            } finally {
-                closeSilently(message.getContent());
-            }
-        };
-        return streamFromPublisher(responses).onNext(response -> {
+        final boolean search = message.getMessageType() == OP_TYPE_SEARCH_REQUEST;
+        final BlockingBackpressureSubscription responses = new BlockingBackpressureSubscription(
+                connectionHandler.getMaxBlockedWriteTimeLimit(), blockedResponseWriter, WRITE_WAIT_BUDGET,
+                search ? activeSearchResponses : null, subscription -> {
+                    try {
+                        if (!subscription.cancelled) {
+                            processLDAPMessage(queueingStrategy, LDAPReader.readMessage(message.getContent()),
+                                    subscription);
+                        }
+                    } catch (Throwable error) {
+                        Exceptions.throwIfFatal(error);
+                        subscription.onError(error);
+                    } finally {
+                        closeSilently(message.getContent());
+                    }
+                });
+        final Publisher<Response> publisher;
+        switch (message.getMessageType()) {
+        case OP_TYPE_BIND_REQUEST:
+            final Runnable releaseBind = () -> pendingBindResponse.compareAndSet(responses, null);
+            message.onBindResponseHandoff(releaseBind);
+            publisher = Flowable.fromPublisher(responses).doFinally(releaseBind::run);
+            break;
+        case OP_TYPE_SEARCH_REQUEST:
+            publisher = Flowable.fromPublisher(responses)
+                    .doFinally(() -> searchResponsePublishers.remove(message.getMessageId(), responses));
+            break;
+        default:
+            publisher = responses;
+            break;
+        }
+        return streamFromPublisher(publisher).onNext(response -> {
             if (keepStats) {
                 statTracker.updateMessageWritten(toLdapResponseType(message, response), message.getMessageId());
             }
@@ -1109,7 +1376,7 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
         // messages) are illegal and will result in the connection being
         // terminated.
         try {
-            if (bindInProgress.get()) {
+            if (pendingBindResponse.get() != null) {
                 throw new DirectoryException(ResultCode.CONSTRAINT_VIOLATION, ERR_ENQUEUE_BIND_IN_PROGRESS.get());
             } else if (startTLSInProgress.get()) {
                 throw new DirectoryException(ResultCode.CONSTRAINT_VIOLATION, ERR_ENQUEUE_STARTTLS_IN_PROGRESS.get());
@@ -1126,13 +1393,17 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
             case OP_TYPE_BIND_REQUEST:
                 boolean isSaslBind =
                     message.getBindRequestProtocolOp().getAuthenticationType() == AuthenticationType.SASL;
-                bindInProgress.set(true);
+                pendingBindResponse.set(out);
+                if (out.cancelled) {
+                    pendingBindResponse.compareAndSet(out, null);
+                    return false;
+                }
                 if (isSaslBind) {
                     saslBindInProgress.set(true);
                 }
                 result = processBindRequest(queueingStrategy, message, opControls, out);
                 if (!result) {
-                    bindInProgress.set(false);
+                    pendingBindResponse.compareAndSet(out, null);
                     if (isSaslBind) {
                         saslBindInProgress.set(false);
                     }
@@ -1196,22 +1467,77 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
             return false;
         }
 
-        // Create the abandon operation and add it into the work queue.
-        AbandonRequestProtocolOp protocolOp = message.getAbandonRequestProtocolOp();
-        AbandonOperationBasis abandonOp = new AbandonOperationBasis(this, nextOperationID.getAndIncrement(),
-                message.getMessageID(), controls, protocolOp.getIDToAbandon());
+        // Capture the target before queueing Abandon, since its message ID may be reused.
+        final int targetMessageID = message.getAbandonRequestProtocolOp().getIDToAbandon();
+        final Operation target = getOperationInProgress(targetMessageID);
+        final BlockingBackpressureSubscription search = target == null ? searchResponsePublishers.get(targetMessageID)
+                : target.getAttachment(REACTIVE_SEARCH_OUT);
+        final long generation = searchCancellationGeneration.get();
+        final AbandonOperationBasis abandonOp = new AbandonOperationBasis(this, nextOperationID.getAndIncrement(),
+                message.getMessageID(), controls, targetMessageID,
+                request -> cancelQueuedAbandon(targetMessageID, request, target, search, generation));
         abandonOp.setAttachment(REACTIVE_OUT, out);
 
         try {
-            addOperationInProgress(queueingStrategy, abandonOp);
+            addOperationInProgress(operation -> enqueueAbandon(queueingStrategy, abandonOp, search, generation),
+                    abandonOp);
         } catch (DirectoryException de) {
             logger.traceException(de);
-
-            // Don't send an error response since abandon operations
-            // don't have a response.
+            if (de.getCause() instanceof RejectedExecutionException) {
+                // Both queues are full. End the connection so the abandoned Search cannot continue.
+                final ClosedChannelException failure = new ClosedChannelException();
+                failure.initCause(de);
+                out.onError(failure);
+            } else {
+                out.onComplete();
+            }
         }
 
         return connectionValid;
+    }
+
+    private CancelResult cancelQueuedAbandon(int messageID, CancelRequest request, Operation target,
+            BlockingBackpressureSubscription search, long generation) {
+        if (search != null) {
+            return cancelOperation(messageID, request, search, true, generation);
+        }
+        return target != null && getOperationInProgress(messageID) == target ? target.cancel(request)
+                : new CancelResult(ResultCode.NO_SUCH_OPERATION, null);
+    }
+
+    private void enqueueAbandon(QueueingStrategy queueingStrategy, AbandonOperationBasis abandon,
+            BlockingBackpressureSubscription search, long generation) throws DirectoryException {
+        try {
+            queueingStrategy.enqueueRequest(abandon);
+        } catch (DirectoryException e) {
+            if (e.getResultCode() != ResultCode.BUSY) {
+                throw e;
+            }
+            if (search == null) {
+                throw e;
+            }
+            try {
+                QUEUE_OVERFLOW_EXECUTOR.execute(() -> runAbandon(abandon, search, generation));
+            } catch (RejectedExecutionException rejected) {
+                throw new DirectoryException(ResultCode.BUSY, ResultCode.BUSY.getName(), rejected);
+            }
+        }
+    }
+
+    private void runAbandon(AbandonOperationBasis abandon, BlockingBackpressureSubscription search, long generation) {
+        final int messageID = abandon.getMessageID();
+        try {
+            if (connectionValid && getOperationInProgress(messageID) == abandon) {
+                abandon.runWithCancellation(request -> cancelOperation(abandon.getIDToAbandon(), request, search,
+                        false, generation));
+            }
+        } finally {
+            if (operationsInProgress.remove(messageID, abandon)) {
+                operationRemoved(abandon);
+            } else {
+                getAttachedResponses(abandon).onComplete();
+            }
+        }
     }
 
     /**
@@ -1314,19 +1640,20 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
             return false;
         }
 
-        // Add the operation into the work queue.
         bindOp.setAttachment(REACTIVE_OUT, out);
         final List<Completable> searchHandoffs = new ArrayList<>();
-        for (BlockingBackpressureSubscription search : searchResponses) {
-            search.discardBufferedResponses();
-            searchHandoffs.add(search.searchTerminated);
+        for (BlockingBackpressureSubscription search : activeSearchResponses) {
+            final Completable handoff = search.discardOrdinaryResponsesForBind();
+            if (handoff != null) {
+                searchHandoffs.add(handoff);
+            }
         }
         if (searchHandoffs.isEmpty()) {
-            enqueueBind(queueingStrategy, bindOp, out, false);
+            enqueueBind(queueingStrategy, bindOp, out);
         } else {
-            // Keep request admission closed until the old Search responses have reached the transport.
+            // Keep admission closed while older Search responses are being handed to Grizzly.
             Completable.merge(searchHandoffs).subscribe(
-                    () -> submitDeferredBind(queueingStrategy, bindOp, out), out::terminate);
+                    () -> submitDeferredBind(queueingStrategy, bindOp, out), out::onError);
         }
         return connectionValid;
     }
@@ -1334,50 +1661,72 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
     private void submitDeferredBind(QueueingStrategy queueingStrategy, BindOperationBasis bind,
             BlockingBackpressureSubscription out) {
         try {
-            DEFERRED_BIND_SUBMISSIONS.execute(() -> enqueueBind(queueingStrategy::enqueueDeferredRequest,
-                    bind, out, true));
+            DEFERRED_BIND_SUBMISSIONS.execute(() -> enqueueBind(queueingStrategy::enqueueDeferredRequest, bind, out));
         } catch (RejectedExecutionException e) {
             // The connection cannot continue with Search responses already abandoned and cleanup unavailable.
             final ClosedChannelException failure = new ClosedChannelException();
             failure.initCause(e);
-            out.terminate(failure);
+            out.onError(failure);
         }
     }
 
-    private void enqueueBind(QueueingStrategy queueingStrategy, BindOperationBasis bind,
-            BlockingBackpressureSubscription out, boolean discardedSearches) {
+    private void enqueueBind(QueueingStrategy queueingStrategy, BindOperationBasis bindOp,
+            BlockingBackpressureSubscription out) {
         if (out.cancelled) {
             return;
         }
         if (!connectionValid) {
-            out.complete(null);
+            out.onComplete();
             return;
         }
         try {
-            addOperationInProgress(queueingStrategy, bind);
+            addOperationInProgress(queueingStrategy, bindOp);
         } catch (DirectoryException de) {
+            logger.traceException(de);
+
+            // The bind did not reach a worker, so clear authentication and SASL negotiation here.
             setUnauthenticated();
             setSASLAuthStateInfo(null);
-            if (discardedSearches && de.getResultCode() != ResultCode.PROTOCOL_ERROR) {
-                // The Bind did not reach a worker to cancel the operations whose responses were discarded.
-                cancelAllOperationsExcept(CANCEL_OPERATIONS_FOR_BIND, bind.getMessageID());
+            finishSaslBind();
+
+            final Result result = Responses.newBindResult(de.getResultCode());
+            setDetails(result, de, bindOp.getResponseControls());
+            // If it was a protocol error, then terminate the connection.
+            if (de.getResultCode() == ResultCode.PROTOCOL_ERROR) {
+                out.complete(result);
+                LocalizableMessage msg = ERR_LDAP_DISCONNECT_DUE_TO_BIND_PROTOCOL_ERROR.get(bindOp.getMessageID(),
+                        de.getMessageObject());
+                disconnect(DisconnectReason.PROTOCOL_ERROR, true, msg);
+            } else {
+                completeRejectedBind(bindOp, out, result);
             }
-            rejectBind(bind, out, de);
         }
     }
 
-    private void rejectBind(BindOperationBasis bind, BlockingBackpressureSubscription out, DirectoryException error) {
-        logger.traceException(error);
-        final Result result = Responses.newBindResult(error.getResultCode());
-        setDetails(result, error, bind.getResponseControls());
-        finishSaslBind();
-        finishBind();
-        out.complete(result);
+    private void completeRejectedBind(BindOperationBasis bind, BlockingBackpressureSubscription out, Result result) {
+        if (operationsInProgress.isEmpty() && searchResponsePublishers.isEmpty() && getPersistentSearches().isEmpty()) {
+            out.complete(result);
+            return;
+        }
 
-        if (error.getResultCode() == ResultCode.PROTOCOL_ERROR) {
-            LocalizableMessage msg = ERR_LDAP_DISCONNECT_DUE_TO_BIND_PROTOCOL_ERROR.get(bind.getMessageID(),
-                    error.getMessageObject());
-            disconnect(DisconnectReason.PROTOCOL_ERROR, true, msg);
+        try {
+            QUEUE_OVERFLOW_EXECUTOR.execute(() -> {
+                if (!connectionValid || out.cancelled) {
+                    return;
+                }
+                try {
+                    final List<Completable> handoffs = retireSearchCancellationResponses();
+                    bind.cancelOutstandingOperations();
+                    new PreparedBindResponse(handoffs, null).submit(out, result, null);
+                } catch (RuntimeException e) {
+                    out.onError(e);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            // Without cleanup capacity the connection cannot continue beyond the Bind.
+            final ClosedChannelException failure = new ClosedChannelException();
+            failure.initCause(e);
+            out.onError(failure);
         }
     }
 
@@ -1493,6 +1842,9 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
             addOperationInProgress(queueingStrategy, extendedOp);
         } catch (DirectoryException de) {
             logger.traceException(de);
+            if (OID_START_TLS_REQUEST.equals(protocolOp.getOID())) {
+                finishStartTLS();
+            }
             final Result result = Responses.newGenericExtendedResult(de.getResultCode());
             setDetails(result, de, extendedOp.getResponseControls());
             out.complete(result);
@@ -1577,6 +1929,7 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
                 message.getMessageID(), controls, protocolOp.getBaseDN(), protocolOp.getScope(),
                 protocolOp.getDereferencePolicy(), protocolOp.getSizeLimit(), protocolOp.getTimeLimit(),
                 protocolOp.getTypesOnly(), protocolOp.getFilter(), protocolOp.getAttributes());
+        searchOp.setAttachment(REACTIVE_SEARCH_OUT, out);
 
         addOperationToWorkQueue(queueingStrategy, out, searchOp);
         return connectionValid;
@@ -1777,29 +2130,87 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
         return clientContext.getSecurityStrengthFactor();
     }
 
-    /**
-     * Queues responses before publishing them. A persistent search can receive changes from several workers at once.
-     * The bounded queue accepts concurrent producers, and only the drain calls the downstream subscriber.
-     */
-    private final class BlockingBackpressureSubscription implements Subscription {
+    /** Shared by response publishers on all LDAP listeners, including the administration connector. */
+    static final class WriteWaitBudget {
+        private final AtomicInteger waiting = new AtomicInteger();
+        private final IntSupplier limit;
+
+        WriteWaitBudget(final IntSupplier limit) {
+            this.limit = limit;
+        }
+
+        boolean tryAcquire() {
+            final int capacity = limit.getAsInt();
+            int current = waiting.get();
+            while (current < capacity) {
+                if (waiting.compareAndSet(current, current + 1)) {
+                    return true;
+                }
+                current = waiting.get();
+            }
+            return false;
+        }
+
+        void release() {
+            waiting.decrementAndGet();
+        }
+    }
+
+    /** Queues responses from concurrent workers and uses a single drain to deliver them. */
+    static final class BlockingBackpressureSubscription implements Subscription, Publisher<Response> {
         private static final int QUEUE_CAPACITY = 32;
         private final AtomicLong pendingRequests = new AtomicLong();
         private final AtomicInteger missedDrain = new AtomicInteger();
         private final ArrayDeque<Response> queue = new ArrayDeque<>(QUEUE_CAPACITY);
-        private final Subscriber<? super Response> downstream;
+        private final Consumer<BlockingBackpressureSubscription> onSubscribe;
         private final long writeTimeoutNanos;
+        private final Semaphore blockedResponseWriter;
+        private final WriteWaitBudget writeWaitBudget;
+        private final Set<BlockingBackpressureSubscription> activeSearchResponses;
         private final CompletableSubject searchTerminated;
+        private Subscriber<? super Response> downstream;
         private volatile boolean done;
         private Throwable error;
         private volatile boolean cancelled;
+        private volatile boolean discardResponses;
+        // Guarded by queue. Downstream callbacks run outside the monitor.
+        private Response cancellationResponse;
+        private boolean cancellationResponseStarted;
+        private boolean cancellationResponseSuppressed;
+        private CompletableSubject cancellationResponseHandoff;
 
-        BlockingBackpressureSubscription(final long maxBlockedWriteTimeLimit,
-                final Subscriber<? super Response> downstream, boolean search) {
-            this.downstream = downstream;
-            searchTerminated = search ? CompletableSubject.create() : null;
+        BlockingBackpressureSubscription(final long maxBlockedWriteTimeLimit, final Semaphore blockedResponseWriter,
+                final WriteWaitBudget writeWaitBudget,
+                final Consumer<BlockingBackpressureSubscription> onSubscribe) {
+            this(maxBlockedWriteTimeLimit, blockedResponseWriter, writeWaitBudget, null, onSubscribe);
+        }
+
+        private BlockingBackpressureSubscription(final long maxBlockedWriteTimeLimit,
+                final Semaphore blockedResponseWriter, final WriteWaitBudget writeWaitBudget,
+                final Set<BlockingBackpressureSubscription> activeSearchResponses,
+                final Consumer<BlockingBackpressureSubscription> onSubscribe) {
+            this.onSubscribe = onSubscribe;
+            this.activeSearchResponses = activeSearchResponses;
+            this.searchTerminated = activeSearchResponses == null ? null : CompletableSubject.create();
+            this.blockedResponseWriter = blockedResponseWriter;
+            this.writeWaitBudget = writeWaitBudget;
             // Do not wait indefinitely.
             this.writeTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(
                     maxBlockedWriteTimeLimit == 0 ? 30000 : maxBlockedWriteTimeLimit);
+        }
+
+        @Override
+        public void subscribe(final Subscriber<? super Response> subscriber) {
+            Reject.ifNull(subscriber);
+            if (downstream != null) {
+                return;
+            }
+            downstream = subscriber;
+            if (activeSearchResponses != null) {
+                activeSearchResponses.add(this);
+            }
+            subscriber.onSubscribe(this);
+            onSubscribe.accept(this);
         }
 
         @Override
@@ -1807,7 +2218,9 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
             if (n == Long.MAX_VALUE) {
                 pendingRequests.set(Long.MAX_VALUE);
             } else {
-                // The LDAP writer initially requests two responses, then replenishes each completed write.
+                // There is a known and accepted problem here regarding reactive-stream contract in the sense that
+                // we're not supporting pendingRequests overflow (pendingRequests + n > Long.MAX_VALUE) for performance
+                // reason since this should never happen in the context we're using it.
                 pendingRequests.addAndGet(n);
             }
             drain();
@@ -1817,81 +2230,140 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
         // https://github.com/ReactiveX/RxJava/wiki/Writing-operators-for-2.0#backpressure-and-cancellation
         private void drain() {
             if (missedDrain.getAndIncrement() != 0) {
+                // Another thread is already executing this drain method.
                 return;
             }
 
             int missed = 1;
+
             for (;;) {
-                final long demand = pendingRequests.get();
-                long emitted = 0;
-                while (emitted != demand && !cancelled) {
+                final long immutablePendingRequests = pendingRequests.get();
+                long emitted = 0L;
+                while (emitted != immutablePendingRequests) {
+                    if (drainTerminated()) {
+                        return;
+                    }
+
                     final Response response = poll();
                     if (response == null) {
                         break;
                     }
+                    if (discardResponses) {
+                        drainTerminated();
+                        return;
+                    }
                     try {
                         downstream.onNext(response);
-                    } catch (RuntimeException | Error e) {
-                        finishSearch(e);
-                        throw e;
+                    } catch (RuntimeException | Error failure) {
+                        finishSearch(failure);
+                        throw failure;
                     }
                     emitted++;
                 }
 
-                if (cancelled) {
-                    finishSearch(null);
-                    return;
-                }
-                if (done && isQueueEmpty()) {
-                    try {
-                        if (error != null) {
-                            downstream.onError(error);
-                        } else {
-                            downstream.onComplete();
-                        }
-                    } finally {
-                        finishSearch(error);
-                    }
-                    return;
-                }
                 if (emitted != 0) {
                     pendingRequests.addAndGet(-emitted);
                 }
-                missed = missedDrain.addAndGet(-missed);
-                if (missed == 0) {
+
+                if (drainTerminated()) {
                     return;
                 }
+
+                // Check to see if another thread asked for drain
+                missed = missedDrain.addAndGet(-missed);
+                if (missed == 0) {
+                    // Nop, we can exit.
+                    break;
+                }
+            }
+        }
+
+        private boolean drainTerminated() {
+            if (cancelled) {
+                finishSearch(null);
+                return true;
+            }
+            if (discardResponses) {
+                final Response response;
+                final CompletableSubject handoff;
+                synchronized (queue) {
+                    response = cancellationResponse;
+                    if (response != null && pendingRequests.get() == 0) {
+                        return false;
+                    }
+                    cancellationResponse = null;
+                    handoff = response == null ? null : CompletableSubject.create();
+                    cancellationResponseHandoff = handoff;
+                }
+                if (handoff != null) {
+                    try {
+                        downstream.onNext(response);
+                    } catch (RuntimeException | Error failure) {
+                        finishSearch(failure);
+                        throw failure;
+                    } finally {
+                        handoff.onComplete();
+                    }
+                }
+                publishTerminalEvent(null);
+                return true;
+            }
+            if (done) {
+                if (error != null) {
+                    publishTerminalEvent(error);
+                    return true;
+                }
+                if (isQueueEmpty()) {
+                    publishTerminalEvent(null);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private void publishTerminalEvent(Throwable failure) {
+            try {
+                if (failure != null) {
+                    downstream.onError(failure);
+                } else if (!cancelled) {
+                    downstream.onComplete();
+                }
+            } finally {
+                finishSearch(failure);
             }
         }
 
         private void finishSearch(Throwable failure) {
             if (searchTerminated != null) {
+                activeSearchResponses.remove(this);
                 if (failure == null) {
                     searchTerminated.onComplete();
                 } else {
                     searchTerminated.onError(failure);
                 }
-                searchResponses.remove(this);
             }
         }
 
-        private void discardBufferedResponses() {
+        private Completable discardOrdinaryResponsesForBind() {
             synchronized (queue) {
-                queue.clear();
-                if (done) {
-                    queue.notifyAll();
-                } else {
-                    finish(null);
+                if (cancellationResponseHandoff != null) {
+                    // PreparedBindResponse already orders a cancellation result in flight before BindResponse.
+                    return null;
+                }
+                cancellationResponse = null;
+                if (error == null) {
+                    discardResponses = true;
+                    discardQueuedResponses();
                 }
             }
             drain();
+            return searchTerminated.hasComplete() ? null : searchTerminated;
         }
 
         private Response poll() {
             synchronized (queue) {
                 final Response response = queue.pollFirst();
                 if (response != null) {
-                    // Only producers wait on this monitor, and each removal frees exactly one slot.
                     queue.notify();
                 }
                 return response;
@@ -1908,19 +2380,26 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
             enqueue(response, false);
         }
 
-        void complete(final Response finalResponse) {
-            if (finalResponse == null) {
+        void onComplete() {
+            complete(null);
+        }
+
+        void complete(final Response response) {
+            if (response == null) {
                 terminate(null);
             } else {
-                enqueue(finalResponse, true);
+                enqueue(response, true);
             }
         }
 
         private void enqueue(final Response response, final boolean last) {
             try {
                 synchronized (queue) {
+                    if (done || cancelled || discardResponses) {
+                        return;
+                    }
                     awaitQueueSpace();
-                    if (cancelled || done) {
+                    if (done || cancelled || discardResponses) {
                         return;
                     }
                     if (queue.size() == QUEUE_CAPACITY) {
@@ -1934,26 +2413,40 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                terminate(e);
+                final ClosedChannelException failure = new ClosedChannelException();
+                failure.initCause(e);
+                onError(failure);
                 return;
             }
             drain();
         }
 
         private void awaitQueueSpace() throws InterruptedException {
-            if (queue.size() == QUEUE_CAPACITY) {
-                final long started = System.nanoTime();
-                long remaining = writeTimeoutNanos;
-                while (queue.size() == QUEUE_CAPACITY && !cancelled && !done && remaining > 0) {
-                    TimeUnit.NANOSECONDS.timedWait(queue, remaining);
-                    remaining = writeTimeoutNanos - (System.nanoTime() - started);
+            if (queue.size() < QUEUE_CAPACITY || !blockedResponseWriter.tryAcquire()) {
+                return;
+            }
+            try {
+                if (!writeWaitBudget.tryAcquire()) {
+                    return;
                 }
+                try {
+                    final long started = System.nanoTime();
+                    long remaining = writeTimeoutNanos;
+                    while (queue.size() == QUEUE_CAPACITY && !cancelled && !done && !discardResponses && remaining > 0) {
+                        TimeUnit.NANOSECONDS.timedWait(queue, remaining);
+                        remaining = writeTimeoutNanos - (System.nanoTime() - started);
+                    }
+                } finally {
+                    writeWaitBudget.release();
+                }
+            } finally {
+                blockedResponseWriter.release();
             }
         }
 
         private void terminate(final Throwable error) {
             synchronized (queue) {
-                if (done || cancelled) {
+                if (done || cancelled || discardResponses) {
                     return;
                 }
                 finish(error);
@@ -1961,11 +2454,71 @@ public final class LDAPClientConnection2 extends ClientConnection implements TLS
             drain();
         }
 
-        /** Records the terminal event under the queue lock, after all responses already accepted. */
+        void onError(final Throwable error) {
+            terminate(error);
+        }
+
+        /** Records the terminal event under the queue lock after all accepted responses. */
         private void finish(final Throwable error) {
             this.error = error;
             done = true;
+            if (error != null) {
+                queue.clear();
+            }
             queue.notifyAll();
+        }
+
+        void discardAndComplete() {
+            synchronized (queue) {
+                // Keep any recorded failure as the terminal event.
+                if (error == null) {
+                    discardResponses = true;
+                    discardQueuedResponses();
+                }
+            }
+            drain();
+        }
+
+        /** Clears buffered responses while holding the queue monitor. */
+        private void discardQueuedResponses() {
+            queue.clear();
+            queue.notifyAll();
+        }
+
+        private void discardAndComplete(Response response) {
+            synchronized (queue) {
+                if (done || cancelled || discardResponses) {
+                    return;
+                }
+                cancellationResponse = cancellationResponseSuppressed ? null : response;
+                discardResponses = true;
+                discardQueuedResponses();
+            }
+            drain();
+        }
+
+        private boolean prepareCancellationResponse(long generation, AtomicLong currentGeneration) {
+            synchronized (queue) {
+                if (generation != currentGeneration.get()) {
+                    return false;
+                }
+                cancellationResponseStarted = true;
+                return true;
+            }
+        }
+
+        private Completable suppressCancellationResponse() {
+            final Completable handoff;
+            synchronized (queue) {
+                cancellationResponseSuppressed = cancellationResponseStarted || cancellationResponse != null;
+                handoff = cancellationResponseHandoff;
+                if (cancellationResponse == null) {
+                    return handoff;
+                }
+                cancellationResponse = null;
+            }
+            drain();
+            return handoff;
         }
 
         @Override

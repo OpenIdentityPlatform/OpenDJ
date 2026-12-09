@@ -13,6 +13,7 @@
  *
  * Copyright 2006-2010 Sun Microsystems, Inc.
  * Portions Copyright 2013-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.extensions;
 
@@ -79,7 +80,7 @@ public class ParallelWorkQueue
    * The number of worker threads that should be active (or will be shortly if a
    * configuration change has not been completely applied).
    */
-  private int numWorkerThreads;
+  private volatile int numWorkerThreads;
 
   /** The queue that will be used to actually hold the pending operations. */
   private ConcurrentLinkedQueue<Operation> opQueue;

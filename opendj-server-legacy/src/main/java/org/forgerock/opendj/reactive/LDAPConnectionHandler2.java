@@ -435,7 +435,7 @@ public final class LDAPConnectionHandler2 extends ConnectionHandler<LDAPConnecti
      * Creates a new instance of this LDAP connection handler. It must be initialized before it may be used.
      */
     public LDAPConnectionHandler2() {
-        this(new WorkQueueStrategy(), null); // Use name from configuration.
+        this(WorkQueueStrategy.rejectWhenFull(), null); // Use name from configuration.
     }
 
     /**

@@ -25,7 +25,9 @@ import org.forgerock.opendj.ldap.ByteString;
 import org.forgerock.opendj.ldap.DN;
 import org.forgerock.opendj.ldap.ResultCode;
 import org.forgerock.opendj.ldap.requests.ModifyRequest;
+import org.mockito.InOrder;
 import org.opends.server.TestCaseUtils;
+import org.opends.server.api.ClientConnection;
 import org.opends.server.plugins.DisconnectClientPlugin;
 import org.opends.server.plugins.InvocationCounterPlugin;
 import org.opends.server.plugins.ShortCircuitPlugin;
@@ -53,6 +55,11 @@ import static java.util.concurrent.TimeUnit.*;
 import static org.assertj.core.api.Assertions.*;
 import static org.forgerock.opendj.ldap.ModificationType.*;
 import static org.forgerock.opendj.ldap.requests.Requests.*;
+import static org.mockito.Mockito.any;
+import static org.mockito.Mockito.eq;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import static org.opends.server.protocols.internal.InternalClientConnection.*;
 import static org.opends.server.protocols.ldap.LDAPConstants.*;
 import static org.opends.server.types.NullOutputStream.nullPrintStream;
@@ -63,6 +70,25 @@ import static org.testng.Assert.*;
 public class BindOperationTestCase
        extends OperationTestCase
 {
+  @Test
+  public void testBindReturnsBusyWhenResponseCapacityIsExhausted()
+  {
+    ClientConnection connection = mock(ClientConnection.class);
+    when(connection.getAuthenticationInfo()).thenReturn(new AuthenticationInfo());
+    BindOperation bind = new BindOperationBasis(connection, nextOperationID(), nextMessageID(),
+        null, "3", ByteString.empty(), ByteString.empty());
+    when(connection.prepareBindResponse(bind)).thenReturn(false);
+
+    bind.run();
+
+    assertEquals(bind.getResultCode(), ResultCode.BUSY);
+    InOrder completion = inOrder(connection);
+    completion.verify(connection).setUnauthenticated();
+    completion.verify(connection).cancelAllOperationsExcept(any(CancelRequest.class), eq(bind.getMessageID()));
+    completion.verify(connection).finishSaslBind();
+    completion.verify(connection).sendBindResponse(bind, null);
+  }
+
   /**
    * Retrieves a set of bind operation objects using simple authentication.
    *

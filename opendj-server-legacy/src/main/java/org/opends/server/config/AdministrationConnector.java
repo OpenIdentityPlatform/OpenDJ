@@ -141,7 +141,7 @@ public final class AdministrationConnector implements
 
     // Administration Connector uses the LDAP connection handler implementation
     adminConnectionHandler = new LDAPConnectionHandler2(
-        new WorkQueueStrategy(), FRIENDLY_NAME);
+        WorkQueueStrategy.rejectWhenFull(), FRIENDLY_NAME);
     adminConnectionHandler.initializeConnectionHandler(serverContext, new LDAPConnectionCfgAdapter(config));
     adminConnectionHandler.setAdminConnectionHandler();
 

@@ -200,8 +200,10 @@ public final class LDAPServerFilter extends BaseFilter {
                 } catch (Exception e) {
                     response = streamError(e);
                 }
+                final Runnable bindResponseHandoff = rawRequest.getMessageType() == OP_TYPE_BIND_REQUEST
+                        ? rawRequest::notifyBindResponseHandoff : null;
                 return clientContext
-                        .write(response.map(toLdapResponseMessage(rawRequest)))
+                        .write(response.map(toLdapResponseMessage(rawRequest)), bindResponseHandoff)
                         .onErrorResumeWith(new Function<Throwable, Completable, Exception>() {
                             @Override
                             public Completable apply(final Throwable error) throws Exception {
@@ -210,8 +212,8 @@ public final class LDAPServerFilter extends BaseFilter {
                                     return completableError(error);
                                 }
                                 final LdapException exception = (LdapException) error;
-                                return clientContext
-                                        .write(singleFrom(toLdapResponseMessage(rawRequest, exception.getResult())));
+                                return clientContext.write(singleFrom(toLdapResponseMessage(rawRequest,
+                                        exception.getResult())), bindResponseHandoff);
                             }
                         });
             }
@@ -399,11 +401,11 @@ public final class LDAPServerFilter extends BaseFilter {
             });
         }
 
-        Completable write(final Publisher<LdapResponseMessage> messages) {
+        Completable write(final Publisher<LdapResponseMessage> messages, final Runnable bindResponseHandoff) {
             return newCompletable(new Completable.Emitter() {
                 @Override
                 public void subscribe(Completable.Subscriber e) {
-                    messages.subscribe(new LdapResponseMessageWriter(connection, e));
+                    messages.subscribe(new LdapResponseMessageWriter(connection, e, bindResponseHandoff));
                 }
             });
         }
