@@ -1,0 +1,72 @@
+////
+The contents of this file are subject to the terms of the Common Development and
+Distribution License (the License). You may not use this file except in compliance with the
+License.
+
+You can obtain a copy of the License at legal/CDDLv1.0.txt. See the License for the
+specific language governing permission and limitations under the License.
+
+When distributing Covered Software, include this CDDL Header Notice in each file and include
+the License file at legal/CDDLv1.0.txt. If applicable, add the following below the CDDL
+Header, with the fields enclosed by brackets [] replaced by your own identifying
+information: "Portions copyright [year] [name of copyright owner]".
+
+Copyright 2026 3A Systems, LLC.
+////
+
+:table-caption!:
+
+ifndef::env-site[]
+[#release-5-2-1]
+endif::[]
+== OpenDJ 5.2.1
+
+ifdef::env-site[]
+anchor:release-5-2-1[]
+endif::[]
+
+OpenDJ 5.2.1 was published on 10 December 2026. See the link:https://github.com/OpenIdentityPlatform/OpenDJ/releases/tag/5.2.1[release record and downloads] and the link:https://github.com/OpenIdentityPlatform/OpenDJ/compare/5.2.0\...5.2.1[comparison with 5.2.0].
+
+=== Selected Changes
+
+* Security fixes cover LDAP and TLS denial of service, key exchange, server configuration access, SASL account lockout, REST account restrictions, replication task permissions and Subtree Delete permissions. See the link:https://github.com/OpenIdentityPlatform/OpenDJ/security/advisories[published OpenDJ security advisories].
+* Replication preserves sessions during topology joins and preserves changelog history during scaling, failover and restart. Further fixes improve reconnection, shutdown and recovery after an interrupted write.
+* LDAP preserves search response ordering across a Bind and preserves concurrent persistent search notifications. Listener startup now closes channels that fail to bind.
+* Docker adds support for loading the administration TLS certificate from a mounted Secret, starts the bootstrap server after setup exits and limits the heap of helper JVMs. Unix start and stop scripts wait for startup and shutdown, and the Windows native launchers were refreshed.
+
+See xref:release-history.adoc#history-5-2-1[the full 5.2.1 release notes] for individual fixes and their pull requests.
+
+[#commons-3-2-3]
+=== Commons 3.2.3
+
+OpenDJ updated Commons from 3.2.2 to 3.2.3. The server ZIP and the REST to LDAP WAR include these updated libraries.
+
+* The Commons HTTP Framework bounds decoded HTTP body sizes and correctly decodes zlib-wrapped `deflate` bodies. See link:https://github.com/OpenIdentityPlatform/commons/security/advisories/GHSA-v7xh-9wx7-g995[GHSA-v7xh-9wx7-g995] and link:https://github.com/OpenIdentityPlatform/commons/pull/386[Commons #386].
+* The CREST HTTP binding fixes stored cross-site scripting and denial of service in multipart processing. See link:https://github.com/OpenIdentityPlatform/commons/security/advisories/GHSA-w722-9c97-r633[GHSA-w722-9c97-r633] and link:https://github.com/OpenIdentityPlatform/commons/security/advisories/GHSA-69g5-fjj7-jgcw[GHSA-69g5-fjj7-jgcw].
+* The JWT library applies limits when parsing and decompressing tokens. See link:https://github.com/OpenIdentityPlatform/commons/security/advisories/GHSA-2vp9-v4cx-f3rx[GHSA-2vp9-v4cx-f3rx].
+* Guava was updated from `33.4.8-jre` to `33.7.2-jre` to address CVE-2026-102554. See link:https://github.com/OpenIdentityPlatform/commons/pull/383[Commons #383].
+* The OpenAPI transformer handles JSON Schema type arrays such as `["string", "null"]` when generating API descriptions. OpenIDM builds that resolve `api-descriptor` through the OpenICF BOM and the OpenDJ 5.2.1 parent POM inherit this fix. See link:https://github.com/OpenIdentityPlatform/OpenDJ/pull/1243[OpenDJ #1243] and link:https://github.com/OpenIdentityPlatform/commons/pull/382[Commons #382].
+
+The Commons release also fixes account impersonation in the IWA module, validates the audience of OpenID Connect ID tokens and updates `snappy-java` to `1.1.10.9` in the embedded Cassandra module. It initializes the Guice root injector on first use, preserves documentation versions in PDF links and generates a reusable Antora documentation list. See the link:https://github.com/OpenIdentityPlatform/commons/releases/tag/3.2.3[Commons 3.2.3 release notes] and the link:https://github.com/OpenIdentityPlatform/commons/compare/3.2.2\...3.2.3[complete Commons comparison].
+
+=== Distributions
+
+[cols="1,2",options="header"]
+|===
+|Asset |Purpose
+|`opendj-5.2.1.zip` |Cross-platform directory server.
+|`opendj-5.2.1-slim.zip` |Slim server distribution without the Cassandra, Oracle, MySQL, SQL Server and PostgreSQL drivers.
+|`opendj_5.2.1-1_all.deb` |Debian package.
+|`opendj-5.2.1-1.noarch.rpm` |RPM package.
+|`opendj-5.2.1.msi` |Windows installer.
+|`org.openidentityplatform.opendj.opendj-ldap-toolkit.zip` |LDAP client toolkit.
+|`org.openidentityplatform.opendj.opendj-rest2ldap-servlet.war` |REST to LDAP gateway for deployment in a servlet container.
+|`org.openidentityplatform.opendj.opendj-dsml-servlet.war` |DSML gateway for deployment in a servlet container.
+|`OpenDJ.Doc.Generated.References-pdf.zip` |Documentation PDFs packaged with the release.
+|`Dockerfile.zip` |Docker image build files.
+|`opendj-openshift-template.yaml` |OpenShift deployment template.
+|===
+
+The project also publishes the link:https://hub.docker.com/r/openidentityplatform/opendj/[OpenDJ Docker image]. See xref:../install-guide/chap-install.adoc#install-docker[Running OpenDJ in Docker] for image variants, configuration and persistent data.
+
+Before installing or upgrading, read xref:requirements-and-upgrade.adoc#release-requirements[Requirements and Upgrade Considerations].
