@@ -50,11 +50,13 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
+import org.forgerock.opendj.config.server.ConfigChangeResult;
 import org.forgerock.opendj.ldap.DN;
 import org.forgerock.opendj.ldap.ResultCode;
 import org.opends.server.TestCaseUtils;
@@ -75,6 +77,7 @@ import org.opends.server.replication.protocol.DeleteMsg;
 import org.opends.server.replication.protocol.DoneMsg;
 import org.opends.server.replication.protocol.EntryMsg;
 import org.opends.server.replication.protocol.HeartbeatMsg;
+import org.opends.server.replication.protocol.InitializeRequestMsg;
 import org.opends.server.replication.protocol.InitializeTargetMsg;
 import org.opends.server.replication.protocol.LDAPUpdateMsg;
 import org.opends.server.replication.protocol.ModifyMsg;
@@ -541,6 +544,71 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
         other.shutdown();
       }
     }
+  }
+
+  @Test(timeOut = 120_000)
+  public void configurationRestartWaitsUntilTheRemoteReplicaFinishesImporting() throws Exception
+  {
+    TestCaseUtils.initializeTestBackend(true);
+    final WithholdingReplicationServer rs = new WithholdingReplicationServer(LARGE_WINDOW);
+    final WithholdingReplicationServer other = new WithholdingReplicationServer(LARGE_WINDOW, 4);
+    try
+    {
+      other.differentGroup = true;
+      other.start();
+      final LDAPReplicationDomain domain = startDomain(rs);
+      newTimer().repeatUntilSuccess(() -> assertNotNull(rs.session.get()));
+      final Session originalSession = rs.session.get();
+      publishReplicaStatus(rs, domain, ServerStatus.NORMAL_STATUS);
+      newTimer().repeatUntilSuccess(() -> assertTrue(domain.getReplicaInfos().containsKey(OTHER_DS_ID)));
+      originalSession.publish(new InitializeRequestMsg(baseDN, OTHER_DS_ID, DS_ID, LARGE_WINDOW));
+      newTimer().repeatUntilSuccess(() -> assertEquals(rs.count(InitializeTargetMsg.class), 1));
+
+      // Model an export claiming the session between validation and application.
+      final DomainFakeCfg cfg = new DomainFakeCfg(baseDN, DS_ID,
+          new TreeSet<>(Arrays.asList(rs.getAddress(), other.getAddress())));
+      cfg.setHeartbeatInterval(100000);
+      final ConfigChangeResult result = domain.applyConfigurationChange(cfg);
+      assertEquals(result.getResultCode(), ResultCode.SUCCESS);
+      assertFalse(result.adminActionRequired(), "the deferred restart should run automatically");
+      assertFalse(rs.stopReceived.isDone(), "reconfiguration stopped the session during a full export");
+
+      publishReplicaStatus(rs, domain, ServerStatus.FULL_UPDATE_STATUS);
+      newTimer().repeatUntilSuccess(() -> assertEquals(rs.count(DoneMsg.class), 1));
+      assertTrue(rs.count(EntryMsg.class) > 0, "the exporter did not stream any entries");
+      // Give the state checkpointer time to observe the pending restart while the importer is still busy.
+      expectThrows(TimeoutException.class, () -> rs.stopReceived.get(2, SECONDS));
+      publishReplicaStatus(rs, domain, ServerStatus.NORMAL_STATUS);
+      final Session retiringSession = rs.stopReceived.get(10, SECONDS);
+      assertSame(retiringSession, originalSession);
+      retiringSession.publish(new StopMsg());
+      newTimer().repeatUntilSuccess(() -> assertEquals(rs.sessionsStarted(), 2));
+      waitForConnection(domain);
+      assertEquals(domain.getRsServerId(), rs.serverId);
+    }
+    finally
+    {
+      try
+      {
+        cleanUp(rs);
+      }
+      finally
+      {
+        other.shutdown();
+      }
+    }
+  }
+
+  private void publishReplicaStatus(WithholdingReplicationServer rs, LDAPReplicationDomain domain, ServerStatus status)
+      throws Exception
+  {
+    final long generationId = domain.getGenerationID();
+    final byte groupId = domain.getGroupId();
+    final DSInfo replica = new DSInfo(OTHER_DS_ID, "", rs.serverId, generationId, status, false,
+        AssuredMode.SAFE_DATA_MODE, (byte) 0, groupId, Collections.emptyList(), Collections.emptyList(),
+        Collections.emptyList(), ProtocolVersion.getCurrentVersion());
+    final RSInfo replicationServer = new RSInfo(rs.serverId, rs.getAddress(), generationId, groupId, 1);
+    rs.session.get().publish(new TopologyMsg(List.of(replica), List.of(replicationServer)));
   }
 
   @Test(timeOut = 120_000)

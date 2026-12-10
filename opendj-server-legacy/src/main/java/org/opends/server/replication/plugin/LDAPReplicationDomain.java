@@ -4520,13 +4520,17 @@ public final class LDAPReplicationDomain extends ReplicationDomain
    */
   private void runPendingSessionRestart()
   {
-    if (shutdown.get() || disabled || !sessionRestarts.isPending())
+    if (ownsItsSession())
     {
       return;
     }
     try
     {
-      runRequestedSessionRestarts();
+      restartServiceIfPending();
+      if (sessionRestarts.isPending())
+      {
+        runRequestedSessionRestarts();
+      }
     }
     catch (Throwable t)
     {

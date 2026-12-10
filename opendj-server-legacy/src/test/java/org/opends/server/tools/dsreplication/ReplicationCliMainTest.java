@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Set;
 
 import org.forgerock.opendj.ldap.DN;
+import org.forgerock.opendj.server.config.client.ReplicationSynchronizationProviderCfgClient;
 import org.forgerock.opendj.ldap.responses.Responses;
 import org.forgerock.opendj.ldap.responses.SearchResultEntry;
 import org.opends.admin.ads.ADSContext;
@@ -39,9 +40,11 @@ import org.opends.admin.ads.ServerDescriptor;
 import org.opends.admin.ads.SuffixDescriptor;
 import org.opends.admin.ads.TopologyCache;
 import org.opends.admin.ads.util.ConnectionWrapper;
+import org.opends.admin.ads.util.PreferredConnection;
 import org.opends.server.DirectoryServerTestCase;
 import org.opends.server.TestCaseUtils;
 import org.opends.server.core.DirectoryServer;
+import org.opends.server.types.HostPort;
 import org.testng.annotations.Test;
 
 @SuppressWarnings("javadoc")
@@ -100,6 +103,82 @@ public class ReplicationCliMainTest extends DirectoryServerTestCase
 
     assertThat(output.toString(StandardCharsets.UTF_8).strip().split("\t", -1))
         .hasSize(8).endsWith("6442450929");
+  }
+
+  @Test
+  public void enableKeepsReplicationServersOutsideTheDiscoveredTopology() throws Exception
+  {
+    TestCaseUtils.startServer();
+    TestCaseUtils.initializeTestBackend(true);
+    final DN baseDN = DN.valueOf(TestCaseUtils.TEST_ROOT_DN_STRING);
+    final String name = "enable-retains-servers";
+    final DN configDN = DN.valueOf("cn=" + name
+        + ",cn=domains,cn=Multimaster Synchronization,cn=Synchronization Providers,cn=config");
+    final HostPort existing = new HostPort("127.0.0.1", TestCaseUtils.findFreePort());
+    final HostPort discovered = new HostPort("127.0.0.2", TestCaseUtils.findFreePort());
+    addReplicationDomain(configDN, baseDN.toString(), existing.toString(), 81);
+    try (ConnectionWrapper connection = new ConnectionWrapper(
+        new HostPort("127.0.0.1", TestCaseUtils.getServerLdapPort()), PreferredConnection.Type.LDAP,
+        DN.valueOf("cn=Directory Manager"), "password", 5000, null))
+    {
+      final ReplicationCliMain cli = initializedCli();
+      final Method configure = ReplicationCliMain.class.getDeclaredMethod(
+          "configureToReplicateBaseDN", ConnectionWrapper.class, DN.class, Set.class, Set.class);
+      configure.setAccessible(true);
+      configure.invoke(cli, connection, baseDN, Set.of(discovered), new HashSet<Integer>());
+
+      final ReplicationSynchronizationProviderCfgClient sync = (ReplicationSynchronizationProviderCfgClient)
+          connection.getRootConfiguration().getSynchronizationProvider("Multimaster Synchronization");
+      assertThat(sync.getReplicationDomain(name).getReplicationServer())
+          .containsExactlyInAnyOrder(existing.toString(), discovered.toString());
+    }
+    finally
+    {
+      final DN externalChangelog = DN.valueOf("cn=external changelog," + configDN);
+      if (DirectoryServer.getEntry(externalChangelog) != null)
+      {
+        TestCaseUtils.deleteEntry(externalChangelog);
+      }
+      TestCaseUtils.deleteEntry(configDN);
+    }
+  }
+
+  @Test
+  public void enableKeepsReplicationServerPeersOutsideTheDiscoveredTopology() throws Exception
+  {
+    TestCaseUtils.startServer();
+    final DN configDN = DN.valueOf("cn=Replication Server,cn=Multimaster Synchronization,"
+        + "cn=Synchronization Providers,cn=config");
+    final HostPort existing = new HostPort("127.0.0.1", TestCaseUtils.findFreePort());
+    final HostPort discovered = new HostPort("127.0.0.2", TestCaseUtils.findFreePort());
+    TestCaseUtils.addEntries(
+        "dn: " + configDN,
+        "objectClass: top",
+        "objectClass: ds-cfg-replication-server",
+        "cn: Replication Server",
+        "ds-cfg-replication-port: " + TestCaseUtils.findFreePort(),
+        "ds-cfg-replication-db-directory: replication-cli-peer-list",
+        "ds-cfg-replication-server-id: 82",
+        "ds-cfg-replication-server: " + existing);
+    try (ConnectionWrapper connection = new ConnectionWrapper(
+        new HostPort("127.0.0.1", TestCaseUtils.getServerLdapPort()), PreferredConnection.Type.LDAP,
+        DN.valueOf("cn=Directory Manager"), "password", 5000, null))
+    {
+      final ReplicationCliMain cli = initializedCli();
+      final Method update = ReplicationCliMain.class.getDeclaredMethod(
+          "updateReplicationServer", ConnectionWrapper.class, Set.class);
+      update.setAccessible(true);
+      update.invoke(cli, connection, Set.of(discovered));
+
+      final ReplicationSynchronizationProviderCfgClient sync = (ReplicationSynchronizationProviderCfgClient)
+          connection.getRootConfiguration().getSynchronizationProvider("Multimaster Synchronization");
+      assertThat(sync.getReplicationServer().getReplicationServer())
+          .containsExactlyInAnyOrder(existing.toString(), discovered.toString());
+    }
+    finally
+    {
+      TestCaseUtils.deleteEntry(configDN);
+    }
   }
 
   @Test
@@ -168,6 +247,16 @@ public class ReplicationCliMainTest extends DirectoryServerTestCase
       }
       TestCaseUtils.deleteEntry(backend);
     }
+  }
+
+  private static ReplicationCliMain initializedCli() throws Exception
+  {
+    final PrintStream log = new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8);
+    final ReplicationCliMain cli = new ReplicationCliMain(log, log);
+    final Method initialize = ReplicationCliMain.class.getDeclaredMethod("createArgumenParser");
+    initialize.setAccessible(true);
+    initialize.invoke(cli);
+    return cli;
   }
 
   private static void addReplicationDomain(DN configDN, String baseDN, String replicationServer, int serverID)
