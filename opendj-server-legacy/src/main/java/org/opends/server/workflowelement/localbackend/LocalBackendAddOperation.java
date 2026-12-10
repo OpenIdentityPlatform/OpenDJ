@@ -24,7 +24,8 @@ import static org.opends.server.types.AbstractOperation.*;
 import static org.opends.server.util.CollectionUtils.*;
 import static org.opends.server.util.ServerConstants.*;
 import static org.opends.server.util.StaticUtils.*;
-import static org.opends.server.workflowelement.localbackend.LocalBackendWorkflowElement.*;
+import static org.opends.server.api.Backend.*;
+import static org.opends.server.workflowelement.localbackend.LocalBackendWorkflowElement.findMatchedDN;
 
 import java.util.HashSet;
 import java.util.List;
