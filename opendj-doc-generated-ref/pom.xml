@@ -21,7 +21,7 @@
     <parent>
         <artifactId>opendj-parent</artifactId>
         <groupId>org.openidentityplatform.opendj</groupId>
-        <version>5.2.1-SNAPSHOT</version>
+        <version>5.2.1</version>
     </parent>
 
     <artifactId>opendj-doc-generated-ref</artifactId>
@@ -758,7 +758,7 @@
                                     <arguments>
                                         <argument>-Xmx512m</argument>
                                         <argument>-cp</argument>
-                                        <classpath/>
+                                        <classpath />
                                         <argument>org.jruby.Main</argument>
                                         <argument>${project.basedir}/src/main/resources/asciidoc/check-xrefs.rb</argument>
                                         <argument>${xref.sourceDirectory}</argument>
