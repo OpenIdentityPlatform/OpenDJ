@@ -6249,10 +6249,9 @@ public class ReplicationCliMain extends ConsoleApplication
     }
 
     final Set<String> serversLC = toLowerCase(servers);
-    if (!serversLC.equals(replicationServersLC))
+    if (serversLC.addAll(replicationServersLC))
     {
-      serversLC.addAll(replicationServersLC);
-      rsCfgClient.setReplicationServer(replicationServersLC);
+      rsCfgClient.setReplicationServer(serversLC);
       return true;
     }
     return false;
@@ -6332,10 +6331,9 @@ public class ReplicationCliMain extends ConsoleApplication
       else
       {
         Set<String> serversLC = toLowerCase(servers);
-        if (!serversLC.equals(replicationServersLC))
+        if (serversLC.addAll(replicationServersLC))
         {
-          serversLC.addAll(replicationServersLC);
-          domain.setReplicationServer(replicationServersLC);
+          domain.setReplicationServer(serversLC);
           mustCommit = true;
         }
       }

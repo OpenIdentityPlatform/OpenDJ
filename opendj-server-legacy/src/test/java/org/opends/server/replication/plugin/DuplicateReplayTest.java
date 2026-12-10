@@ -44,7 +44,6 @@ import org.opends.server.replication.protocol.AckMsg;
 import org.opends.server.replication.protocol.AddMsg;
 import org.opends.server.replication.protocol.DeleteMsg;
 import org.opends.server.replication.protocol.LDAPUpdateMsg;
-import org.opends.server.replication.service.ReplicationBroker;
 import org.opends.server.replication.service.ReplicationDomain;
 import org.opends.server.types.Entry;
 import org.testng.annotations.AfterMethod;
@@ -180,18 +179,25 @@ public class DuplicateReplayTest extends ReplicationTestCase
   @Test
   public void queuedDuplicateAddDoesNotMoveTheOriginalBehindDelete() throws Exception
   {
-    domain.processUpdate(addMsg());
-    domain.processUpdate(deleteMsg());
-    final int completions = completedUpdates();
+    final List<String> creditedDeliveries = new ArrayList<>();
+    final AddMsg originalAdd = addMsg();
+    originalAdd.setWindowCreditReturn(() -> creditedDeliveries.add("original add"));
+    domain.processUpdate(originalAdd);
+    final DeleteMsg delete = deleteMsg();
+    delete.setWindowCreditReturn(() -> creditedDeliveries.add("delete"));
+    domain.processUpdate(delete);
+
     // Pause replay until the duplicate has arrived: no timing or reconnect race is needed.
-    assertFalse(domain.processUpdate(addMsg()));
-    assertEquals(completedUpdates(), completions, "a queued duplicate must not return credit before replay");
+    final AddMsg redeliveredAdd = addMsg();
+    redeliveredAdd.setWindowCreditReturn(() -> creditedDeliveries.add("redelivered add"));
+    assertFalse(domain.processUpdate(redeliveredAdd));
+    assertTrue(creditedDeliveries.isEmpty(), "a queued duplicate must not return credit before replay");
     assertFalse(domain.getServerState().cover(addCSN), "discarding a duplicate must not advance state");
     assertFalse(domain.getServerState().cover(deleteCSN));
 
     replayQueuedMessages();
 
-    assertEquals(completedUpdates(), completions + 2, "one completion per replayed change");
+    assertEquals(creditedDeliveries, List.of("redelivered add", "delete"), "one credit per replayed change");
     assertFalse(entryExists(entry.getName()), "the queued ADD moved behind its DELETE");
     assertTrue(domain.getServerState().cover(deleteCSN));
     assertEquals(processedUpdates(), 3, "each delivery must be counted, including the duplicate");
@@ -303,16 +309,6 @@ public class DuplicateReplayTest extends ReplicationTestCase
     domain.processUpdate(addMsg());
     replayQueuedMessages();
     assertTrue(entryExists(entry.getName()), "backend reload retained the pre-restore replay watermark");
-  }
-
-  private int completedUpdates() throws Exception
-  {
-    final Field brokerField = ReplicationDomain.class.getDeclaredField("broker");
-    brokerField.setAccessible(true);
-    final Object broker = brokerField.get(domain);
-    final Field counter = ReplicationBroker.class.getDeclaredField("updateDoneCount");
-    counter.setAccessible(true);
-    return counter.getInt(broker);
   }
 
   @DataProvider
@@ -633,6 +629,7 @@ public class DuplicateReplayTest extends ReplicationTestCase
       boolean firstAssured, boolean lastAssured, boolean failReplay) throws Exception
   {
     final List<AckMsg> acks = new ArrayList<>();
+    final List<Integer> creditedDeliveries = new ArrayList<>();
     final AtomicBoolean recovering = (AtomicBoolean) domainField("replayFailureRecovery");
     final SessionRestartRequests restarts = (SessionRestartRequests) domainField("sessionRestarts");
     recovering.set(true);
@@ -650,10 +647,13 @@ public class DuplicateReplayTest extends ReplicationTestCase
       } : addMsg();
       original.setAssured(firstAssured);
       original.setAssuredMode(AssuredMode.SAFE_DATA_MODE);
+      original.setWindowCreditReturn(() -> creditedDeliveries.add(0));
       domain.processUpdate(original);
       for (int i = 0; i < 2; i++)
       {
+        final int delivery = i + 1;
         final AddMsg duplicate = addMsg();
+        duplicate.setWindowCreditReturn(() -> creditedDeliveries.add(delivery));
         duplicate.setAssured(lastAssured);
         duplicate.setAssuredMode(AssuredMode.SAFE_READ_MODE);
         if (lastAssured)
@@ -671,7 +671,7 @@ public class DuplicateReplayTest extends ReplicationTestCase
         }
         domain.processUpdate(duplicate);
         assertTrue(acks.isEmpty(), "queued redelivery must not acknowledge unapplied data");
-        assertEquals(completedUpdates(), 0);
+        assertTrue(creditedDeliveries.isEmpty(), "queued redelivery must not return credit before replay");
       }
       try
       {
@@ -683,7 +683,7 @@ public class DuplicateReplayTest extends ReplicationTestCase
         assertTrue(failReplay);
         assertSame(e, failure);
       }
-      assertEquals(completedUpdates(), 1, "only the accepted replay returns window credit");
+      assertEquals(creditedDeliveries, List.of(2), "only the latest delivery returns window credit");
       assertEquals(acks.size(), lastAssured ? 1 : 0);
       if (lastAssured)
       {

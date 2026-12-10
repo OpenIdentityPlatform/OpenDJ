@@ -51,6 +51,9 @@ public class UpdateMsg extends ReplicationMsg
   /** Local to the receiving DS. Never encoded or forwarded. */
   private AcknowledgementSender acknowledgementSender;
 
+  /** Receive credit belongs to the delivery's session and is local to the receiving DS. */
+  private Runnable windowCreditReturn;
+
   /** When assuredFlag is true, defines the requested assured mode. */
   protected AssuredMode assuredMode = AssuredMode.SAFE_DATA_MODE;
 
@@ -117,6 +120,29 @@ public class UpdateMsg extends ReplicationMsg
   public void setAcknowledgementSender(AcknowledgementSender sender)
   {
     acknowledgementSender = sender;
+  }
+
+  /** Returns the receive credit callback for this delivery. */
+  public Runnable getWindowCreditReturn()
+  {
+    return windowCreditReturn;
+  }
+
+  /** Records how to return credit to the session that delivered this update. */
+  public void setWindowCreditReturn(Runnable windowCreditReturn)
+  {
+    this.windowCreditReturn = windowCreditReturn;
+  }
+
+  /** Returns this delivery's receive credit after replay. */
+  public void returnWindowCredit()
+  {
+    final Runnable creditReturn = windowCreditReturn;
+    windowCreditReturn = null;
+    if (creditReturn != null)
+    {
+      creditReturn.run();
+    }
   }
 
   /**

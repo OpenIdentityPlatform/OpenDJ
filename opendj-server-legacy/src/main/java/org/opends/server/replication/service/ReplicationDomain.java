@@ -429,6 +429,9 @@ public abstract class ReplicationDomain
   @GuardedBy("serviceStateLock")
   private long sessionGeneration;
 
+  /** A configuration restart deferred during an export. Updates hold {@link #serviceStateLock}. */
+  private volatile boolean configurationRestartPending;
+
   /**
    * The generationId for this replication domain. It is made of a hash of the
    * 1000 first entries for this domain.
@@ -3671,19 +3674,27 @@ public abstract class ReplicationDomain
    */
   protected final boolean disableServiceUnlessImportInProgress()
   {
-    return disableServiceUnlessImportInProgress(false);
+    return disableServiceUnlessUpdateOwnsSession(false);
   }
 
-  private boolean disableServiceUnlessImportInProgress(boolean restarting)
+  private boolean disableServiceUnlessUpdateOwnsSession(boolean restarting)
   {
     synchronized (serviceStateLock)
     {
       synchronized (importExportClaimLock)
       {
         final ImportExportContext owner = importExportContext.get();
-        if (owner != null && owner.importInProgress())
+        if (owner != null)
         {
-          return false;
+          if (owner.importInProgress())
+          {
+            return false;
+          }
+          if (restarting)
+          {
+            configurationRestartPending = true;
+            return false;
+          }
         }
         sessionBeingStopped = true;
       }
@@ -3803,6 +3814,7 @@ public abstract class ReplicationDomain
        * to bring it back.
        */
       sessionGeneration++;
+      configurationRestartPending = false;
     }
   }
 
@@ -3867,14 +3879,18 @@ public abstract class ReplicationDomain
    * back by a configuration change, and a total update into this replica reads its
    * entries over the session and starts the next one itself. One which does reports it
    * through {@link #onSessionRestartSuppressed()}.
+   * An active export defers the restart until the state checkpointer retries it.
    */
   protected void restartService()
   {
     synchronized (serviceStateLock)
     {
-      if (!disableServiceUnlessImportInProgress(true))
+      if (!disableServiceUnlessUpdateOwnsSession(true))
       {
-        onSessionRestartSuppressed();
+        if (!configurationRestartPending)
+        {
+          onSessionRestartSuppressed();
+        }
         return;
       }
       final boolean interrupted = Thread.interrupted();
@@ -3887,6 +3903,21 @@ public abstract class ReplicationDomain
         if (interrupted)
         {
           Thread.currentThread().interrupt();
+        }
+      }
+    }
+  }
+
+  /** Runs a configuration restart after the export that deferred it has finished. */
+  protected final void restartServiceIfPending()
+  {
+    if (configurationRestartPending && !ieRunning())
+    {
+      synchronized (serviceStateLock)
+      {
+        if (configurationRestartPending)
+        {
+          restartService();
         }
       }
     }
@@ -3997,7 +4028,7 @@ public abstract class ReplicationDomain
    */
   protected void processUpdateDone(UpdateMsg msg, String replayErrorMsg)
   {
-    broker.updateWindowAfterReplay();
+    msg.returnWindowCredit();
 
     if (msg.isAssured())
     {
