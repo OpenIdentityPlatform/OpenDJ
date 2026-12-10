@@ -53,7 +53,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import net.jcip.annotations.GuardedBy;
-import net.jcip.annotations.Immutable;
 
 import org.forgerock.i18n.LocalizableMessage;
 import org.forgerock.i18n.slf4j.LocalizedLogger;
@@ -110,11 +109,7 @@ public class ReplicationBroker
   /** Space out probes of a former RS whose DS registration may still exist. */
   private static final long PREFERRED_SERVER_RETRY_DELAY_NANOS = TimeUnit.SECONDS.toNanos(1);
 
-  /**
-   * Immutable class containing information about whether the broker is
-   * connected to an RS and data associated to this connected RS.
-   */
-  @Immutable
+  /** A connection to an RS and its negotiated receive window. */
   private static final class ConnectedRS
   {
     private static final ConnectedRS NO_CONNECTED_RS = new ConnectedRS(NO_CONNECTED_SERVER);
@@ -127,21 +122,51 @@ public class ReplicationBroker
     /** Contains a connected session to the RS if any exist, null otherwise. */
     private final Session session;
     private final HostPort replicationServer;
+    private final int receiveWindowSize;
+    /** Updated under this connection's lock and read by the replication monitor. */
+    private volatile int receiveCredits;
+    @GuardedBy("this")
+    private int completedUpdates;
 
     private ConnectedRS(HostPort replicationServer)
     {
       this.rsInfo = null;
       this.session = null;
       this.replicationServer = replicationServer;
+      this.receiveWindowSize = 0;
     }
 
-    private ConnectedRS(ReplicationServerInfo rsInfo, Session session)
+    private ConnectedRS(ReplicationServerInfo rsInfo, Session session, int receiveWindowSize)
     {
       this.rsInfo = rsInfo;
       this.session = session;
+      this.receiveWindowSize = receiveWindowSize;
+      this.receiveCredits = receiveWindowSize;
       this.replicationServer = session != null
           ? session.getRemoteAddress()
           : NO_CONNECTED_SERVER;
+    }
+
+    private synchronized void recordReceivedUpdate()
+    {
+      receiveCredits--;
+    }
+
+    private synchronized void returnReceiveWindowCredit()
+    {
+      if (session != null && ++completedUpdates >= receiveWindowSize / 2)
+      {
+        try
+        {
+          session.publish(new WindowMsg(completedUpdates));
+          receiveCredits += completedUpdates;
+          completedUpdates = 0;
+        }
+        catch (IOException e)
+        {
+          // The receiver handles socket failures.
+        }
+      }
     }
 
     private static ConnectedRS stopped()
@@ -299,8 +324,6 @@ public class ReplicationBroker
   private final ServerState state;
   private Semaphore sendWindow;
   private int maxSendWindow;
-  private int rcvWindow = 100;
-  private int halfRcvWindow = rcvWindow / 2;
   private int timeout;
   private final ReplSessionSecurity replSessionSecurity;
   private final ThreadPoolExecutor discoveryExecutor;
@@ -361,9 +384,6 @@ public class ReplicationBroker
   /* Properties for the last topology info received from the network. */
   /** Contains the last known state of the replication topology. */
   private final AtomicReference<Topology> topology = new AtomicReference<>(new Topology());
-  @GuardedBy("this")
-  private volatile int updateDoneCount;
-
   private enum RecoveryState { READY, RUNNING, ABORTED }
 
   private final Object recoveryMonitor = new Object();
@@ -436,8 +456,6 @@ public class ReplicationBroker
           return thread;
         });
     this.discoveryExecutor.allowCoreThreadTimeOut(true);
-    this.rcvWindow = getMaxRcvWindow();
-    this.halfRcvWindow = rcvWindow / 2;
     this.shutdown = true;
 
     /*
@@ -460,7 +478,6 @@ public class ReplicationBroker
       }
       shutdown = false;
       stopping = null;
-      this.rcvWindow = getMaxRcvWindow();
       preferredServerAwaitingConnection = preferredServerOnRestart.getAndSet(null);
       connectAsDataServer(null, false, null);
     }
@@ -1752,7 +1769,6 @@ public class ReplicationBroker
         }
       }
       sendWindow = new Semaphore(maxSendWindow);
-      rcvWindow = getMaxRcvWindow();
 
       domain.sessionInitiated(initStatus, rsInfo.getServerState());
 
@@ -1913,8 +1929,9 @@ public class ReplicationBroker
       final HostPort hp = new HostPort(
           socket.getLocalAddress().getHostName(), socket.getLocalPort());
       final String url = hp.toString();
+      final int receiveWindowSize = config.getWindowSize();
       final StartMsg serverStartMsg = new ServerStartMsg(getServerId(), url, getBaseDN(),
-          getMaxRcvWindow(), config.getHeartbeatInterval(), state,
+          receiveWindowSize, config.getHeartbeatInterval(), state,
           getGenerationID(), isSslEncryption, getGroupId());
       newSession.publish(serverStartMsg);
 
@@ -1969,9 +1986,9 @@ public class ReplicationBroker
       {
         // cannot store it yet,
         // only store after a successful phase two handshake
-        return new ConnectedRS(replServerInfo, newSession);
+        return new ConnectedRS(replServerInfo, newSession, receiveWindowSize);
       }
-      return new ConnectedRS(replServerInfo, null);
+      return new ConnectedRS(replServerInfo, null, receiveWindowSize);
     }
     catch (ConnectException e)
     {
@@ -3512,10 +3529,13 @@ public class ReplicationBroker
           {
             update.setAcknowledgementSender(ack -> publish(ack, false, false, session));
           }
-          synchronized (this)
-          {
-            rcvWindow--;
-          }
+          rs.recordReceivedUpdate();
+          update.setWindowCreditReturn(() -> {
+            if (connectedRS.get() == rs)
+            {
+              rs.returnReceiveWindowCredit();
+            }
+          });
         }
         if (msg instanceof WindowMsg)
         {
@@ -3839,30 +3859,10 @@ public class ReplicationBroker
     return replicaStates;
   }
 
-  /**
-   * This method allows to do the necessary computing for the window
-   * management after treatment by the worker threads.
-   *
-   * This should be called once the replay thread have done their job
-   * and the window can be open again.
-   */
-  public synchronized void updateWindowAfterReplay()
+  /** Returns credit when the caller receives and replays updates directly through this broker. */
+  public void updateWindowAfterReplay()
   {
-    try
-    {
-      updateDoneCount++;
-      final Session session = connectedRS.get().session;
-      if (updateDoneCount >= halfRcvWindow && session != null)
-      {
-        session.publish(new WindowMsg(updateDoneCount));
-        rcvWindow += updateDoneCount;
-        updateDoneCount = 0;
-      }
-    } catch (IOException e)
-    {
-      // Any error on the socket will be handled by the thread calling receive()
-      // just ignore.
-    }
+    connectedRS.get().returnReceiveWindowCredit();
   }
 
   /**
@@ -4124,7 +4124,8 @@ public class ReplicationBroker
    */
   public int getMaxRcvWindow()
   {
-    return config.getWindowSize();
+    final ConnectedRS current = connectedRS.get();
+    return current.isConnected() ? current.receiveWindowSize : config.getWindowSize();
   }
 
   /**
@@ -4134,7 +4135,8 @@ public class ReplicationBroker
    */
   public int getCurrentRcvWindow()
   {
-    return rcvWindow;
+    final ConnectedRS current = connectedRS.get();
+    return current.isConnected() ? current.receiveCredits : config.getWindowSize();
   }
 
   /**
@@ -4197,8 +4199,6 @@ public class ReplicationBroker
         || newConfig.getGroupId() != config.getGroupId();
 
     this.config = newConfig;
-    this.rcvWindow = newConfig.getWindowSize();
-    this.halfRcvWindow = this.rcvWindow / 2;
 
     return needToRestartSession;
   }

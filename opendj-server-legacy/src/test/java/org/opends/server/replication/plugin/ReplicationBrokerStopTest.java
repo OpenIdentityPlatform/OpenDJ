@@ -45,11 +45,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.SortedSet;
 import java.util.TreeSet;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -559,6 +561,7 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
       final LDAPReplicationDomain domain = startDomain(rs);
       newTimer().repeatUntilSuccess(() -> assertNotNull(rs.session.get()));
       final Session originalSession = rs.session.get();
+      assertEquals(rs.advertisedReceiveWindow, 100);
       publishReplicaStatus(rs, domain, ServerStatus.NORMAL_STATUS);
       newTimer().repeatUntilSuccess(() -> assertTrue(domain.getReplicaInfos().containsKey(OTHER_DS_ID)));
       originalSession.publish(new InitializeRequestMsg(baseDN, OTHER_DS_ID, DS_ID, LARGE_WINDOW));
@@ -568,6 +571,7 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
       final DomainFakeCfg cfg = new DomainFakeCfg(baseDN, DS_ID,
           new TreeSet<>(Arrays.asList(rs.getAddress(), other.getAddress())));
       cfg.setHeartbeatInterval(100000);
+      cfg.setWindowSize(400);
       final ConfigChangeResult result = domain.applyConfigurationChange(cfg);
       assertEquals(result.getResultCode(), ResultCode.SUCCESS);
       assertFalse(result.adminActionRequired(), "the deferred restart should run automatically");
@@ -576,15 +580,35 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
       publishReplicaStatus(rs, domain, ServerStatus.FULL_UPDATE_STATUS);
       newTimer().repeatUntilSuccess(() -> assertEquals(rs.count(DoneMsg.class), 1));
       assertTrue(rs.count(EntryMsg.class) > 0, "the exporter did not stream any entries");
+
+      final CSNGenerator generator = new CSNGenerator(OTHER_DS_ID, 0);
+      final String uuid = getEntryUUID(baseDN);
+      replayWindowUpdates(domain, originalSession, generator, uuid, 100);
+      assertEquals(rs.returnedWindowCredits.poll(10, SECONDS), Integer.valueOf(50));
+      assertEquals(rs.returnedWindowCredits.poll(10, SECONDS), Integer.valueOf(50));
+      replayWindowUpdates(domain, originalSession, generator, uuid, 25);
+      assertTrue(domain.ieRunning(), "the full update ended before incremental replay was verified");
+
       // Give the state checkpointer time to observe the pending restart while the importer is still busy.
       expectThrows(TimeoutException.class, () -> rs.stopReceived.get(2, SECONDS));
       publishReplicaStatus(rs, domain, ServerStatus.NORMAL_STATUS);
       final Session retiringSession = rs.stopReceived.get(10, SECONDS);
       assertSame(retiringSession, originalSession);
       retiringSession.publish(new StopMsg());
-      newTimer().repeatUntilSuccess(() -> assertEquals(rs.sessionsStarted(), 2));
+      newTimer().repeatUntilSuccess(() -> {
+        assertEquals(rs.sessionsStarted(), 2);
+        assertNotNull(rs.session.get());
+        assertNotSame(rs.session.get(), originalSession);
+      });
       waitForConnection(domain);
       assertEquals(domain.getRsServerId(), rs.serverId);
+      assertEquals(rs.advertisedReceiveWindow, 400);
+      final Session replacement = rs.session.get();
+      replayWindowUpdates(domain, replacement, generator, uuid, 175);
+      assertNull(rs.returnedWindowCredits.poll(1, SECONDS),
+          "25 unreturned credits from the old session must not count towards the new window");
+      replayWindowUpdates(domain, replacement, generator, uuid, 25);
+      assertEquals(rs.returnedWindowCredits.poll(10, SECONDS), Integer.valueOf(200));
     }
     finally
     {
@@ -597,6 +621,19 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
         other.shutdown();
       }
     }
+  }
+
+  private void replayWindowUpdates(LDAPReplicationDomain domain, Session session, CSNGenerator generator,
+      String uuid, int count) throws Exception
+  {
+    CSN last = null;
+    for (int i = 0; i < count; i++)
+    {
+      last = generator.newCSN();
+      session.publish(new ModifyMsg(last, baseDN, generatemods("description", "window update " + last), uuid));
+    }
+    final CSN expected = last;
+    newTimer().repeatUntilSuccess(() -> assertEquals(domain.getServerState().getCSN(OTHER_DS_ID), expected));
   }
 
   private void publishReplicaStatus(WithholdingReplicationServer rs, LDAPReplicationDomain domain, ServerStatus status)
@@ -3216,6 +3253,8 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
     private final List<Class<?>> received = new CopyOnWriteArrayList<>();
     /** The CSNs of the changes received on the sessions, in the order they came. */
     private final List<CSN> updateCSNs = new CopyOnWriteArrayList<>();
+    private final BlockingQueue<Integer> returnedWindowCredits = new LinkedBlockingQueue<>();
+    private volatile int advertisedReceiveWindow;
     private volatile AckMsg lastAck;
     private volatile ReplicaOfflineMsg lastOffline;
     private volatile boolean differentGroup;
@@ -3403,6 +3442,7 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
           s.publish(new TopologyMsg(new ArrayList<DSInfo>(), Collections.singletonList(
               new RSInfo(serverId, url, start.getGenerationId(), groupId, 1))));
           s.setSoTimeout(0);
+          advertisedReceiveWindow = start.getWindowSize();
           session.set(s);
           startHeartbeats(s, start.getHeartbeatInterval());
         }
@@ -3428,6 +3468,10 @@ public class ReplicationBrokerStopTest extends ReplicationTestCase
           else if (msg instanceof AckMsg)
           {
             lastAck = (AckMsg) msg;
+          }
+          else if (msg instanceof WindowMsg)
+          {
+            returnedWindowCredits.add(((WindowMsg) msg).getNumAck());
           }
           else if (msg instanceof ReplicaOfflineMsg)
           {

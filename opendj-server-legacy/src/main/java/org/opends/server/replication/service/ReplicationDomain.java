@@ -4028,7 +4028,7 @@ public abstract class ReplicationDomain
    */
   protected void processUpdateDone(UpdateMsg msg, String replayErrorMsg)
   {
-    broker.updateWindowAfterReplay();
+    msg.returnWindowCredit();
 
     if (msg.isAssured())
     {

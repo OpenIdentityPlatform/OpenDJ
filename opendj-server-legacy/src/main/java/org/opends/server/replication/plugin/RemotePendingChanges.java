@@ -321,13 +321,14 @@ final class RemotePendingChanges
       }
       if (listed.isQueuedForReplay())
       {
-        // Keep the queue position, but complete for the latest delivery's assured mode.
-        // This changes in-memory ack metadata only; the received message's cached wire
+        // Keep the queue position and return the latest delivery's acknowledgement and credit.
+        // This changes in-memory replay metadata only; the received message's cached wire
         // encoding is stale and must not be reused to publish this message.
         final LDAPUpdateMsg accepted = listed.getLDAPUpdateMsg();
         accepted.setAssured(update.isAssured());
         accepted.setAssuredMode(update.getAssuredMode());
         accepted.setAcknowledgementSender(update.getAcknowledgementSender());
+        accepted.setWindowCreditReturn(update.getWindowCreditReturn());
         accepted.setSafeDataLevel(update.getSafeDataLevel());
         return Admission.QUEUED_DUPLICATE;
       }
