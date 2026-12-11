@@ -24,6 +24,7 @@ Copyright 2026 3A Systems, LLC.
 [abstract]
 Release information for Open Identity Platform OpenDJ, including requirements, selected changes, upgrade considerations and the full history of published GitHub release notes.
 
+include::./release-5.2.1.adoc[]
 include::./release-5.2.0.adoc[]
 include::./requirements-and-upgrade.adoc[]
 include::./release-history.adoc[]

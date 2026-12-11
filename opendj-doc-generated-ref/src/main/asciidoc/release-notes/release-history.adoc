@@ -33,9 +33,149 @@ ifdef::env-site[]
 anchor:release-history[]
 endif::[]
 
-The following sections reproduce the full descriptions of all 69 published link:https://github.com/OpenIdentityPlatform/OpenDJ/releases[GitHub releases], from 4.0.1 through 5.2.0, as retrieved on 6 November 2026. Release dates are the GitHub publication dates in UTC. The original release records also provide downloads and may be updated after this snapshot.
+The following sections reproduce the full descriptions of all 70 published link:https://github.com/OpenIdentityPlatform/OpenDJ/releases[GitHub releases], from 4.0.1 through 5.2.1. The snapshot was last updated on 10 December 2026. Release dates are the GitHub publication dates in UTC. The original release records also provide downloads and may be updated after this snapshot.
 
 Some early release descriptions contain only a commit range; those descriptions are retained as published.
+
+[#history-5-2-1]
+=== OpenDJ 5.2.1
+
+Published: 2026-12-10 (UTC). link:https://github.com/OpenIdentityPlatform/OpenDJ/releases/tag/5.2.1[Original release notes and downloads].
+
+==== Sponsors
+
+Support this project by becoming a sponsor. Your logo will show up here with a link to your website. https://opencollective.com/OpenDJ/tiers[Become a sponsor {release-heart}]
+
+ifdef::backend-html5[]
+https://opencollective.com/OpenDJ/tiers[image:https://opencollective.com/OpenDJ/sponsors.svg?width=890[Sponsors]]
+endif::[]
+ifndef::backend-html5[]
+link:https://opencollective.com/OpenDJ/sponsors.svg?width=890[Sponsors]
+endif::[]
+
+==== What's Changed
+
+* GHSA-xc73-7mmw-9j73 TLS connection handling allows unauthenticated denial of service through heap exhaustion. Thanks https://github.com/kwakczuszka[@kwakczuszka],https://github.com/maximthomas[@maximthomas] {release-heart}
+* GHSA-6245-2mhf-cf43 key exchange can expose encryption and integrity keys before authentication. Thanks https://github.com/alex-sc[@alex-sc],https://github.com/maximthomas[@maximthomas] {release-heart}
+* GHSA-qg48-jrwp-c9w6 LDAP authorization bypass can disclose restricted server configuration. Thanks https://github.com/alex-sc[@alex-sc],https://github.com/maximthomas[@maximthomas] {release-heart}
+* GHSA-9f4w-hf9g-rq5j LDAP distinguished name processing allows unauthenticated denial of service. Thanks https://github.com/alex-sc[@alex-sc],https://github.com/maximthomas[@maximthomas] {release-heart}
+* GHSA-h65f-46c9-36wm LDAP response handling allows unauthenticated denial of service. Thanks https://github.com/alex-sc[@alex-sc],https://github.com/maximthomas[@maximthomas] {release-heart}
+* GHSA-fv3c-vjpv-2mr8 SASL DIGEST-MD5 failures bypass the account lockout threshold. Thanks https://github.com/vivek4270[@vivek4270],https://github.com/maximthomas[@maximthomas] {release-heart}
+* GHSA-mq79-2cfj-fm72 HTTP Basic bypasses mandatory password changes for REST access. Thanks https://github.com/vivek4270[@vivek4270],https://github.com/maximthomas[@maximthomas] {release-heart}
+* GHSA-7xqx-5jj2-jvj9 OAuth 2.0 REST authorization bypasses account restrictions. Thanks https://github.com/vivek4270[@vivek4270],https://github.com/maximthomas[@maximthomas] {release-heart}
+* GHSA-rc26-cr5f-2mf9 delegated task scheduling bypasses replication privilege checks. Thanks https://github.com/vivek4270[@vivek4270],https://github.com/maximthomas[@maximthomas] {release-heart}
+* GHSA-vfxf-p2vg-vpvx Subtree Delete bypasses per-entry delete permissions. Thanks https://github.com/rix4uni[@rix4uni],https://github.com/maximthomas[@maximthomas] {release-heart}
+* Bump the github-actions group with 4 updates by link:https://github.com/dependabot[@dependabot&#91;bot&#93;] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1234
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1231[#1231]] Set up the JDK of the release for the CodeQL Java analysis, so that its results no longer follow the default JDK of the runner image by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1232
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1229[#1229]] Look for java on the PATH of the caller in upgrade, before it narrows PATH to /bin:/usr/bin by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1230
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1238[#1238]] Leave out of the Docker images what only AWT needs: the headless JRE on alpine, no fontconfig, freetype or brotli on the default image by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1239
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1241[#1241]] Log the benign aborts of a replication handshake as warnings: the cross connection timeout (145) and a peer which went away (178, 179) by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1242
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1208[#1208]] Restart a directory server during the load of the replication convergence run, in rows of its own by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1233
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1235[#1235]] [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1236[#1236]] [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1240[#1240]] Replication: no mismatch warning for a peer without a generation ID, and tell the peers the one taken from a TopologyMsg or an update by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1237
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1247[#1247]] Wait for the join of the restarted replication server before the joins on empty volumes of the Docker replication test by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1249
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1245[#1245]] Do not report a peer as badly disconnected when a ServerWriter fails to write to a session this side has closed by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1248
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1252[#1252]] Go back to the changelog when the queue of a following handler dropped changes while its writer waited on it by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1253
+* Bump docker/login-action from 4.6.0 to 4.7.0 in the github-actions group by link:https://github.com/dependabot[@dependabot&#91;bot&#93;] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1255
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1256[#1256]] Remove incomplete changelog records completely during crash recovery by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1257
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1250[#1250]] Report unexpected replication stream EOF as a bad disconnection by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1254
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1259[#1259]] Avoid heartbeat send errors during local connection shutdown by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1260
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1246[#1246]] Keep the messages of the last local changes, and have a recovery publish the changes done before it began from them, as they were done by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1251
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1262[#1262]] Avoid monitor reply errors during local connection shutdown by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1263
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1261[#1261]] Close JMX RMI connector sockets on shutdown by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1264
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1265[#1265]] Avoid monitor request errors during local connection shutdown by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1266
+* Fix JMX port-release test race on Linux by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1267
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1130[#1130]] Add Getting Started, Release Notes and wiki How-To guides by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1268
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1273[#1273]] Fix expected CSN list race in HistoricalCsnOrderingTest by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1274
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1269[#1269]] Preserve replay order across duplicate replication deliveries by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1270
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1271[#1271]] Validate cross-guide AsciiDoc xrefs in CI by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1272
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1275[#1275]] Fix Release Notes and Getting Started page titles by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1276
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1268[#1268]] Remove applied wiki migration patch by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1277
+* [link:https://github.com/OpenIdentityPlatform/commons/issues/325[#325]] Upgrade Central publishing plugin and remove Maven 3.9 pin by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1278
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1208[#1208]] Test directory and replication server crashes and restarts by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1244
+* Bump the github-actions group with 3 updates by link:https://github.com/dependabot[@dependabot&#91;bot&#93;] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1281
+* docs: add full GitHub release history to release notes by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1280
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1285[#1285]] Test the administration connector after MSI upgrade by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1286
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1289[#1289]] Make temporary directory checks portable to ksh93 by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1291
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1287[#1287]] Complete large TLS handshakes without blocking writes by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1290
+* Bump the github-actions group with 6 updates by link:https://github.com/dependabot[@dependabot&#91;bot&#93;] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1294
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1297[#1297]] Document Memory backend configuration and lifecycle by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1299
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1296[#1296]] Document LDIF backend configuration and proxy suffix limitations by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1298
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1303[#1303]] Wait for both sides of replication initialization by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1304
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1305[#1305]] Wait for replication generation IDs to converge by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1306
+* Document subordinate backends in the administration guide by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1302
+* Validate and simplify OpenDJ guides by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1313
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1310[#1310]] Limit OpenDJ helper JVM heaps by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1312
+* Bump actions/setup-java from 6.2.0 to 6.3.0 in the github-actions group by link:https://github.com/dependabot[@dependabot&#91;bot&#93;] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1320
+* Close the OAuth2 token directory stream after checks by https://github.com/prthakre[@prthakre] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1315
+* Close extension jars and manifests read by ConfigurationFramework by https://github.com/prthakre[@prthakre] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1314
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1318[#1318]] Wait for Unix startup and shutdown in the shell by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1319
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1307[#1307]] Load the Docker administration certificate from a mounted Secret by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1308
+* Pin bcutil-fips to stabilize Maven dependency resolution by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1323
+* Run MSI tests after the Maven build matrix by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1325
+* Fix the Subordinate Backends page title by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1321
+* Document LDAP alias dereferencing in the administration guide by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1322
+* Document LDAP transactions (RFC 5805) in the administration guide by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1324
+* Add diagnostics for the CI replication test by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1327
+* Start the Docker bootstrap server after setup exits by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1326
+* Close LDAP listener channels that fail to bind by https://github.com/prthakre[@prthakre] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1316
+* Wait for replica registration before starting test imports by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1328
+* Upgrade Testcontainers for Docker Engine compatibility by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1331
+* Send dsreplication diagnostics to stderr by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1330
+* Speed up Linux precommit integration tests by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1329
+* Stop Cassandra and Postgres after LDAP CI tests by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1332
+* Expand LDAP SDK usage examples and catalog by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1334
+* Fix timing races in replication recovery tests by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1333
+* Use commons 3.2.3 to pick up the nullable type fix in the OpenAPI transformer and Guava 33.7.2 against CVE-2026-102554 by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1243
+* Allow issue/ and feature/ branches in CI workflows by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1335
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/807[#807]] Preserve concurrent LDAP persistent search notifications by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1345
+* Fix assured replication tests with interleaved topology messages by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1344
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1208[#1208]] Try a discovery responder before declaring replication isolation by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1343
+* Bump the github-actions group with 3 updates by link:https://github.com/dependabot[@dependabot&#91;bot&#93;] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1340
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/278[#278]] Publish missing ADS instance certificates after replication starts by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1338
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/451[#451]] Preserve 64-bit replication monitoring counts by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1337
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/487[#487]] Suggest a truststore path and read its PIN in dsreplication by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1336
+* Document phpLDAPadmin Docker setup and delegated access by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1342
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1208[#1208]] Preserve replication history during scaling, recovery and shutdown by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1282
+* Retry Alpine package operations and reuse repository indexes by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1347
+* Wait for replication monitor counters in ProtocolWindowTest by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1348
+* Bound replication server discovery during failover by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1346
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1208[#1208]] Retry the discovery responder before declaring replication isolation by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1349
+* Preserve LDAP Search response order across Bind by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1350
+* Prevent duplicate changelog cursors during replica publication by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1352
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1208[#1208]] Use the active writer's replication server for combined scale checkpoints by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1351
+* Stabilize replication failover and heartbeat timeout tests by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1353
+* Recognize recovered startup timeouts on rolling replication servers by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1354
+* Preserve prefetched changelog updates when switching to the live queue by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1355
+* Preserve replication message order when the session publisher is interrupted by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1356
+* Verify offline CSN gaps and diagnose writer stalls in scale convergence CI by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1357
+* Keep replication sessions open when a caller is interrupted while queueing a message by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1358
+* Bump softprops/action-gh-release from 3.0.4 to 3.0.5 in the github-actions group by link:https://github.com/dependabot[@dependabot&#91;bot&#93;] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1361
+* Wait for replica registration in InitOnLineTest by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1360
+* Stabilize replication recovery in the broker stop test by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1359
+* Complete replication peer stop exchanges during shutdown by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1362
+* Prevent slow replication handshakes from blocking failover by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1363
+* Wait for replication changelog readers during shutdown by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1364
+* Avoid replaying confirmed changelog history after RS handoff by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1365
+* Trace CSN allocations during combined replication restarts by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1366
+* Close changelog cursors after replication read failures by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1367
+* Retry the preferred replication server after reconfiguration by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1368
+* Wait for replication session teardown before reconnecting by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1369
+* Increase the combined scale-empty convergence time budget by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1370
+* Fix race in LDAP Bind response ordering test by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1371
+* Preserve replication sessions during topology joins by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1372
+
+*Full Changelog*: https://github.com/OpenIdentityPlatform/OpenDJ/compare/5.2.0\...5.2.1
+
+==== Backers
+
+Thank you to all our backers! https://opencollective.com/OpenDJ/tiers[Become a backer 🙏]
+
+ifdef::backend-html5[]
+https://opencollective.com/OpenDJ/tiers[image:https://opencollective.com/OpenDJ/backers.svg?width=890[Backers]]
+endif::[]
+ifndef::backend-html5[]
+link:https://opencollective.com/OpenDJ/backers.svg?width=890[Backers]
+endif::[]
 
 [#history-5-2-0]
 === OpenDJ 5.2.0

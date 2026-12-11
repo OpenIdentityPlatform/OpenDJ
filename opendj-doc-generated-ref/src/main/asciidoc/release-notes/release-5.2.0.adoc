@@ -27,7 +27,7 @@ endif::[]
 
 OpenDJ 5.2.0 was published on 21 October 2026. These notes describe that released version. Documentation built from a development branch can also describe changes intended for a later release; a `SNAPSHOT` build is not a published release.
 
-The link:https://github.com/OpenIdentityPlatform/OpenDJ/releases/tag/5.2.0[5.2.0 release record] is the authoritative list of release assets and changes. The link:https://github.com/OpenIdentityPlatform/OpenDJ/compare/5.1.2...5.2.0[complete comparison with 5.1.2] provides the corresponding source history. For newer releases, consult the link:https://github.com/OpenIdentityPlatform/OpenDJ/releases[release list].
+The link:https://github.com/OpenIdentityPlatform/OpenDJ/releases/tag/5.2.0[5.2.0 release record] is the authoritative list of release assets and changes. The link:https://github.com/OpenIdentityPlatform/OpenDJ/compare/5.1.2\...5.2.0[complete comparison with 5.1.2] provides the corresponding source history. For newer releases, consult the link:https://github.com/OpenIdentityPlatform/OpenDJ/releases[release list].
 
 === Selected Changes
 
@@ -39,7 +39,7 @@ The release includes the following changes, among others:
 * Docker improvements for arbitrary user IDs in group 0, secret handling, health checks, background replication joining and upgrades from a released image.
 * REST to LDAP fixes for HTTP Basic credentials and bind templates, and reloading file-based key stores and trust stores when their files change.
 
-See xref:./release-history.adoc#history-5-2-0[the full 5.2.0 release notes] for individual fixes and their pull requests.
+See xref:release-history.adoc#history-5-2-0[the full 5.2.0 release notes] for individual fixes and their pull requests.
 
 === Distributions
 
@@ -63,4 +63,4 @@ The release provides the following assets:
 
 The project also publishes the link:https://hub.docker.com/r/openidentityplatform/opendj/[OpenDJ Docker image]. See xref:../install-guide/chap-install.adoc#install-docker[Running OpenDJ in Docker] for image variants, configuration and persistent data.
 
-Before installation or upgrade, read xref:./requirements-and-upgrade.adoc[Requirements and Upgrade Considerations]. For a first evaluation, follow xref:../getting-started/first-steps.adoc[Your First Directory].
+Before installation or upgrade, read xref:requirements-and-upgrade.adoc#release-requirements[Requirements and Upgrade Considerations]. For a first evaluation, follow xref:../getting-started/first-steps.adoc[Your First Directory].

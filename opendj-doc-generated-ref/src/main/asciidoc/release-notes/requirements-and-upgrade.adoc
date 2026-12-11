@@ -27,7 +27,7 @@ endif::[]
 
 === Java and Installation Environment
 
-OpenDJ 5.2.0 requires Java 11 or later. This is the minimum in the link:https://github.com/OpenIdentityPlatform/OpenDJ/blob/5.2.0/README.md[release README]; the server ZIP does not supply a Java runtime. The Docker image supplies its own Java environment.
+OpenDJ 5.2.1 requires Java 11 or later. Install Java separately when using the server ZIP. The Docker image supplies its own Java environment. See the link:https://github.com/OpenIdentityPlatform/OpenDJ/blob/5.2.1/README.md[release README].
 
 Install with an operating-system account that can write the server's configuration, database and logs. Ensure the selected listener ports are available and the server host name resolves as intended. Choose memory, disk space and file-descriptor limits for the size of your directory and workload; the small Getting Started exercise is not production sizing guidance. See xref:../install-guide/chap-install.adoc#before-you-install[Preparing For Installation] and xref:../admin-guide/chap-tuning.adoc[Tuning Servers].
 
@@ -48,7 +48,7 @@ The `upgrade` tool updates configuration and data for the new binaries. With `--
 
 === Compatibility Checks
 
-* Move installations using Java older than 11 to a suitable runtime before running OpenDJ 5.2.0. Check `OPENDJ_JAVA_HOME`, `OPENDJ_JAVA_BIN` and configured Java properties if different tools select different runtimes.
+* Move installations using Java older than 11 to a suitable runtime before running OpenDJ 5.2.1. Check `OPENDJ_JAVA_HOME`, `OPENDJ_JAVA_BIN` and configured Java properties if different tools select different runtimes.
 * For upgrades from releases before 5.2.0, check stored DNs and access control instructions as described in xref:../install-guide/chap-upgrade.adoc#upgrade-dn-parsing[To Check Stored DNs When Upgrading From a Release Before 5.2.0]. An ACI whose DN has other content after an RDN puts the server into lockdown mode after the upgrade; a global ACI of that form stops the server from starting. DN-syntax values written with `;` need their equality indexes verified and rebuilt where necessary. The upgrade runs this index verification by default; review its warnings for skipped backends or indexes that still need attention.
 * The JMX names of monitor MBeans whose RDN value holds characters other than letters, digits and spaces change in 5.2.0: these characters are now percent-encoded. Update exporter rules and monitoring checks that match the old names; see xref:../install-guide/chap-upgrade.adoc#upgrade-dn-parsing[the DN parsing and monitor name changes].
 * For ZIP upgrades from releases before 5.1.2, review the stale `lib/org.openidentityplatform.opendj.opendj-server-legacy.jar` warning in the xref:../install-guide/chap-upgrade.adoc#upgrade-zip[ZIP upgrade procedure]. Unpacking an archive does not remove obsolete files.
