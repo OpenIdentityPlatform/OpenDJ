@@ -13,6 +13,7 @@
   information: "Portions Copyright [year] [name of copyright owner]".
 
   Copyright 2013-2016 ForgeRock AS.
+  Portions Copyright 2026 3A Systems, LLC.
 -->
 <project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
     <modelVersion>4.0.0</modelVersion>
@@ -132,11 +133,14 @@
                             org.glassfish.grizzly;version="${osgi.grizzly.import.version}",
                             org.glassfish.grizzly.attributes;version="${osgi.grizzly.import.version}",
                             org.glassfish.grizzly.filterchain;version="${osgi.grizzly.import.version}",
+                            org.glassfish.grizzly.impl;version="${osgi.grizzly.import.version}",
                             org.glassfish.grizzly.memory;version="${osgi.grizzly.import.version}",
+                            org.glassfish.grizzly.nio;version="${osgi.grizzly.import.version}",
                             org.glassfish.grizzly.nio.transport;version="${osgi.grizzly.import.version}",
                             org.glassfish.grizzly.ssl;version="${osgi.grizzly.import.version}",
                             org.glassfish.grizzly.strategies;version="${osgi.grizzly.import.version}",
                             org.glassfish.grizzly.threadpool;version="${osgi.grizzly.import.version}",
+                            org.glassfish.grizzly.utils;version="${osgi.grizzly.import.version}",
                             *
                         </Import-Package>
                         <!-- Export only public APIs of this module-->
