@@ -120,7 +120,9 @@ public class TaskBackendTestCase
     backend.addEntry(entry, addOperationWithPrivilege(null));
     try
     {
-      assertEquals(TasksTestCase.getTask(entry.getName()).getTaskState(), TaskState.CANCELED_BEFORE_STARTING);
+      Task task = TasksTestCase.getTask(entry.getName());
+      assertEquals(task.getTaskState(), TaskState.CANCELED_BEFORE_STARTING);
+      assertTrue(task.getCompletionTime() > 0, "A cancelled task needs a completion time for retention");
     }
     finally
     {
