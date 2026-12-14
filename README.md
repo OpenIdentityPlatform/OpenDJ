@@ -21,6 +21,7 @@ An open source, lightweight, embeddable directory that can easily share real-tim
 * Multi Master replication for high availability
 
 As well as the expected LDAP access OpenDJ lets you access directory data as JSON resources over HTTP making it super convenient for web and phone apps.
+<a href="https://opencollective.com/OpenDJ/tiers" target="_blank"><img src="https://opencollective.com/OpenDJ/sponsors.svg?width=890"></a>
 
 ## License
 This project is licensed under the Common Development and Distribution License (CDDL). The following text applies to 
@@ -76,11 +77,4 @@ Thank you to all our backers! [Become a backer 🙏](https://opencollective.com/
 
 <a href="https://opencollective.com/OpenDJ/tiers" target="_blank">
  <img src="https://opencollective.com/OpenDJ/backers.svg?width=890">
-</a>
-
-## Sponsors
-Support this project by becoming a sponsor. Your logo will show up here with a link to your website. [Become a sponsor ❤️](https://opencollective.com/OpenDJ/tiers)
-
-<a href="https://opencollective.com/OpenDJ/tiers" target="_blank">
- <img src="https://opencollective.com/OpenDJ/sponsors.svg?width=890">
 </a>
