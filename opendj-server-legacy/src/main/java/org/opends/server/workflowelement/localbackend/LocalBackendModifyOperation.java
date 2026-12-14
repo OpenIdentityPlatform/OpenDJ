@@ -89,7 +89,8 @@ import static org.opends.server.types.AbstractOperation.*;
 import static org.opends.server.types.AccountStatusNotificationType.*;
 import static org.opends.server.util.ServerConstants.*;
 import static org.opends.server.util.StaticUtils.*;
-import static org.opends.server.workflowelement.localbackend.LocalBackendWorkflowElement.*;
+import static org.opends.server.api.Backend.*;
+import static org.opends.server.workflowelement.localbackend.LocalBackendWorkflowElement.findMatchedDN;
 
 /** This class defines an operation used to modify an entry in a local backend of the Directory Server. */
 public class LocalBackendModifyOperation
