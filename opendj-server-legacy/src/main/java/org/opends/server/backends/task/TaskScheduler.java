@@ -368,7 +368,7 @@ public class TaskScheduler
         }
         else
         {
-          completedTasks.add(task);
+          addCompletedTask(task);
         }
       }
       else
@@ -656,16 +656,14 @@ public class TaskScheduler
 
     try
     {
-      completedTasks.add(completedTask);
       runningTasks.remove(completedTask);
 
-      // If the task never ran set its completion
-      // time here explicitly so that it can be
-      // correctly evaluated for retention later.
+      // Set a missing completion time before adding the task to the sorted set.
       if (completedTask.getCompletionTime() == -1)
       {
         completedTask.setCompletionTime(TimeThread.getTime());
       }
+      completedTasks.add(completedTask);
     }
     finally
     {
