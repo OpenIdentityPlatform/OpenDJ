@@ -44,10 +44,13 @@ start_server() { # <name> <role> [<docker run option>...]
     java_args="$java_args -Dorg.opends.server.replication.csnTraceDirectory=/opt/opendj/data/csn-trace -Dorg.opends.server.replication.csnTraceToken=$token -Dorg.opends.server.replication.csnTraceTokenFile=/opt/opendj/data/csn-trace-token-$token"
   fi
   docker volume create "vol-$name" >/dev/null || return 1
+  # Keep bc-fips off RDSEED during setup and startup (#1161). Bootstrap clears
+  # OPENDJ_JAVA_ARGS before start-ds, so pass the flag through JAVA_TOOL_OPTIONS.
   docker run -d --network $NETWORK --name "$name" --hostname "$name" "${monitor_port[@]}" "${timing[@]}" \
     -v "vol-$name:/opt/opendj/data" \
     -e ROOT_PASSWORD="$ROOT_PASSWORD" -e ADD_BASE_ENTRY="--addBaseEntry" \
     -e OPENDJ_JAVA_ARGS="$java_args" \
+    -e JAVA_TOOL_OPTIONS=-Dorg.bouncycastle.native.cpu_variant=java \
     -e OPENDJ_REPLICATION_TYPE=simple -e REPLICATION_ROLE="$role" -e REPLICATION_PEERS="$PEERS" \
     -e REPLICATION_RETRY_INTERVAL=3 \
     "$@" "$IMAGE" >/dev/null || return 1
