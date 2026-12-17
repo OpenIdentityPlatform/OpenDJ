@@ -45,7 +45,19 @@ done
 (
   OUT=$(mktemp -d); trap 'rm -rf "$OUT"' EXIT
   . "$HERE/topology-up.sh"
-  docker() { printf '%s\n' "$*" >>"$OUT/calls"; }
+  docker() {
+    printf '%s\n' "$*" >>"$OUT/calls"
+    [ "$1" = run ] || return 0
+    # The call log cannot distinguish two arguments from one quoted string.
+    while [ "$#" -ge 2 ]; do
+      if [ "$1" = -e ] && [ "$2" = 'JAVA_TOOL_OPTIONS=-Dorg.bouncycastle.native.cpu_variant=java' ]; then
+        return 0
+      fi
+      shift
+    done
+    echo "$DISTURBANCE: docker run lost the bc-fips RDSEED workaround" >&2
+    return 1
+  }
   NETWORK=test ROOT_PASSWORD=password SERVER_JAVA_ARGS=-server IMAGE=test PEERS=d0,d1
   DISTURBANCE=scale-kept; start_server d0 combined
   grep -F -- '-p 127.0.0.1::4444' "$OUT/calls" >/dev/null || { echo 'scale admin port is not loopback-published' >&2; exit 1; }
