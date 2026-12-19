@@ -94,13 +94,10 @@ import org.testng.annotations.Test;
  * point: what it pins is that the answer without a session left something for the session
  * to close, which holds wherever the session is reported from.
  * <p>
- * Every test configures the peer it drives, and creates the domain it drives it for, before
- * anything is reported. The connect thread runs {@code retainAll} against the configured
- * peers and the domains of the pass on every pass, so a peer or a domain it does not see
- * has whatever was recorded for it cleared about once a second -- which is a record the
- * test is not allowed to rely on. Where a record is made from the test thread rather than
- * by the connect thread, one whole pass is waited for as well, so that no pass which
- * started before the domain existed is still holding a snapshot without it.
+ * Tests that track outages with the connect thread running configure the peer and
+ * create its domain first. On each pass, {@code retainAll} clears records for peers
+ * and domains missing from that pass. Before recording a failure from the test thread,
+ * these tests wait for a full pass so that an earlier snapshot cannot erase the record.
  */
 @SuppressWarnings("javadoc")
 public class ReplicationServerConnectFailureTest extends ReplicationTestCase
@@ -670,7 +667,15 @@ public class ReplicationServerConnectFailureTest extends ReplicationTestCase
       listener.setSoTimeout(SOCKET_TIMEOUT_MS);
       final Future<List<Integer>> clients = peerThread.submit(() -> rejectTlsHandshakes(listener, 3));
       rs = new ReplicationServer(new ReplServerFakeConfiguration(
-          ports[0], "replicationServerTlsAttemptDb", 0, RS_ID, 0, 100, newTreeSet()));
+          ports[0], "replicationServerTlsAttemptDb", 0, RS_ID, 0, 100, newTreeSet()))
+      {
+        @Override
+        void runConnect()
+        {
+          // The test drives all three attempts. A background pass would clear the
+          // unconfigured peer's failure, causing the next attempt to warn again.
+        }
+      };
       final ReplicationServer caller = rs;
       final List<String> records = errorLogRecordsOf(() -> {
         System.clearProperty(TRACE_TLS_FAILURES);
