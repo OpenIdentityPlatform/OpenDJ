@@ -12,6 +12,7 @@
  * information: "Portions Copyright [year] [name of copyright owner]".
  *
  * Copyright 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.protocols.http.authz;
 
@@ -22,6 +23,8 @@ import static org.forgerock.http.handler.HttpClientHandler.OPTION_SSL_ENABLED_PR
 import static org.forgerock.http.handler.HttpClientHandler.OPTION_TRUST_MANAGERS;
 import static org.forgerock.opendj.rest2ldap.authz.Authorization.newConditionalOAuth2ResourceServerFilter;
 import static org.forgerock.opendj.rest2ldap.authz.ConditionalFilters.newConditionalFilter;
+import static org.forgerock.util.Utils.closeSilently;
+import static org.opends.messages.ConfigMessages.ERR_CONFIG_OAUTH2_CONFIG_ERROR;
 import static org.opends.messages.ConfigMessages.ERR_CONFIG_OAUTH2_INVALID_JSON_POINTER;
 import static org.opends.server.core.DirectoryServer.getIdentityMapper;
 import static org.opends.server.core.DirectoryServer.getKeyManagerProvider;
@@ -32,6 +35,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
+import org.forgerock.http.HttpApplicationException;
+import org.forgerock.http.handler.HttpClientHandler;
 import org.forgerock.http.oauth2.AccessTokenException;
 import org.forgerock.http.oauth2.AccessTokenInfo;
 import org.forgerock.http.oauth2.AccessTokenResolver;
@@ -68,6 +73,7 @@ abstract class HttpOAuth2AuthorizationMechanism<T extends HTTPOauth2Authorizatio
   protected final T config;
   protected final ServerContext serverContext;
   private final ConditionalFilter delegate;
+  private HttpClientHandler httpClient;
 
   HttpOAuth2AuthorizationMechanism(T config, ServerContext serverContext) throws ConfigException
   {
@@ -85,6 +91,19 @@ abstract class HttpOAuth2AuthorizationMechanism<T extends HTTPOauth2Authorizatio
           config.dn(), config.getAuthzidJsonPointer(), e.getMessage()), e);
     }
 
+    try
+    {
+      delegate = newDelegate();
+    }
+    catch (ConfigException | RuntimeException | Error e)
+    {
+      close();
+      throw e;
+    }
+  }
+
+  private ConditionalFilter newDelegate() throws ConfigException
+  {
     AccessTokenResolver resolver = newAccessTokenResolver();
     if (config.isAccessTokenCacheEnabled())
     {
@@ -98,7 +117,7 @@ abstract class HttpOAuth2AuthorizationMechanism<T extends HTTPOauth2Authorizatio
 
     final ConditionalFilter oauth2Filter = newConditionalOAuth2ResourceServerFilter(
         "no_realm", config.getRequiredScope(), resolver, "u:{" + config.getAuthzidJsonPointer()+"}");
-    this.delegate = newConditionalFilter(
+    return newConditionalFilter(
         chainOf(oauth2Filter.getFilter(), new InternalProxyAuthzFilter(getIdentityMapper(config.getIdentityMapperDN()),
                                                                                          serverContext.getSchema())),
         oauth2Filter.getCondition());
@@ -112,7 +131,27 @@ abstract class HttpOAuth2AuthorizationMechanism<T extends HTTPOauth2Authorizatio
     return delegate;
   }
 
-  static Options toHttpOptions(DN trustManagerDN, DN keyManagerDN) throws ConfigException
+  final HttpClientHandler newHttpClient(DN trustManagerDN, DN keyManagerDN) throws ConfigException
+  {
+    try
+    {
+      httpClient = new HttpClientHandler(toHttpOptions(trustManagerDN, keyManagerDN));
+      return httpClient;
+    }
+    catch (HttpApplicationException e)
+    {
+      throw new ConfigException(ERR_CONFIG_OAUTH2_CONFIG_ERROR.get(config.dn(), e.getMessage()), e);
+    }
+  }
+
+  @Override
+  public final void close()
+  {
+    closeSilently(httpClient);
+    httpClient = null;
+  }
+
+  private static Options toHttpOptions(DN trustManagerDN, DN keyManagerDN) throws ConfigException
   {
     try
     {

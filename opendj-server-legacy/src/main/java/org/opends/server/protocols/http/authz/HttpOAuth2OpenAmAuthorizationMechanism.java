@@ -12,17 +12,15 @@
  * information: "Portions Copyright [year] [name of copyright owner]".
  *
  * Copyright 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.protocols.http.authz;
 
-import static org.opends.messages.ConfigMessages.ERR_CONFIG_OAUTH2_CONFIG_ERROR;
 import static org.opends.messages.ConfigMessages.ERR_CONFIG_OAUTH2_INVALID_URL;
 
 import java.net.URI;
 import java.net.URISyntaxException;
 
-import org.forgerock.http.HttpApplicationException;
-import org.forgerock.http.handler.HttpClientHandler;
 import org.forgerock.http.oauth2.AccessTokenResolver;
 import org.forgerock.http.oauth2.resolver.OpenAmAccessTokenResolver;
 import org.forgerock.opendj.config.server.ConfigException;
@@ -55,17 +53,8 @@ final class HttpOAuth2OpenAmAuthorizationMechanism extends
       throw new ConfigException(ERR_CONFIG_OAUTH2_INVALID_URL.get(
           config.dn(), config.getTokenInfoUrl(), e.getMessage()), e);
     }
-    try
-    {
-      return
-          new OpenAmAccessTokenResolver(
-              new HttpClientHandler(toHttpOptions(config.getTrustManagerProviderDN(),
-                                                  config.getKeyManagerProviderDN())),
-              TimeService.SYSTEM, config.getTokenInfoUrl());
-    }
-    catch (HttpApplicationException e)
-    {
-      throw new ConfigException(ERR_CONFIG_OAUTH2_CONFIG_ERROR.get(config.dn(), e.getMessage()), e);
-    }
+    return new OpenAmAccessTokenResolver(
+        newHttpClient(config.getTrustManagerProviderDN(), config.getKeyManagerProviderDN()),
+        TimeService.SYSTEM, config.getTokenInfoUrl());
   }
 }

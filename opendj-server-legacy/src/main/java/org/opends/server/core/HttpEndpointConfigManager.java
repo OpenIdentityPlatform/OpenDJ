@@ -12,12 +12,14 @@
  * information: "Portions Copyright [year] [name of copyright owner]".
  *
  * Copyright 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.core;
 
 import static org.forgerock.http.routing.RouteMatchers.requestUriMatcher;
 import static org.forgerock.opendj.rest2ldap.authz.Authorization.newAuthorizationFilter;
 import static org.forgerock.util.Reject.checkNotNull;
+import static org.forgerock.util.Utils.closeSilently;
 import static org.opends.messages.ConfigMessages.ERR_CONFIG_HTTPENDPOINT_CONFLICTING_AUTHZ_DN;
 import static org.opends.messages.ConfigMessages.ERR_CONFIG_HTTPENDPOINT_INITIALIZATION_FAILED;
 import static org.opends.messages.ConfigMessages.ERR_CONFIG_HTTPENDPOINT_INVALID_AUTHZ_DN;
@@ -94,6 +96,11 @@ public class HttpEndpointConfigManager implements ConfigurationChangeListener<HT
     this.auhtzFilterManager = new AuthorizationMechanismManager();
     this.router = serverContext.getHTTPRouter();
     this.startedApplications = new HashMap<>();
+  }
+
+  void closeAuthorizationMechanisms()
+  {
+    auhtzFilterManager.close();
   }
 
   /**
@@ -319,6 +326,12 @@ public class HttpEndpointConfigManager implements ConfigurationChangeListener<HT
       return endpointAuthzMechanisms;
     }
 
+    private void close()
+    {
+      closeSilently(authzFilters.values());
+      authzFilters.clear();
+    }
+
     private void rebindStartedApplications(DN authorizationFilterDN, ConfigChangeResult ccr)
     {
       final RootCfg rootConfiguration = serverContext.getRootConfig();
@@ -332,9 +345,18 @@ public class HttpEndpointConfigManager implements ConfigurationChangeListener<HT
             final Pair<HttpApplication, Handler> startedApplication = startedApplications.get(configuration.dn());
             if (startedApplication != null)
             {
-              bindApplication(getFilters(configuration.dn(), configuration.getAuthorizationMechanismDNs()),
-                              startedApplication.getSecond(),
-                              configuration.getBasePath());
+              try
+              {
+                bindApplication(getFilters(configuration.dn(), configuration.getAuthorizationMechanismDNs()),
+                                startedApplication.getSecond(),
+                                configuration.getBasePath());
+              }
+              catch (ConfigException e)
+              {
+                // The previous route still refers to the mechanism being retired.
+                router.addRoute(newRoute(configuration.getBasePath()), ErrorHandler.SERVICE_UNAVAILABLE);
+                throw e;
+              }
             }
           }
         }
@@ -357,24 +379,35 @@ public class HttpEndpointConfigManager implements ConfigurationChangeListener<HT
     @Override
     public ConfigChangeResult applyConfigurationDelete(HTTPAuthorizationMechanismCfg configuration)
     {
-      doConfigurationDelete(configuration);
-      final ConfigChangeResult ccr = new ConfigChangeResult();
-      rebindStartedApplications(configuration.dn(), ccr);
-      return ccr;
+      return replaceMechanism(configuration.dn(), null);
     }
 
-    private void doConfigurationDelete(HTTPAuthorizationMechanismCfg configuration)
+    private ConfigChangeResult replaceMechanism(DN dn, HttpAuthorizationMechanism<?> replacement)
     {
-      authzFilters.remove(configuration.dn());
+      final ConfigChangeResult ccr = new ConfigChangeResult();
+      final HttpAuthorizationMechanism<?> previous =
+          replacement == null ? authzFilters.remove(dn) : authzFilters.put(dn, replacement);
+      try
+      {
+        if (previous != null || replacement != null)
+        {
+          rebindStartedApplications(dn, ccr);
+        }
+        return ccr;
+      }
+      finally
+      {
+        closeSilently(previous);
+      }
     }
 
     @Override
     public boolean isConfigurationAddAcceptable(HTTPAuthorizationMechanismCfg configuration,
         List<LocalizableMessage> unacceptableReasons)
     {
-      try
+      try (HttpAuthorizationMechanism<?> mechanism = authzFilterFactory.newInstance(configuration))
       {
-        return authzFilterFactory.newInstance(configuration) != null;
+        return mechanism != null;
       }
       catch (InitializationException ie)
       {
@@ -386,22 +419,18 @@ public class HttpEndpointConfigManager implements ConfigurationChangeListener<HT
     @Override
     public ConfigChangeResult applyConfigurationAdd(HTTPAuthorizationMechanismCfg configuration)
     {
-      final ConfigChangeResult ccr = new ConfigChangeResult();
-      if (!configuration.isEnabled())
-      {
-        return ccr;
-      }
       try
       {
-        authzFilters.put(configuration.dn(), authzFilterFactory.newInstance(configuration));
-        rebindStartedApplications(configuration.dn(), ccr);
+        return replaceMechanism(configuration.dn(),
+            configuration.isEnabled() ? authzFilterFactory.newInstance(configuration) : null);
       }
       catch (InitializationException ie)
       {
+        final ConfigChangeResult ccr = new ConfigChangeResult();
         ccr.setResultCode(DirectoryServer.getCoreConfigManager().getServerErrorResultCode());
         ccr.addMessage(ie.getMessageObject());
+        return ccr;
       }
-      return ccr;
     }
 
     @Override
@@ -416,7 +445,6 @@ public class HttpEndpointConfigManager implements ConfigurationChangeListener<HT
     @Override
     public ConfigChangeResult applyConfigurationChange(HTTPAuthorizationMechanismCfg configuration)
     {
-      doConfigurationDelete(configuration);
       return applyConfigurationAdd(configuration);
     }
   }

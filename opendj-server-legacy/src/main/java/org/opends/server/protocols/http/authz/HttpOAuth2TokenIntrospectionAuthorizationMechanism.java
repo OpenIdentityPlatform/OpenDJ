@@ -12,18 +12,16 @@
  * information: "Portions Copyright [year] [name of copyright owner]".
  *
  * Copyright 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.protocols.http.authz;
 
 import static org.forgerock.opendj.rest2ldap.authz.Authorization.newRfc7662AccessTokenResolver;
-import static org.opends.messages.ConfigMessages.ERR_CONFIG_OAUTH2_CONFIG_ERROR;
 import static org.opends.messages.ConfigMessages.ERR_CONFIG_OAUTH2_INVALID_URL;
 
 import java.net.URI;
 import java.net.URISyntaxException;
 
-import org.forgerock.http.HttpApplicationException;
-import org.forgerock.http.handler.HttpClientHandler;
 import org.forgerock.http.oauth2.AccessTokenResolver;
 import org.forgerock.opendj.config.server.ConfigException;
 import org.forgerock.opendj.server.config.server.HTTPOauth2TokenIntrospectionAuthorizationMechanismCfg;
@@ -47,14 +45,10 @@ final class HttpOAuth2TokenIntrospectionAuthorizationMechanism extends
   {
     try
     {
+      URI url = new URI(config.getTokenIntrospectionUrl());
       return newRfc7662AccessTokenResolver(
-          new HttpClientHandler(toHttpOptions(config.getTrustManagerProviderDN(), config.getKeyManagerProviderDN())),
-          new URI(config.getTokenIntrospectionUrl()),
-          config.getClientId(), config.getClientSecret());
-    }
-    catch (HttpApplicationException e)
-    {
-      throw new ConfigException(ERR_CONFIG_OAUTH2_CONFIG_ERROR.get(config.dn(), e.getMessage()), e);
+          newHttpClient(config.getTrustManagerProviderDN(), config.getKeyManagerProviderDN()),
+          url, config.getClientId(), config.getClientSecret());
     }
     catch (URISyntaxException e)
     {
