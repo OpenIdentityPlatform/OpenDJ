@@ -15,20 +15,45 @@
  */
 package org.opends.server.protocols.http;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
+
 import static org.forgerock.opendj.adapter.server3x.Adapters.newRootConnectionFactory;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertTrue;
 
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.time.Instant;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
+
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+
+import org.forgerock.http.Filter;
+import org.forgerock.http.protocol.Request;
+import org.forgerock.http.protocol.Response;
+import org.forgerock.http.protocol.Status;
 
 import org.forgerock.opendj.ldap.Connection;
 import org.forgerock.opendj.ldap.DN;
 import org.forgerock.opendj.ldap.Entry;
 import org.forgerock.opendj.ldap.LinkedHashMapEntry;
+import org.forgerock.services.context.RootContext;
+import org.forgerock.util.promise.NeverThrowsException;
+import org.forgerock.util.promise.Promise;
 import org.opends.server.DirectoryServerTestCase;
 import org.opends.server.TestCaseUtils;
+import org.opends.server.core.ServerContext;
+import org.opends.server.protocols.http.authz.HttpAuthorizationMechanism;
+import org.opends.server.protocols.http.authz.HttpAuthorizationMechanismFactory;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -90,6 +115,173 @@ public class HttpOAuth2LifecycleTestCase extends DirectoryServerTestCase
       TestCaseUtils.restartServer();
     }
     assertStopped(replacement);
+  }
+
+  @DataProvider
+  public Object[][] tokenEndpoints()
+  {
+    // Both responses lack the required write scope, so the router should return 403 without a user lookup.
+    return new Object[][] {
+      { "HTTP OAuth2 OpenAM", "ds-cfg-openam-token-info-url",
+        "{\"access_token\":\"test\",\"scope\":[\"read\"],\"expires_in\":600}" },
+      { "HTTP OAuth2 Token Introspection (RFC7662)", "ds-cfg-oauth2-token-introspection-url",
+        "{\"active\":true,\"scope\":\"read\",\"exp\":" + Instant.now().plusSeconds(600).getEpochSecond() + "}" }
+    };
+  }
+
+  @Test(dataProvider = "tokenEndpoints")
+  public void keyManagerChangePreservesPendingLookup(String name, String urlAttribute, String json) throws Exception
+  {
+    CountDownLatch received = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    ExecutorService workers = Executors.newFixedThreadPool(2);
+    server.setExecutor(workers);
+    server.createContext("/old", exchange -> {
+      if (received.getCount() != 0)
+      {
+        received.countDown();
+        try
+        {
+          if (!release.await(10, TimeUnit.SECONDS))
+          {
+            throw new IOException("Timed out waiting for the configuration change");
+          }
+        }
+        catch (InterruptedException e)
+        {
+          Thread.currentThread().interrupt();
+          throw new IOException(e);
+        }
+      }
+      reply(exchange, json);
+    });
+    server.start();
+    try (Connection admin = newRootConnectionFactory().getConnection())
+    {
+      Set<Thread> before = dispatchers();
+      String dn = bindEndpoint(admin, name, urlAttribute, url(server, "/old"));
+      Set<Thread> original = awaitClient(before);
+      Promise<Response, NeverThrowsException> pending = lookup();
+      assertTrue(received.await(5, TimeUnit.SECONDS), "The original client did not send the lookup");
+
+      // Completing another lookup on the original client must not release the pending one.
+      assertInsufficientScope(lookup());
+      replace(admin, dn, "ds-cfg-key-manager-provider", "cn=Administration,cn=Key Manager Providers,cn=config");
+      assertInsufficientScope(lookup());
+      assertFalse(pending.isDone(), "The original lookup completed before the server replied");
+      release.countDown();
+      assertInsufficientScope(pending);
+      assertStopped(original);
+    }
+    finally
+    {
+      release.countDown();
+      server.stop(0);
+      workers.shutdownNow();
+      TestCaseUtils.restartServer();
+    }
+  }
+
+  @Test(dataProvider = "tokenEndpoints")
+  public void runningEndpointUsesNewUrl(String name, String urlAttribute, String json) throws Exception
+  {
+    AtomicInteger oldCalls = new AtomicInteger();
+    AtomicInteger newCalls = new AtomicInteger();
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext("/old", exchange -> {
+      oldCalls.incrementAndGet();
+      reply(exchange, json);
+    });
+    server.createContext("/new", exchange -> {
+      newCalls.incrementAndGet();
+      reply(exchange, json);
+    });
+    server.start();
+    try (Connection admin = newRootConnectionFactory().getConnection())
+    {
+      String dn = bindEndpoint(admin, name, urlAttribute, url(server, "/old"));
+      assertInsufficientScope(lookup());
+      assertEquals(oldCalls.get(), 1);
+      assertEquals(newCalls.get(), 0);
+
+      replace(admin, dn, urlAttribute, url(server, "/new"));
+      assertInsufficientScope(lookup());
+      assertEquals(oldCalls.get(), 1);
+      assertEquals(newCalls.get(), 1);
+    }
+    finally
+    {
+      server.stop(0);
+      TestCaseUtils.restartServer();
+    }
+  }
+
+  @Test(dataProvider = "mechanisms")
+  public void routeSelectedBeforeRetirementDoesNotReportAnInvalidToken(String name) throws Exception
+  {
+    ServerContext context = TestCaseUtils.getServerContext();
+    Filter selected;
+    try (HttpAuthorizationMechanism<?> mechanism = new HttpAuthorizationMechanismFactory(context)
+        .newInstance(context.getRootConfig().getHTTPAuthorizationMechanism(name)))
+    {
+      selected = mechanism.getFilter();
+    }
+
+    Response response = selected.filter(new RootContext(), tokenRequest(), (ctx, request) -> {
+      throw new AssertionError("A retired mechanism must not forward the request");
+    }).get(5, TimeUnit.SECONDS);
+    assertEquals(response.getStatus(), Status.SERVICE_UNAVAILABLE);
+  }
+
+  private static String bindEndpoint(Connection admin, String name, String urlAttribute, String url) throws Exception
+  {
+    String dn = "cn=" + name + SUFFIX;
+    replace(admin, dn, urlAttribute, url);
+    replace(admin, dn, "ds-cfg-enabled", "true");
+    replace(admin, "ds-cfg-base-path=/admin,cn=HTTP Endpoints,cn=config", "ds-cfg-http-authorization-mechanism", dn);
+    return dn;
+  }
+
+  private static void replace(Connection admin, String dn, String attribute, String value) throws Exception
+  {
+    admin.modify("dn: " + dn, "changetype: modify", "replace: " + attribute, attribute + ": " + value);
+  }
+
+  private static String url(HttpServer server, String path)
+  {
+    return "http://127.0.0.1:" + server.getAddress().getPort() + path;
+  }
+
+  private static void reply(HttpExchange exchange, String json) throws IOException
+  {
+    byte[] body = json.getBytes(UTF_8);
+    exchange.getRequestBody().readAllBytes();
+    exchange.getResponseHeaders().set("Content-Type", "application/json");
+    exchange.sendResponseHeaders(200, body.length);
+    try (OutputStream output = exchange.getResponseBody())
+    {
+      output.write(body);
+    }
+  }
+
+  private static Request tokenRequest() throws Exception
+  {
+    Request request = new Request().setMethod("GET").setUri("http://localhost/admin/");
+    request.getHeaders().put("Authorization", "Bearer test");
+    return request;
+  }
+
+  private static Promise<Response, NeverThrowsException> lookup() throws Exception
+  {
+    return TestCaseUtils.getServerContext().getHTTPRouter().handle(new RootContext(), tokenRequest());
+  }
+
+  private static void assertInsufficientScope(Promise<Response, NeverThrowsException> lookup) throws Exception
+  {
+    Response response = lookup.get(5, TimeUnit.SECONDS);
+    assertEquals(response.getStatus(), Status.FORBIDDEN);
+    assertTrue(response.getHeaders().getFirst("WWW-Authenticate").contains("insufficient_scope"));
   }
 
   @DataProvider
