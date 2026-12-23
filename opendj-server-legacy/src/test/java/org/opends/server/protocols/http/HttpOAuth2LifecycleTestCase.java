@@ -16,6 +16,7 @@
 package org.opends.server.protocols.http;
 
 import static org.forgerock.opendj.adapter.server3x.Adapters.newRootConnectionFactory;
+import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 
 import java.util.Set;
@@ -23,6 +24,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import org.forgerock.opendj.ldap.Connection;
+import org.forgerock.opendj.ldap.DN;
 import org.forgerock.opendj.ldap.Entry;
 import org.forgerock.opendj.ldap.LinkedHashMapEntry;
 import org.opends.server.DirectoryServerTestCase;
@@ -69,7 +71,7 @@ public class HttpOAuth2LifecycleTestCase extends DirectoryServerTestCase
   @Test
   public void replacementAndRestartReleasePreviousClients() throws Exception
   {
-    String dn = "cn=HTTP OAuth2 OpenAM" + SUFFIX;
+    DN dn = DN.valueOf("cn=HTTP OAuth2 OpenAM" + SUFFIX);
     Set<Thread> before = dispatchers();
     Set<Thread> replacement;
     try (Connection admin = newRootConnectionFactory().getConnection())
@@ -80,6 +82,7 @@ public class HttpOAuth2LifecycleTestCase extends DirectoryServerTestCase
           "ds-cfg-openam-token-info-url: http://localhost:8080/tokeninfo");
       assertStopped(first);
       replacement = awaitClient(before);
+      assertEquals(TestCaseUtils.getServerContext().getConfigurationHandler().getChangeListeners(dn).size(), 1);
     }
     finally
     {

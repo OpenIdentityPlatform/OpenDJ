@@ -296,8 +296,6 @@ public class HttpEndpointConfigManager implements ConfigurationChangeListener<HT
       {
         final HTTPAuthorizationMechanismCfg configuration =
             rootConfiguration.getHTTPAuthorizationMechanism(authorizationName);
-        configuration.addChangeListener(this);
-
         final ConfigChangeResult result = applyConfigurationAdd(configuration);
         if (!result.getResultCode().equals(ResultCode.SUCCESS))
         {
@@ -419,18 +417,8 @@ public class HttpEndpointConfigManager implements ConfigurationChangeListener<HT
     @Override
     public ConfigChangeResult applyConfigurationAdd(HTTPAuthorizationMechanismCfg configuration)
     {
-      try
-      {
-        return replaceMechanism(configuration.dn(),
-            configuration.isEnabled() ? authzFilterFactory.newInstance(configuration) : null);
-      }
-      catch (InitializationException ie)
-      {
-        final ConfigChangeResult ccr = new ConfigChangeResult();
-        ccr.setResultCode(DirectoryServer.getCoreConfigManager().getServerErrorResultCode());
-        ccr.addMessage(ie.getMessageObject());
-        return ccr;
-      }
+      configuration.addChangeListener(this);
+      return applyConfigurationChange(configuration);
     }
 
     @Override
@@ -445,7 +433,18 @@ public class HttpEndpointConfigManager implements ConfigurationChangeListener<HT
     @Override
     public ConfigChangeResult applyConfigurationChange(HTTPAuthorizationMechanismCfg configuration)
     {
-      return applyConfigurationAdd(configuration);
+      try
+      {
+        return replaceMechanism(configuration.dn(),
+            configuration.isEnabled() ? authzFilterFactory.newInstance(configuration) : null);
+      }
+      catch (InitializationException ie)
+      {
+        final ConfigChangeResult ccr = new ConfigChangeResult();
+        ccr.setResultCode(DirectoryServer.getCoreConfigManager().getServerErrorResultCode());
+        ccr.addMessage(ie.getMessageObject());
+        return ccr;
+      }
     }
   }
 
