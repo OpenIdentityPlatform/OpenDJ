@@ -169,7 +169,6 @@ abstract class HttpOAuth2AuthorizationMechanism<T extends HTTPOauth2Authorizatio
         pendingLookups++;
       }
 
-      // Release on handoff to LDAP or on rejection, including synchronous failures.
       // A successful handoff also completes the outer promise, so release only once.
       AtomicBoolean finished = new AtomicBoolean();
       Runnable release = () -> {
@@ -181,8 +180,16 @@ abstract class HttpOAuth2AuthorizationMechanism<T extends HTTPOauth2Authorizatio
       try
       {
         return filter.filter(context, request, (ctx, req) -> {
-          release.run();
-          return next.handle(ctx, req);
+          // The handler can retire this client synchronously on its own I/O thread.
+          // Keep the lookup counted until the handler returns its promise.
+          try
+          {
+            return next.handle(ctx, req);
+          }
+          finally
+          {
+            release.run();
+          }
         }).thenFinally(release);
       }
       catch (RuntimeException | Error e)

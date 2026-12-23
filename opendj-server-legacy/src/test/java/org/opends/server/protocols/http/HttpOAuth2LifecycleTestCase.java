@@ -17,6 +17,7 @@ package org.opends.server.protocols.http;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 
+import static org.forgerock.opendj.adapter.server3x.Adapters.newConnection;
 import static org.forgerock.opendj.adapter.server3x.Adapters.newRootConnectionFactory;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -41,11 +42,12 @@ import org.forgerock.http.Filter;
 import org.forgerock.http.protocol.Request;
 import org.forgerock.http.protocol.Response;
 import org.forgerock.http.protocol.Status;
-
 import org.forgerock.opendj.ldap.Connection;
 import org.forgerock.opendj.ldap.DN;
 import org.forgerock.opendj.ldap.Entry;
 import org.forgerock.opendj.ldap.LinkedHashMapEntry;
+import org.forgerock.services.context.AttributesContext;
+import org.forgerock.services.context.ClientContext;
 import org.forgerock.services.context.RootContext;
 import org.forgerock.util.promise.NeverThrowsException;
 import org.forgerock.util.promise.Promise;
@@ -54,6 +56,8 @@ import org.opends.server.TestCaseUtils;
 import org.opends.server.core.ServerContext;
 import org.opends.server.protocols.http.authz.HttpAuthorizationMechanism;
 import org.opends.server.protocols.http.authz.HttpAuthorizationMechanismFactory;
+import org.opends.server.protocols.internal.InternalClientConnection;
+import org.opends.server.types.AuthenticationInfo;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -120,25 +124,31 @@ public class HttpOAuth2LifecycleTestCase extends DirectoryServerTestCase
   @DataProvider
   public Object[][] tokenEndpoints()
   {
-    // Both responses lack the required write scope, so the router should return 403 without a user lookup.
+    long expires = Instant.now().plusSeconds(600).getEpochSecond();
     return new Object[][] {
       { "HTTP OAuth2 OpenAM", "ds-cfg-openam-token-info-url",
-        "{\"access_token\":\"test\",\"scope\":[\"read\"],\"expires_in\":600}" },
+        "{\"access_token\":\"test\",\"scope\":[\"read\"],\"expires_in\":600}",
+        "{\"access_token\":\"test\",\"uid\":\"oauth-user\",\"scope\":[\"read\",\"write\",\"uid\"],"
+            + "\"expires_in\":600}" },
       { "HTTP OAuth2 Token Introspection (RFC7662)", "ds-cfg-oauth2-token-introspection-url",
-        "{\"active\":true,\"scope\":\"read\",\"exp\":" + Instant.now().plusSeconds(600).getEpochSecond() + "}" }
+        "{\"active\":true,\"scope\":\"read\",\"exp\":" + expires + "}",
+        "{\"active\":true,\"sub\":\"oauth-user\",\"scope\":\"read write uid\",\"exp\":" + expires + "}" }
     };
   }
 
   @Test(dataProvider = "tokenEndpoints")
-  public void keyManagerChangePreservesPendingLookup(String name, String urlAttribute, String json) throws Exception
+  public void keyManagerChangePreservesPendingLookup(String name, String urlAttribute, String denied, String allowed)
+      throws Exception
   {
     CountDownLatch received = new CountDownLatch(1);
     CountDownLatch release = new CountDownLatch(1);
     HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
     ExecutorService workers = Executors.newFixedThreadPool(2);
     server.setExecutor(workers);
+    AtomicInteger calls = new AtomicInteger();
     server.createContext("/old", exchange -> {
-      if (received.getCount() != 0)
+      int call = calls.incrementAndGet();
+      if (call == 1)
       {
         received.countDown();
         try
@@ -154,7 +164,7 @@ public class HttpOAuth2LifecycleTestCase extends DirectoryServerTestCase
           throw new IOException(e);
         }
       }
-      reply(exchange, json);
+      reply(exchange, call == 2 ? allowed : denied);
     });
     server.start();
     try (Connection admin = newRootConnectionFactory().getConnection())
@@ -165,8 +175,8 @@ public class HttpOAuth2LifecycleTestCase extends DirectoryServerTestCase
       Promise<Response, NeverThrowsException> pending = lookup();
       assertTrue(received.await(5, TimeUnit.SECONDS), "The original client did not send the lookup");
 
-      // Completing another lookup on the original client must not release the pending one.
-      assertInsufficientScope(lookup());
+      // The LDAP handoff and promise completion must release only the second lookup.
+      assertSuccessfulLookup(admin);
       replace(admin, dn, "ds-cfg-key-manager-provider", "cn=Administration,cn=Key Manager Providers,cn=config");
       assertInsufficientScope(lookup());
       assertFalse(pending.isDone(), "The original lookup completed before the server replied");
@@ -183,8 +193,34 @@ public class HttpOAuth2LifecycleTestCase extends DirectoryServerTestCase
     }
   }
 
+  private static void assertSuccessfulLookup(Connection admin) throws Exception
+  {
+    String dn = "uid=oauth-user,o=test";
+    admin.add("dn: " + dn, "objectClass: inetOrgPerson", "uid: oauth-user", "cn: OAuth User", "sn: User");
+    try
+    {
+      ServerContext server = TestCaseUtils.getServerContext();
+      Request request = tokenRequest();
+      ClientContext client = ClientContext.buildExternalClientContext(new AttributesContext(new RootContext())).build();
+      AtomicInteger handoffs = new AtomicInteger();
+      LDAPContext context = new LDAPContext(new HttpLogContext(client, server, request), user -> {
+        handoffs.incrementAndGet();
+        return newConnection(new InternalClientConnection(new AuthenticationInfo(user, false)));
+      });
+      try (Response response = server.getHTTPRouter().handle(context, request).get(5, TimeUnit.SECONDS))
+      {
+        assertEquals(response.getStatus(), Status.OK);
+        assertEquals(handoffs.get(), 1);
+      }
+    }
+    finally
+    {
+      admin.delete(dn);
+    }
+  }
+
   @Test(dataProvider = "tokenEndpoints")
-  public void runningEndpointUsesNewUrl(String name, String urlAttribute, String json) throws Exception
+  public void runningEndpointUsesNewUrl(String name, String urlAttribute, String json, String unused) throws Exception
   {
     AtomicInteger oldCalls = new AtomicInteger();
     AtomicInteger newCalls = new AtomicInteger();
