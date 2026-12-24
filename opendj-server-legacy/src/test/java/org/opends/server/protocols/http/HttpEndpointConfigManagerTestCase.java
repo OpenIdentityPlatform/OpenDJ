@@ -18,23 +18,37 @@ package org.opends.server.protocols.http;
 import static java.nio.file.StandardOpenOption.CREATE_NEW;
 
 import static org.forgerock.opendj.adapter.server3x.Adapters.newRootConnectionFactory;
+import static org.forgerock.opendj.ldap.ModificationType.REPLACE;
+import static org.forgerock.opendj.ldap.requests.Requests.newModifyRequest;
 import static org.opends.server.config.ConfigConstants.CONFIG_CHANGES_NAME;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+import org.forgerock.http.HttpApplication;
 import org.forgerock.http.protocol.Request;
 import org.forgerock.http.protocol.Response;
 import org.forgerock.http.protocol.Status;
+import org.forgerock.i18n.LocalizableMessage;
 import org.forgerock.opendj.ldap.Connection;
 import org.forgerock.opendj.ldap.DN;
+import org.forgerock.opendj.ldap.Entry;
+import org.forgerock.opendj.ldap.LdapException;
 import org.forgerock.opendj.ldap.LinkedHashMapEntry;
+import org.forgerock.opendj.ldap.ResultCode;
+import org.forgerock.opendj.server.config.server.AdminEndpointCfg;
 import org.forgerock.services.context.RootContext;
 import org.opends.server.DirectoryServerTestCase;
 import org.opends.server.TestCaseUtils;
+import org.opends.server.api.HttpEndpoint;
 import org.opends.server.core.ServerContext;
+import org.opends.server.protocols.http.rest2ldap.AdminEndpoint;
+import org.opends.server.types.InitializationException;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -94,8 +108,94 @@ public class HttpEndpointConfigManagerTestCase extends DirectoryServerTestCase
       {
         admin.delete(dn.toString());
       }
-      assertEquals(TestCaseUtils.getServerContext().getConfigurationHandler().getChangeListeners(dn).size(), 0);
+      assertEquals(listenerCount(dn), 0);
     }
+  }
+
+  /** Passes validation but fails when the server tries to activate the saved configuration. */
+  public static final class FailingEndpoint extends HttpEndpoint<AdminEndpointCfg>
+  {
+    public FailingEndpoint(AdminEndpointCfg configuration, ServerContext serverContext)
+    {
+      super(configuration, serverContext);
+    }
+
+    @Override
+    public boolean isConfigurationValid(List<LocalizableMessage> unacceptableReasons)
+    {
+      return true;
+    }
+
+    @Override
+    public HttpApplication newHttpApplication() throws InitializationException
+    {
+      throw new InitializationException(LocalizableMessage.raw("Endpoint activation failed"));
+    }
+  }
+
+  @Test(dataProvider = "initialStates")
+  public void failedActivationProtectsTheSavedMechanism(boolean initiallyEnabled) throws Exception
+  {
+    String path = "/failed-activation";
+    DN endpoint = endpointDN(path);
+    DN basic = DN.valueOf("cn=HTTP Basic,cn=HTTP Authorization Mechanisms,cn=config");
+    DN target = DN.valueOf("cn=Test Basic,cn=HTTP Authorization Mechanisms,cn=config");
+    String mechanism = "ds-cfg-http-authorization-mechanism";
+    try (Connection admin = newRootConnectionFactory().getConnection())
+    {
+      // Give the endpoint a dedicated mechanism so no other reference can prevent disabling it.
+      admin.add(new LinkedHashMapEntry(admin.readEntry(basic)).setName(target).replaceAttribute("cn", "Test Basic"));
+      try
+      {
+        int basicListeners = listenerCount(basic);
+        int targetListeners = listenerCount(target);
+        admin.add(new LinkedHashMapEntry(admin.readEntry(endpointDN("/admin"))).setName(endpoint)
+            .replaceAttribute("ds-cfg-base-path", path)
+            .replaceAttribute("ds-cfg-enabled", initiallyEnabled)
+            .replaceAttribute(mechanism, initiallyEnabled ? basic : target));
+        try
+        {
+          // Either enable a disabled endpoint or switch a running endpoint to the new mechanism.
+          assertEquals(listenerCount(basic), basicListeners + (initiallyEnabled ? 1 : 0));
+          assertEquals(listenerCount(target), targetListeners);
+          LdapException failure = expectThrows(LdapException.class, () -> admin.modify(newModifyRequest(endpoint)
+              .addModification(REPLACE, "ds-cfg-java-class", FailingEndpoint.class.getName())
+              .addModification(REPLACE, "ds-cfg-enabled", true)
+              .addModification(REPLACE, mechanism, target)));
+          assertEquals(failure.getResult().getResultCode(), ResultCode.OTHER);
+          Entry saved = admin.readEntry(endpoint);
+          assertTrue(saved.parseAttribute("ds-cfg-enabled").asBoolean());
+          assertEquals(saved.parseAttribute(mechanism).asDN(), target);
+          assertEndpoint(path, Status.INTERNAL_SERVER_ERROR);
+          assertEquals(listenerCount(basic), basicListeners);
+          assertEquals(listenerCount(target), targetListeners + 1);
+          LdapException rejected = expectThrows(LdapException.class, () -> admin.modify(newModifyRequest(target)
+              .addModification(REPLACE, "ds-cfg-enabled", false)));
+          assertEquals(rejected.getResult().getResultCode(), ResultCode.UNWILLING_TO_PERFORM);
+
+          admin.modify(newModifyRequest(endpoint)
+              .addModification(REPLACE, "ds-cfg-java-class", AdminEndpoint.class.getName()));
+          assertEndpoint(path, Status.UNAUTHORIZED);
+          assertEquals(listenerCount(target), targetListeners + 1);
+        }
+        finally
+        {
+          admin.delete(endpoint.toString());
+        }
+        assertEquals(listenerCount(endpoint), 0);
+        assertEquals(listenerCount(basic), basicListeners);
+        assertEquals(listenerCount(target), targetListeners);
+      }
+      finally
+      {
+        admin.delete(target.toString());
+      }
+    }
+  }
+
+  private static int listenerCount(DN dn)
+  {
+    return TestCaseUtils.getServerContext().getConfigurationHandler().getChangeListeners(dn).size();
   }
 
   private static void checkChanges(Connection admin, String path, boolean enabled) throws Exception
@@ -113,7 +213,7 @@ public class HttpEndpointConfigManagerTestCase extends DirectoryServerTestCase
   private static void assertEndpoint(String path, Status expected) throws Exception
   {
     ServerContext server = TestCaseUtils.getServerContext();
-    assertEquals(server.getConfigurationHandler().getChangeListeners(endpointDN(path)).size(), 1, path);
+    assertEquals(listenerCount(endpointDN(path)), 1, path);
     // A live endpoint challenges an unauthenticated request with HTTP Basic.
     Request request = new Request().setMethod("GET").setUri("http://localhost" + path + "/");
     try (Response response = server.getHTTPRouter().handle(new RootContext(), request).get(5, TimeUnit.SECONDS))
