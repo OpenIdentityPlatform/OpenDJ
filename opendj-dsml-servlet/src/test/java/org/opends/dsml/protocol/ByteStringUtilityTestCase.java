@@ -247,6 +247,15 @@ public class ByteStringUtilityTestCase extends ForgeRockTestCase
   }
 
   @Test
+  public void testConfiguredNat64PrefixTakesPrecedenceOverIsatap() throws Exception
+  {
+    String address = "2001:db8:122:3408:0:5efe::";
+    assertTrue(isInternal(address));  // ISATAP -> 0.0.0.0
+    ByteStringUtility.setNat64Prefixes("2001:db8:122:3400::/56");
+    assertFalse(isInternal(address)); // NAT64 /56 -> 8.0.94.254
+  }
+
+  @Test
   public void testMultipleNat64PrefixesAreSupported() throws Exception
   {
     ByteStringUtility.setNat64Prefixes(" 2001:db8:122:344::/96 , 2001:db8:9::/96 ");

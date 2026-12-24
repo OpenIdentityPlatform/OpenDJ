@@ -464,6 +464,15 @@ class ByteStringUtility
     {
       return new byte[] { b[12], b[13], b[14], b[15] };
     }
+    // NAT64 Network-Specific Prefixes declared by the deployer (RFC 6052).
+    // Check these first because the embedded IPv4 bits can match the ISATAP marker.
+    for (Nat64Prefix prefix : nat64Prefixes)
+    {
+      if (prefix.matches(b))
+      {
+        return prefix.extractIPv4(b);
+      }
+    }
     // ISATAP (RFC 5214): the modified EUI-64 interface identifier 00:00:5e:fe
     // (local IPv4) or 02:00:5e:fe (global IPv4) embeds an IPv4 address in bytes
     // 12..15 under any 64-bit prefix. Link-local and unique-local ISATAP
@@ -473,14 +482,6 @@ class ByteStringUtility
         && ((b[8] & 0xff) == 0x00 || (b[8] & 0xff) == 0x02))
     {
       return new byte[] { b[12], b[13], b[14], b[15] };
-    }
-    // NAT64 Network-Specific Prefixes declared by the deployer (RFC 6052).
-    for (Nat64Prefix prefix : nat64Prefixes)
-    {
-      if (prefix.matches(b))
-      {
-        return prefix.extractIPv4(b);
-      }
     }
     return null;
   }
