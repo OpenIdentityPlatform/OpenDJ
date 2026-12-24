@@ -350,8 +350,8 @@ class ByteStringUtility
    * (RFC 8215), or an IPv6 transition address (NAT64 well-known prefix
    * 64:ff9b::/96, any NAT64 prefix declared via
    * {@link #setNat64Prefixes(String)}, 6to4 2002::/16, Teredo 2001:0000::/32,
-   * IPv4-mapped/-compatible) that embeds an internal IPv4 address
-   * (GHSA-97x5-8pm7-xfp7).
+   * IPv4-mapped/-compatible, ISATAP RFC 5214) that embeds an internal IPv4
+   * address (GHSA-97x5-8pm7-xfp7).
    */
   static boolean isInternalAddress(InetAddress address)
   {
@@ -427,10 +427,12 @@ class ByteStringUtility
    * {@code null} if none is embedded. Covers 6to4 (2002::/16), Teredo
    * (2001:0000::/32, client address obfuscated), the NAT64 well-known prefix
    * (64:ff9b::/96), any NAT64 Network-Specific Prefix declared via
-   * {@link #setNat64Prefixes(String)}, and IPv4-mapped/-compatible addresses
-   * (::ffff:0:0/96, ::/96). The NAT64 local-use prefix 64:ff9b:1::/48 (RFC 8215)
-   * is not decoded here: {@link #isInternalAddress(InetAddress)} rejects that
-   * whole /48, whatever sub-prefix layout the operator picked inside it.
+   * {@link #setNat64Prefixes(String)}, IPv4-mapped/-compatible addresses
+   * (::ffff:0:0/96, ::/96), and ISATAP addresses (RFC 5214) whose interface
+   * identifier starts with 0000:5efe or 0200:5efe. The NAT64 local-use prefix
+   * 64:ff9b:1::/48 (RFC 8215) is not decoded here:
+   * {@link #isInternalAddress(InetAddress)} rejects that whole /48, whatever
+   * sub-prefix layout the operator picked inside it.
    */
   private static byte[] embeddedIPv4(byte[] b)
   {
@@ -463,12 +465,23 @@ class ByteStringUtility
       return new byte[] { b[12], b[13], b[14], b[15] };
     }
     // NAT64 Network-Specific Prefixes declared by the deployer (RFC 6052).
+    // Check these first because the embedded IPv4 bits can match the ISATAP marker.
     for (Nat64Prefix prefix : nat64Prefixes)
     {
       if (prefix.matches(b))
       {
         return prefix.extractIPv4(b);
       }
+    }
+    // The ISATAP interface identifier (RFC 5214, Section 6.1) starts with
+    // 02:00:5e:fe if the IPv4 address is known to be globally unique, or
+    // 00:00:5e:fe otherwise. Its last 32 bits (bytes 12..15) hold the IPv4
+    // address. isInternalAddress() already handles link-local and unique-local
+    // ISATAP addresses.
+    if ((b[9] & 0xff) == 0x00 && (b[10] & 0xff) == 0x5e && (b[11] & 0xff) == 0xfe
+        && ((b[8] & 0xff) == 0x00 || (b[8] & 0xff) == 0x02))
+    {
+      return new byte[] { b[12], b[13], b[14], b[15] };
     }
     return null;
   }
