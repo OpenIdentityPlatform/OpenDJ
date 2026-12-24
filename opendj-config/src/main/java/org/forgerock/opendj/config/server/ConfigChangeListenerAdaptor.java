@@ -13,6 +13,7 @@
  *
  * Copyright 2007-2008 Sun Microsystems, Inc.
  * Portions copyright 2015-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.forgerock.opendj.config.server;
 
@@ -46,7 +47,6 @@ import org.forgerock.opendj.config.server.spi.ConfigDeleteListener;
 import org.forgerock.opendj.config.server.spi.ConfigurationRepository;
 import org.forgerock.opendj.ldap.DN;
 import org.forgerock.opendj.ldap.Entry;
-import org.forgerock.opendj.ldap.ResultCode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -280,16 +280,15 @@ final class ConfigChangeListenerAdaptor<S extends Configuration> extends Abstrac
 
         ConfigChangeResult result = listener.applyConfigurationChange(cachedManagedObject);
 
-        // Now apply post constraint call-backs.
-        if (result.getResultCode() == ResultCode.SUCCESS) {
-            ManagedObjectDefinition<?, ?> d = cachedManagedObject.getManagedObjectDefinition();
-            for (Constraint constraint : d.getAllConstraints()) {
-                for (ServerConstraintHandler handler : constraint.getServerConstraintHandlers()) {
-                    try {
-                        handler.performPostModify(cachedManagedObject);
-                    } catch (ConfigException e) {
-                        debugLogger.trace("Unable to perform post modify", e);
-                    }
+        // The repository has already saved the change. Constraints must track the saved
+        // configuration even when the component reports a failure applying it.
+        ManagedObjectDefinition<?, ?> d = cachedManagedObject.getManagedObjectDefinition();
+        for (Constraint constraint : d.getAllConstraints()) {
+            for (ServerConstraintHandler handler : constraint.getServerConstraintHandlers()) {
+                try {
+                    handler.performPostModify(cachedManagedObject);
+                } catch (ConfigException e) {
+                    debugLogger.trace("Unable to perform post modify", e);
                 }
             }
         }

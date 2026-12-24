@@ -12,6 +12,7 @@
  * information: "Portions Copyright [year] [name of copyright owner]".
  *
  * Copyright 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.core;
 
@@ -117,15 +118,10 @@ public class HttpEndpointConfigManager implements ConfigurationChangeListener<HT
     for (String endpointName : rootConfiguration.listHTTPEndpoints())
     {
       final HTTPEndpointCfg configuration = rootConfiguration.getHTTPEndpoint(endpointName);
-      configuration.addChangeListener(this);
-
-      if (configuration.isEnabled())
+      final ConfigChangeResult result = applyConfigurationAdd(configuration);
+      if (!result.getResultCode().equals(ResultCode.SUCCESS))
       {
-        final ConfigChangeResult result = applyConfigurationAdd(configuration);
-        if (!result.getResultCode().equals(ResultCode.SUCCESS))
-        {
-          LOGGER.error(result.getMessages().get(0));
-        }
+        LOGGER.error(result.getMessages().get(0));
       }
     }
   }
@@ -150,8 +146,13 @@ public class HttpEndpointConfigManager implements ConfigurationChangeListener<HT
   @Override
   public ConfigChangeResult applyConfigurationAdd(HTTPEndpointCfg configuration)
   {
-    final ConfigChangeResult ccr = new ConfigChangeResult();
     configuration.addChangeListener(this);
+    return startEndpointIfEnabled(configuration);
+  }
+
+  private ConfigChangeResult startEndpointIfEnabled(HTTPEndpointCfg configuration)
+  {
+    final ConfigChangeResult ccr = new ConfigChangeResult();
     if (!configuration.isEnabled())
     {
       return ccr;
@@ -222,7 +223,7 @@ public class HttpEndpointConfigManager implements ConfigurationChangeListener<HT
       router.addRoute(newRoute(configuration.getBasePath()), ErrorHandler.SERVICE_UNAVAILABLE);
       startedApplication.getFirst().stop();
     }
-    return applyConfigurationAdd(configuration);
+    return startEndpointIfEnabled(configuration);
   }
 
   @SuppressWarnings("unchecked")
