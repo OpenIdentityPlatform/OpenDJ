@@ -12,8 +12,11 @@
  * information: "Portions Copyright [year] [name of copyright owner]".
  *
  * Copyright 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.protocols.http.authz;
+
+import java.io.Closeable;
 
 import org.forgerock.http.Filter;
 import org.forgerock.opendj.ldap.DN;
@@ -28,7 +31,7 @@ import org.forgerock.opendj.server.config.server.HTTPAuthorizationMechanismCfg;
  *          Type of the configuration specific to the {@link HttpAuthorizationMechanism}.
  */
 public abstract class HttpAuthorizationMechanism<T extends HTTPAuthorizationMechanismCfg>
-  implements ConditionalFilter, Comparable<HttpAuthorizationMechanism<?>>
+  implements Closeable, ConditionalFilter, Comparable<HttpAuthorizationMechanism<?>>
 {
   private final DN configDN;
   private final int priority;
@@ -67,6 +70,12 @@ public abstract class HttpAuthorizationMechanism<T extends HTTPAuthorizationMech
   }
 
   abstract ConditionalFilter getDelegate();
+
+  @Override
+  public void close()
+  {
+    // Most mechanisms do not own resources.
+  }
 
   @Override
   public String toString()
