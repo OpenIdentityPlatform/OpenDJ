@@ -429,7 +429,7 @@ class ByteStringUtility
    * (64:ff9b::/96), any NAT64 Network-Specific Prefix declared via
    * {@link #setNat64Prefixes(String)}, IPv4-mapped/-compatible addresses
    * (::ffff:0:0/96, ::/96), and ISATAP addresses (RFC 5214) whose interface
-   * identifier is 0000:5efe or 0200:5efe. The NAT64 local-use prefix
+   * identifier starts with 0000:5efe or 0200:5efe. The NAT64 local-use prefix
    * 64:ff9b:1::/48 (RFC 8215) is not decoded here:
    * {@link #isInternalAddress(InetAddress)} rejects that whole /48, whatever
    * sub-prefix layout the operator picked inside it.
@@ -473,11 +473,11 @@ class ByteStringUtility
         return prefix.extractIPv4(b);
       }
     }
-    // ISATAP (RFC 5214): the modified EUI-64 interface identifier 00:00:5e:fe
-    // (local IPv4) or 02:00:5e:fe (global IPv4) embeds an IPv4 address in bytes
-    // 12..15 under any 64-bit prefix. Link-local and unique-local ISATAP
-    // addresses are already handled by isInternalAddress(), so this reaches a
-    // global-prefix ISATAP address carrying an internal IPv4.
+    // The ISATAP interface identifier (RFC 5214, Section 6.1) starts with
+    // 02:00:5e:fe if the IPv4 address is known to be globally unique, or
+    // 00:00:5e:fe otherwise. Its last 32 bits (bytes 12..15) hold the IPv4
+    // address. isInternalAddress() already handles link-local and unique-local
+    // ISATAP addresses.
     if ((b[9] & 0xff) == 0x00 && (b[10] & 0xff) == 0x5e && (b[11] & 0xff) == 0xfe
         && ((b[8] & 0xff) == 0x00 || (b[8] & 0xff) == 0x02))
     {
