@@ -23,11 +23,14 @@ import static org.opends.server.util.StaticUtils.*;
 import java.io.Closeable;
 import java.io.IOException;
 import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.net.UnknownHostException;
+import java.rmi.NoSuchObjectException;
 import java.rmi.RemoteException;
 import java.rmi.registry.LocateRegistry;
 import java.rmi.registry.Registry;
 import java.rmi.server.RMIServerSocketFactory;
+import java.rmi.server.UnicastRemoteObject;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.SortedSet;
@@ -156,15 +159,9 @@ public class RmiConnector
    */
   private RmiAuthenticator rmiAuthenticator;
 
-  /**
-   * The reference to the created RMI registry.
-   */
+  /** The registry may be shared if we found one already running on the listen port. */
   private Registry registry;
-
-  /**
-   * The Underlying Socket factory.
-   */
-  private OpendsRmiServerSocketFactory rmiSsf;
+  private boolean ownsRegistry;
 
   /** The socket factory owned by the RMI connector, separate from the registry's. */
   private Closeable connectorSocketFactory;
@@ -249,6 +246,41 @@ public class RmiConnector
   }
 
   /**
+   * RMI can reuse a cached connection for the next JNDI bind after a registry restart.
+   * Equal factories let RMI reuse the same transport for the same address and port,
+   * so that connection reaches the newly exported registry. Keep this equality local
+   * to the registry since the connector closes its anonymous listener on every stop.
+   */
+  private static final class RegistrySocketFactory implements RMIServerSocketFactory
+  {
+    private final InetAddress listenAddress;
+
+    RegistrySocketFactory(InetAddress listenAddress)
+    {
+      this.listenAddress = listenAddress;
+    }
+
+    @Override
+    public ServerSocket createServerSocket(int port) throws IOException
+    {
+      return new ServerSocket(port, 50, listenAddress);
+    }
+
+    @Override
+    public boolean equals(Object obj)
+    {
+      return obj instanceof RegistrySocketFactory
+          && listenAddress.equals(((RegistrySocketFactory) obj).listenAddress);
+    }
+
+    @Override
+    public int hashCode()
+    {
+      return listenAddress.hashCode();
+    }
+  }
+
+  /**
    * Starts the common RMI registry. In order to provide RMI stub for
    * remote client, the JMX RMI connector should be register into an RMI
    * registry. Each server will maintain its own private one.
@@ -272,8 +304,8 @@ public class RmiConnector
       // TODO Not yet implemented: If the host has several interfaces
       if (registry == null)
       {
-        rmiSsf = new OpendsRmiServerSocketFactory(listenAddress);
-        registry = LocateRegistry.createRegistry(registryPort, null, rmiSsf);
+        registry = LocateRegistry.createRegistry(registryPort, null, new RegistrySocketFactory(listenAddress));
+        ownsRegistry = true;
       }
     }
     catch (RemoteException re)
@@ -595,20 +627,20 @@ public class RmiConnector
 
     if (stopRegistry)
     {
-      // Close the socket
       try
       {
-        if (rmiSsf != null)
+        if (ownsRegistry)
         {
-          rmiSsf.close();
+          // RMI also closes the listener when the last export on a fixed port goes away.
+          UnicastRemoteObject.unexportObject(registry, true);
         }
       }
-      catch (IOException e)
+      catch (NoSuchObjectException e)
       {
-        // TODO Log an error message
         logger.traceException(e);
       }
       registry = null;
+      ownsRegistry = false;
     }
   }
 

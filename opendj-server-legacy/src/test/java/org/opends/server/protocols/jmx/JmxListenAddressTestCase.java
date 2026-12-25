@@ -29,6 +29,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.rmi.registry.LocateRegistry;
 import java.rmi.registry.Registry;
+import java.rmi.server.RMIClientSocketFactory;
 import java.security.cert.X509Certificate;
 import java.util.HashMap;
 import java.util.Map;
@@ -231,6 +232,30 @@ public class JmxListenAddressTestCase extends DirectoryServerTestCase
       }
       assertPortReleased(listenAddress, rmiPort);
       assertPortReleased(listenAddress, listenPort);
+    }
+  }
+
+  @Test(dataProvider = "useSSL")
+  public void acceptsNewClientsAfterReturningToTheOriginalListenPort(boolean useSSL) throws Exception
+  {
+    final int originalPort = TestCaseUtils.findFreePort();
+    JmxConnectionHandler handler = newHandler(listenAddress, originalPort, 0, useSSL);
+    try
+    {
+      handler.run();
+      assertOpensASession(listenAddress, originalPort);
+
+      final int otherPort = TestCaseUtils.findFreePort();
+      applyConfigurationChange(handler, newConfig(listenAddress, otherPort, 0, useSSL));
+      assertOpensASession(listenAddress, otherPort);
+      assertPortReleased(listenAddress, originalPort);
+
+      applyConfigurationChange(handler, newConfig(listenAddress, originalPort, 0, useSSL));
+      assertOpensASession(listenAddress, originalPort);
+    }
+    finally
+    {
+      handler.finalizeConnectionHandler(STOP_REASON);
     }
   }
 
@@ -448,6 +473,16 @@ public class JmxListenAddressTestCase extends DirectoryServerTestCase
     final Map<String, Object> env = new HashMap<>();
     env.put(JMXConnector.CREDENTIALS, new String[] { USER_DN, USER_PASSWORD });
     env.put("jmx.remote.x.client.connection.check.period", 0);
+    // Give each lookup a distinct socket factory. Otherwise this JVM can reuse the server's
+    // cached connection to the previous registry and miss an empty registry on the new socket.
+    env.put("com.sun.jndi.rmi.factory.socket", new RMIClientSocketFactory()
+    {
+      @Override
+      public Socket createSocket(String host, int port) throws IOException
+      {
+        return new Socket(host, port);
+      }
+    });
 
     try (OpendsJmxConnector connector = new OpendsJmxConnector(address.getHostAddress(), listenPort, env))
     {
