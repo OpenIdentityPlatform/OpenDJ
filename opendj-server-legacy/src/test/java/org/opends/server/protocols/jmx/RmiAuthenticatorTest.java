@@ -23,6 +23,7 @@ import java.io.InvalidClassException;
 import java.io.ObjectInputFilter;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.rmi.MarshalledObject;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
@@ -104,6 +105,19 @@ public class RmiAuthenticatorTest extends DirectoryServerTestCase
 
     // Arbitrary application types must be rejected before readObject() runs.
     assertRejectedByFilter(new UnexpectedArgument(), filterPattern);
+  }
+
+  /** Verifies that reading a marshalled argument also filters its contents. */
+  @Test
+  public void operationSerialFilterRejectsUnexpectedWrappedArgument() throws Exception
+  {
+    Map<String, Object> env = new HashMap<>();
+    RmiConnector.configureJmxDeserializationProtection(env);
+    String filterPattern = (String) env.get(RmiConnector.JMX_REMOTE_RMI_SERVER_SERIAL_FILTER_PATTERN);
+
+    MarshalledObject<?> wrapper = (MarshalledObject<?>) readWithFilter(
+        new MarshalledObject<>(new UnexpectedArgument()), filterPattern);
+    assertThrows(InvalidClassException.class, wrapper::get);
   }
 
   /** An arbitrary serializable type standing in for a gadget argument. */
