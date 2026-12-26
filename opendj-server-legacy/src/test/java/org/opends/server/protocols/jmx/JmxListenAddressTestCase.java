@@ -29,9 +29,16 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.rmi.registry.LocateRegistry;
 import java.rmi.registry.Registry;
+import java.rmi.server.ObjID;
+import java.rmi.server.RMIClientSocketFactory;
 import java.security.cert.X509Certificate;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.logging.Filter;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -231,6 +238,133 @@ public class JmxListenAddressTestCase extends DirectoryServerTestCase
       }
       assertPortReleased(listenAddress, rmiPort);
       assertPortReleased(listenAddress, listenPort);
+    }
+  }
+
+  @Test
+  public void disableDuringRegistryExportReleasesThePort() throws Exception
+  {
+    final int port = TestCaseUtils.findFreePort();
+    final JmxConnectionHandler handler = newHandler(listenAddress, port, 0, false);
+    CountDownLatch listening = new CountDownLatch(1);
+    CountDownLatch resume = new CountDownLatch(1);
+    // OpenJDK logs the registry export after opening the listener, before createRegistry returns.
+    Logger dgc = Logger.getLogger("sun.rmi.dgc");
+    Level level = dgc.getLevel();
+    Filter filter = dgc.getFilter();
+    String export = "add object " + new ObjID(ObjID.REGISTRY_ID);
+    try
+    {
+      dgc.setFilter(record ->
+      {
+        if (Thread.currentThread() == handler && record.getMessage().contains(export))
+        {
+          listening.countDown();
+          try
+          {
+            assertTrue(resume.await(20, SECONDS), "Registry export was not released");
+          }
+          catch (InterruptedException e)
+          {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+          }
+        }
+        return filter == null || filter.isLoggable(record);
+      });
+      dgc.setLevel(Level.ALL);
+      handler.start();
+      assertTrue(listening.await(10, SECONDS), "Registry export did not start");
+      assertTrue(isAcceptingConnections(listenAddress, port));
+
+      FutureTask<Void> disable = new FutureTask<>(
+          () -> handler.finalizeConnectionHandlerForConfigurationChange(STOP_REASON), null);
+      Thread stop = new Thread(disable);
+      stop.start();
+      // Let disable reach the lifecycle lock, or finish if it missed the in-flight export.
+      new TestTimer.Builder().maxSleep(5, SECONDS).sleepTimes(10, MILLISECONDS).toTimer()
+          .repeatUntilSuccess(() -> assertTrue(disable.isDone() || stop.getState() == Thread.State.BLOCKED));
+      resume.countDown();
+      disable.get(10, SECONDS);
+      handler.join(SECONDS.toMillis(10));
+      assertFalse(handler.isAlive());
+      assertPortReleased(listenAddress, port);
+    }
+    finally
+    {
+      resume.countDown();
+      dgc.setLevel(level);
+      dgc.setFilter(filter);
+      handler.finalizeConnectionHandler(STOP_REASON);
+    }
+
+    JmxConnectionHandler replacement = newHandler(listenAddress, port, 0, false);
+    try
+    {
+      replacement.run();
+      assertOpensASession(listenAddress, port);
+    }
+    finally
+    {
+      replacement.finalizeConnectionHandler(STOP_REASON);
+    }
+  }
+
+  @Test
+  public void disableBeforeRunPreventsALateStart() throws Exception
+  {
+    final int[] ports = TestCaseUtils.findFreePorts(2);
+    JmxConnectionHandler handler = newHandler(listenAddress, ports[0], 0, false);
+    try
+    {
+      handler.finalizeConnectionHandlerForConfigurationChange(STOP_REASON);
+      handler.run();
+      assertPortReleased(listenAddress, ports[0]);
+      // A configuration notification already queued before disable must not restart it either.
+      applyConfigurationChange(handler, newConfig(listenAddress, ports[1], 0, false));
+      assertPortReleased(listenAddress, ports[1]);
+    }
+    finally
+    {
+      handler.finalizeConnectionHandler(STOP_REASON);
+    }
+  }
+
+  @DataProvider
+  public Object[][] connectorPorts()
+  {
+    return new Object[][] { { false, false }, { true, false }, { false, true }, { true, true } };
+  }
+
+  @Test(dataProvider = "connectorPorts")
+  public void acceptsNewClientsAfterReturningToTheOriginalListenPort(boolean useSSL, boolean fixed) throws Exception
+  {
+    final int[] ports = TestCaseUtils.findFreePorts(2);
+    final int originalPort = ports[0];
+    final int rmiPort = fixed ? ports[1] : 0;
+    JmxConnectionHandler handler = newHandler(listenAddress, originalPort, rmiPort, useSSL);
+    try
+    {
+      handler.run();
+      assertOpensASession(listenAddress, originalPort);
+
+      final int otherPort = TestCaseUtils.findFreePort();
+      applyConfigurationChange(handler, newConfig(listenAddress, otherPort, rmiPort, useSSL));
+      // Only the registry lookup gets a fresh socket. On a fixed port the first call to
+      // the new connector can go over the previous session's cached RMI connection.
+      assertOpensASession(listenAddress, otherPort);
+      assertPortReleased(listenAddress, originalPort);
+
+      applyConfigurationChange(handler, newConfig(listenAddress, originalPort, rmiPort, useSSL));
+      assertOpensASession(listenAddress, originalPort);
+    }
+    finally
+    {
+      handler.finalizeConnectionHandler(STOP_REASON);
+    }
+    if (fixed)
+    {
+      assertPortReleased(listenAddress, rmiPort);
     }
   }
 
@@ -448,6 +582,16 @@ public class JmxListenAddressTestCase extends DirectoryServerTestCase
     final Map<String, Object> env = new HashMap<>();
     env.put(JMXConnector.CREDENTIALS, new String[] { USER_DN, USER_PASSWORD });
     env.put("jmx.remote.x.client.connection.check.period", 0);
+    // Give each lookup a distinct socket factory. Otherwise this JVM can reuse the server's
+    // cached connection to the previous registry and miss an empty registry on the new socket.
+    env.put("com.sun.jndi.rmi.factory.socket", new RMIClientSocketFactory()
+    {
+      @Override
+      public Socket createSocket(String host, int port) throws IOException
+      {
+        return new Socket(host, port);
+      }
+    });
 
     try (OpendsJmxConnector connector = new OpendsJmxConnector(address.getHostAddress(), listenPort, env))
     {
