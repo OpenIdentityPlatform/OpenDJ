@@ -166,6 +166,8 @@ public class RmiConnector
   /** The socket factory owned by the RMI connector, separate from the registry's. */
   private Closeable connectorSocketFactory;
 
+  private final FixedPortSocketFactory fixedPortFactory = new FixedPortSocketFactory();
+
   /**
    * The RMI protocol version used by this connector.
    */
@@ -281,6 +283,28 @@ public class RmiConnector
   }
 
   /**
+   * A client may reuse its connection to a fixed RMI port when only the registry moves.
+   * Keep the same factory identity for this handler so RMI exports the new stub on the
+   * same transport. Delegate socket creation to the current factory so a restart picks
+   * up fresh TLS settings. RMI caches this object, so it must not retain the handler.
+   */
+  private static final class FixedPortSocketFactory implements RMIServerSocketFactory
+  {
+    private volatile RMIServerSocketFactory delegate;
+
+    @Override
+    public ServerSocket createServerSocket(int port) throws IOException
+    {
+      RMIServerSocketFactory factory = delegate;
+      if (factory == null)
+      {
+        throw new IOException("The JMX connector has stopped");
+      }
+      return factory.createServerSocket(port);
+    }
+  }
+
+  /**
    * Starts the common RMI registry. In order to provide RMI stub for
    * remote client, the JMX RMI connector should be register into an RMI
    * registry. Each server will maintain its own private one.
@@ -371,8 +395,8 @@ public class RmiConnector
       // ---------------------
       // Both server socket factories listen on the configured listen address:
       // the default RMI factory would listen on every interface.
-      SslRMIClientSocketFactory rmiClientSockeyFactory = null;
-      RMIServerSocketFactory rmiServerSockeyFactory;
+      SslRMIClientSocketFactory clientFactory = null;
+      RMIServerSocketFactory serverFactory;
       if (jmxConnectionHandler.isUseSSL())
       {
         if (logger.isTraceEnabled())
@@ -406,24 +430,13 @@ public class RmiConnector
             null);
         SSLSocketFactory ssf = ctx.getSocketFactory();
 
-        // set the Server socket factory in the JMX map
         DirectoryRMIServerSocketFactory factory = new DirectoryRMIServerSocketFactory(
             ssf, false, jmxConnectionHandler.getListenAddress());
         connectorSocketFactory = factory;
-        rmiServerSockeyFactory = factory;
-        env.put(
-            "jmx.remote.rmi.server.socket.factory",
-            rmiServerSockeyFactory);
+        serverFactory = factory;
 
-        // ---------------------
-        // CLIENT SIDE : Rmi stores the client stub in the
-        // registry
-        // ---------------------
-        // Set the Client socket factory in the JMX map
-        rmiClientSockeyFactory = new SslRMIClientSocketFactory();
-        env.put(
-            "jmx.remote.rmi.client.socket.factory",
-            rmiClientSockeyFactory);
+        clientFactory = new SslRMIClientSocketFactory();
+        env.put(RMIConnectorServer.RMI_CLIENT_SOCKET_FACTORY_ATTRIBUTE, clientFactory);
       }
       else
       {
@@ -434,8 +447,16 @@ public class RmiConnector
         OpendsRmiServerSocketFactory factory = new OpendsRmiServerSocketFactory(
             jmxConnectionHandler.getListenAddress());
         connectorSocketFactory = factory;
-        rmiServerSockeyFactory = factory;
+        serverFactory = factory;
       }
+
+      final int rmiPort = jmxConnectionHandler.getRmiPort();
+      if (rmiPort != 0)
+      {
+        fixedPortFactory.delegate = serverFactory;
+        serverFactory = fixedPortFactory;
+      }
+      env.put(RMIConnectorServer.RMI_SERVER_SOCKET_FACTORY_ATTRIBUTE, serverFactory);
 
       // specify the rmi JMX authenticator to be used
       if (logger.isTraceEnabled())
@@ -460,8 +481,7 @@ public class RmiConnector
       }
       advertiseListenAddress(jmxConnectionHandler.getListenAddress());
       OpendsRMIJRMPServerImpl opendsRmiConnectorServer =
-          new OpendsRMIJRMPServerImpl(jmxConnectionHandler.getRmiPort(),
-              rmiClientSockeyFactory, rmiServerSockeyFactory, env);
+          new OpendsRMIJRMPServerImpl(rmiPort, clientFactory, serverFactory, env);
       jmxRmiConnectorNoClientCertificate = new RMIConnectorServer(url, env,
           opendsRmiConnectorServer, mbs);
       jmxRmiConnectorNoClientCertificate.start();
@@ -595,6 +615,7 @@ public class RmiConnector
 
     // RMI keeps anonymous-port listeners open even after the last object is unexported.
     // Close our socket explicitly, also when stop() failed or the registry is being kept.
+    fixedPortFactory.delegate = null;
     close(connectorSocketFactory);
     connectorSocketFactory = null;
 
