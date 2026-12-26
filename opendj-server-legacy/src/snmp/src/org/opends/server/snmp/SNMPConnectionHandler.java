@@ -19,8 +19,10 @@ package org.opends.server.snmp;
 
 import java.io.File;
 import java.lang.reflect.Method;
+import java.net.InetAddress;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedList;
@@ -151,6 +153,24 @@ public final class SNMPConnectionHandler
     @Override()
     public String getProtocol() {
         return "SNMP";
+    }
+
+    @Override
+    public Transport getTransport() {
+        return Transport.UDP;
+    }
+
+    @Override
+    public Collection<HostPort> getStartupListeners() {
+        // OpenDMK may already have rolled back a failed bind before the server
+        // checks for duplicates. Keep getListeners() limited to live sockets.
+        List<HostPort> requested = new ArrayList<>();
+        for (InetAddress address : currentConfig.getListenAddress()) {
+            // OpenDMK receives null for either wildcard address.
+            String host = address.isAnyLocalAddress() ? HostPort.WILDCARD_ADDRESS : address.getHostAddress();
+            requested.add(new HostPort(host, currentConfig.getListenPort()));
+        }
+        return requested;
     }
 
     /**

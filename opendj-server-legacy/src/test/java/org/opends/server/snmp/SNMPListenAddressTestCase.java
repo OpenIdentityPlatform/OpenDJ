@@ -16,6 +16,7 @@
 package org.opends.server.snmp;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.opends.messages.CoreMessages.ERR_ERROR_STARTING_CONNECTION_HANDLERS;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
@@ -28,6 +29,8 @@ import java.net.SocketTimeoutException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 import javax.management.ObjectName;
 
@@ -40,14 +43,17 @@ import com.sun.management.snmp.manager.SnmpSession;
 
 import org.forgerock.i18n.LocalizableMessage;
 import org.forgerock.opendj.ldap.ResultCode;
+import org.forgerock.opendj.reactive.LDAPConnectionHandler2;
 import org.forgerock.opendj.server.config.meta.SNMPConnectionHandlerCfgDefn;
 import org.forgerock.opendj.server.config.server.SNMPConnectionHandlerCfg;
+import org.forgerock.opendj.server.embedded.EmbeddedDirectoryServerException;
 import org.opends.server.DirectoryServerTestCase;
 import org.opends.server.TestCaseUtils;
 import org.opends.server.core.DirectoryServer;
 import org.opends.server.extensions.InitializationUtils;
 import org.opends.server.types.Entry;
 import org.opends.server.types.HostPort;
+import org.opends.server.util.TestTimer;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
@@ -170,6 +176,125 @@ public class SNMPListenAddressTestCase extends DirectoryServerTestCase
   }
 
   @Test
+  public void serverRestartsWithLdapAndSnmpOnTheSamePort() throws Exception
+  {
+    int sharedPort = TestCaseUtils.findFreePort();
+    TestCaseUtils.addEntry(ldapEntry(sharedPort));
+    try
+    {
+      TestCaseUtils.addEntry(configEntry(sharedPort, false, loopback));
+      TestCaseUtils.getServer().stop(getClass().getName(), STOP);
+      TestCaseUtils.getServer().start();
+      new TestTimer.Builder().maxSleep(10, TimeUnit.SECONDS).sleepTimes(100, TimeUnit.MILLISECONDS).toTimer()
+          .repeatUntilSuccess(() -> assertTrue(TestCaseUtils.isAcceptingConnections(loopback, sharedPort)));
+      assertServesMib(loopback, sharedPort);
+    }
+    finally
+    {
+      TestCaseUtils.restartServer();
+    }
+  }
+
+  @Test
+  public void serverRejectsTwoSnmpHandlersOnTheSameAddressAndPort() throws Exception
+  {
+    assertConflictingHandlersRejected(loopback);
+  }
+
+  @Test
+  public void serverRejectsOverlappingWildcardAndSpecificSnmpListeners() throws Exception
+  {
+    assertConflictingHandlersRejected(InetAddress.getByName("0.0.0.0"));
+  }
+
+  private void assertConflictingHandlersRejected(InetAddress firstAddress) throws Exception
+  {
+    TestCaseUtils.addEntry(configEntry(port, false, firstAddress));
+    try
+    {
+      TestCaseUtils.addEntry(configEntry("Second SNMP", port, false, loopback));
+      TestCaseUtils.getServer().stop(getClass().getName(), STOP);
+      EmbeddedDirectoryServerException failure =
+          expectThrows(EmbeddedDirectoryServerException.class, TestCaseUtils.getServer()::start);
+      assertThat(failure).hasMessageContaining(ERR_ERROR_STARTING_CONNECTION_HANDLERS.get().toString());
+    }
+    finally
+    {
+      TestCaseUtils.restartServer();
+    }
+  }
+
+  @Test
+  public void failedSecondHandlerPreservesTheFirstHandlersMBeans() throws Exception
+  {
+    Entry first = configEntry(port, true, loopback);
+    TestCaseUtils.addEntry(first);
+    try
+    {
+      Set<ObjectName> servers = rows("DsTableEntry");
+      Set<ObjectName> interfaces = rows("DsApplIfOpsEntry");
+      assertThat(servers).isNotEmpty();
+      assertThat(interfaces).isNotEmpty();
+
+      int secondPort = freeUdpPort();
+      TestCaseUtils.addEntry(configEntry("Second SNMP", secondPort, true, loopback));
+      assertCanBind(loopback, secondPort);
+      assertServesMib(loopback, port);
+      assertThat(rows("DsTableEntry")).containsAll(servers);
+      assertThat(rows("DsApplIfOpsEntry")).containsAll(interfaces);
+
+      TestCaseUtils.deleteEntry(first);
+      assertThat(rows("DsTableEntry")).isEmpty();
+      assertThat(rows("DsApplIfOpsEntry")).isEmpty();
+    }
+    finally
+    {
+      TestCaseUtils.restartServer();
+    }
+  }
+
+  @Test
+  public void removesTheInterfaceRowWhenItsHandlerIsDeleted() throws Exception
+  {
+    start(config(port, true, loopback));
+    Set<ObjectName> initial = rows("DsApplIfOpsEntry");
+    Entry ldap = ldapEntry(TestCaseUtils.findFreePort());
+    TestCaseUtils.addEntry(ldap);
+    try
+    {
+      assertThat(rows("DsApplIfOpsEntry")).hasSize(initial.size() + 1);
+    }
+    finally
+    {
+      TestCaseUtils.deleteEntry(ldap);
+    }
+    assertThat(rows("DsApplIfOpsEntry")).isEqualTo(initial);
+  }
+
+  private static Entry ldapEntry(int listenPort) throws Exception
+  {
+    return TestCaseUtils.makeEntry(
+        "dn: cn=Test LDAP Connection Handler,cn=Connection Handlers,cn=config",
+        "objectClass: top",
+        "objectClass: ds-cfg-connection-handler",
+        "objectClass: ds-cfg-ldap-connection-handler",
+        "cn: Test LDAP Connection Handler",
+        "ds-cfg-java-class: " + LDAPConnectionHandler2.class.getName(),
+        "ds-cfg-enabled: true",
+        "ds-cfg-listen-address: 127.0.0.1",
+        "ds-cfg-listen-port: " + listenPort,
+        "ds-cfg-use-ssl: false",
+        "ds-cfg-allow-ldap-v2: false",
+        "ds-cfg-allow-start-tls: false");
+  }
+
+  private static Set<ObjectName> rows(String type) throws Exception
+  {
+    String domain = SNMPConnectionHandlerDefinitions.SNMP_DOMAIN;
+    return DirectoryServer.getJMXMBeanServer().queryNames(new ObjectName(domain + "type=" + type + ",*"), null);
+  }
+
+  @Test
   public void releasesTheFirstAddressWhenTheSecondIsBusy() throws Exception
   {
     SNMPConnectionHandlerCfg cfg = config(port, false, loopback, other);
@@ -204,13 +329,18 @@ public class SNMPListenAddressTestCase extends DirectoryServerTestCase
 
   private Entry configEntry(int listenPort, boolean register, InetAddress... addresses) throws Exception
   {
+    return configEntry("Test SNMP", listenPort, register, addresses);
+  }
+
+  private Entry configEntry(String name, int listenPort, boolean register, InetAddress... addresses) throws Exception
+  {
     File jar = new File(System.getProperty("org.opends.server.snmp.opendmk"), "jdmkrt.jar");
     List<String> ldif = new ArrayList<>(Arrays.asList(
-        "dn: cn=Test SNMP,cn=Connection Handlers,cn=config",
+        "dn: cn=" + name + ",cn=Connection Handlers,cn=config",
         "objectClass: top",
         "objectClass: ds-cfg-connection-handler",
         "objectClass: ds-cfg-snmp-connection-handler",
-        "cn: Test SNMP",
+        "cn: " + name,
         "ds-cfg-java-class: org.opends.server.snmp.SNMPConnectionHandler",
         "ds-cfg-enabled: true",
         "ds-cfg-opendmk-jarfile: " + jar,

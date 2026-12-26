@@ -60,6 +60,9 @@ public class DsMIBImpl extends DsMIB implements NotificationListener {
    */
   private boolean registeredSnmpMBean = false;
 
+  // A row can be present in the local MIB even if another handler owns its JMX name.
+  private final Set<ObjectName> registeredEntries = new HashSet<>();
+
   /**
    * List of DsTableEntries.
    * SNMP dsTable contains the list of Directory Servers
@@ -128,13 +131,29 @@ public class DsMIBImpl extends DsMIB implements NotificationListener {
    * Returns the Set of ObjectName of all the created entries in all the Table.
    * @return The Set of ObjectName
    */
-  @SuppressWarnings("unchecked")
-  public Set<ObjectName> getEntriesObjectNames() {
+  public synchronized Set<ObjectName> getEntriesObjectNames() {
     Set<ObjectName> results = new HashSet<ObjectName>();
     results.addAll(this.dsTableEntries.keySet());
-    results.addAll(this.dsApplIfOpsTableEntries.keySet());
+    this.dsApplIfOpsTableEntries.values().forEach(entry -> results.add(entry.getObjectName()));
     results.addAll(this.dsIntTableEntries.keySet());
     return results;
+  }
+
+  private void registerEntry(DsEntry entry) throws Exception {
+    if (registeredSnmpMBean) {
+      ObjectName name = entry.getObjectName();
+      server.registerMBean(entry, name);
+      registeredEntries.add(name);
+    }
+  }
+
+  // After removing the notification listener, wait for any in-flight callback
+  // and prevent late callbacks from registering more rows during shutdown.
+  synchronized Set<ObjectName> detachRegisteredEntries() {
+    registeredSnmpMBean = false;
+    Set<ObjectName> names = Set.copyOf(registeredEntries);
+    registeredEntries.clear();
+    return names;
   }
 
   /**
@@ -158,26 +177,17 @@ public class DsMIBImpl extends DsMIB implements NotificationListener {
    */
   @Override
   public void handleNotification(Notification notification, Object handback) {
-    if (notification instanceof MBeanServerNotification) {
-      MBeanServerNotification notif = (MBeanServerNotification) notification;
-      // Process the ConnectionHandler Registration
-      if (notif.getType().equals(
-              MBeanServerNotification.REGISTRATION_NOTIFICATION)) {
-        ObjectName name = notif.getMBeanName();
-        if ((name.getKeyProperty("Rdn1").equals("cn-monitor")) &&
-                (isAConnectionHandler(name))) {
-          addRowInDsApplIfOpsTable(name);
-        }
-      }
-      // Process the ConnectionHandler unregistration
-      else if (notif.getType().equals(
-              MBeanServerNotification.UNREGISTRATION_NOTIFICATION)) {
-        ObjectName name = notif.getMBeanName();
-        if ((name.getKeyProperty("Rdn1").equals("cn-monitor")) &&
-                (isAConnectionHandler(name))) {
-          removeRowInDsApplIfOpsTable(name);
-        }
-      }
+    if (!(notification instanceof MBeanServerNotification)) {
+      return;
+    }
+    ObjectName name = ((MBeanServerNotification) notification).getMBeanName();
+    if (!"cn-monitor".equals(name.getKeyProperty("Rdn1")) || !isAConnectionHandler(name)) {
+      return;
+    }
+    if (MBeanServerNotification.REGISTRATION_NOTIFICATION.equals(notification.getType())) {
+      addRowInDsApplIfOpsTable(name);
+    } else if (MBeanServerNotification.UNREGISTRATION_NOTIFICATION.equals(notification.getType())) {
+      removeRowInDsApplIfOpsTable(name);
     }
   }
 
@@ -246,10 +256,7 @@ public class DsMIBImpl extends DsMIB implements NotificationListener {
       // Add the entry in the table
       this.DsTable.addEntry(entry, entry.getObjectName());
       this.dsTableEntries.put(entry.getObjectName(), entry);
-      if (this.registeredSnmpMBean) {
-        // Register the SNMP OID MBean
-        this.server.registerMBean(entry, entry.getObjectName());
-      }
+      registerEntry(entry);
     } catch (Exception ex) {
         logger.traceException(ex);
         return false;
@@ -270,7 +277,7 @@ public class DsMIBImpl extends DsMIB implements NotificationListener {
    * @param connectionHandlerName to add
    * @return true if the entry has been added else false
    */
-  private boolean addRowInDsApplIfOpsTable(ObjectName connectionHandlerName) {
+  private synchronized boolean addRowInDsApplIfOpsTable(ObjectName connectionHandlerName) {
     try {
 
       // Created the entry
@@ -279,17 +286,14 @@ public class DsMIBImpl extends DsMIB implements NotificationListener {
               this.applIndex, this.applIfOpsIndex);
 
       // If the entry already exists then nothing to do
-      if (this.dsApplIfOpsTableEntries.containsKey(entry.getObjectName())) {
+      if (this.dsApplIfOpsTableEntries.containsKey(connectionHandlerName)) {
         return true;
       }
       // Add the entry in the Table
       this.DsApplIfOpsTable.addEntry(entry);
-      this.dsApplIfOpsTableEntries.put(entry.getObjectName(), entry);
+      this.dsApplIfOpsTableEntries.put(connectionHandlerName, entry);
       this.applIfOpsIndex++;
-      if (this.registeredSnmpMBean) {
-        // Register the SNMP OID MBean in the MBeanServer
-        this.server.registerMBean(entry, entry.getObjectName());
-      }
+      registerEntry(entry);
     } catch (Exception ex) {
         logger.traceException(ex);
         return false;
@@ -302,7 +306,7 @@ public class DsMIBImpl extends DsMIB implements NotificationListener {
    * @param connectionHandlerName
    * @return true if the entry has been removed else false
    */
-  private boolean removeRowInDsApplIfOpsTable(ObjectName connectionHandlerName){
+  private synchronized boolean removeRowInDsApplIfOpsTable(ObjectName connectionHandlerName) {
     try {
       // Check if the entry is known
       if (!this.dsApplIfOpsTableEntries.containsKey(connectionHandlerName)) {
@@ -313,7 +317,9 @@ public class DsMIBImpl extends DsMIB implements NotificationListener {
 
       this.DsApplIfOpsTable.removeEntry(entry);
       this.dsApplIfOpsTableEntries.remove(connectionHandlerName);
-      this.server.unregisterMBean(entry.getObjectName());
+      if (registeredEntries.remove(entry.getObjectName())) {
+        server.unregisterMBean(entry.getObjectName());
+      }
       return true;
     } catch (Exception ex) {
       return false;
@@ -332,7 +338,7 @@ public class DsMIBImpl extends DsMIB implements NotificationListener {
     // Second level
     String Rdn3 = name.getKeyProperty("Rdn3");
     if ((Rdn3==null) || (Rdn3.length()==0)) {
-      if ((Rdn2.contains("Connection_Handler")) &&
+      if (Rdn2 != null && Rdn2.contains("Connection_Handler") &&
             (!(Rdn2.endsWith("_Statistics")))) {
          return true;
       }

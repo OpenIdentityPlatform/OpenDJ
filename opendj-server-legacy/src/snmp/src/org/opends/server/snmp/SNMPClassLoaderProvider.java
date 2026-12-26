@@ -234,9 +234,7 @@ public class SNMPClassLoaderProvider {
             } catch (Exception ex) {
                 logger.traceException(ex);
             }
-            if (currentConfig.isRegisteredMbean()) {
-                registeredNames.addAll(dsMib.getMib().getEntriesObjectNames());
-            }
+            registeredNames.addAll(dsMib.getMib().detachRegisteredEntries());
         }
         dsMib = null;
         usmObjName = null;

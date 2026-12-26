@@ -42,6 +42,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.text.DecimalFormat;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -97,6 +98,7 @@ import org.opends.server.api.CertificateMapper;
 import org.opends.server.api.ClientConnection;
 import org.opends.server.api.CompressedSchema;
 import org.opends.server.api.ConnectionHandler;
+import org.opends.server.api.ConnectionHandler.Transport;
 import org.opends.server.api.DirectoryServerMBean;
 import org.opends.server.api.EntryCache;
 import org.opends.server.api.ExportTaskListener;
@@ -3598,23 +3600,26 @@ public final class DirectoryServer
    */
   private void startConnectionHandlers() throws ConfigException
   {
-    Map<HostPort, ConnectionHandler<?>> listenerOwners = new LinkedHashMap<>();
+    Set<HostPort> tcpListeners = new HashSet<>();
+    List<HostPort> udpListeners = new ArrayList<>();
     Set<LocalizableMessage> errorMessages = new LinkedHashSet<>();
-    // Check that the port specified in the connection handlers is available.
     for (ConnectionHandler<?> c : connectionHandlers)
     {
-      for (HostPort listener : c.getListeners())
+      boolean udp = c.getTransport() == Transport.UDP;
+      Collection<HostPort> used = udp ? udpListeners : tcpListeners;
+      Collection<HostPort> requested = c.getStartupListeners();
+      for (HostPort listener : requested)
       {
-        // HostPort treats all local addresses as equal. A handler can listen on
-        // several of them, so only a different handler can cause a conflict here.
-        ConnectionHandler<?> owner = listenerOwners.putIfAbsent(listener, c);
-        if (owner != null && owner != c)
+        if (udp ? overlapsUdpListener(used, listener) : used.contains(listener))
         {
           LocalizableMessage message = ERR_HOST_PORT_ALREADY_SPECIFIED.get(c.getConnectionHandlerName(), listener);
           logger.error(message);
           errorMessages.add(message);
         }
       }
+      // Check only against earlier handlers. HostPort treats different local
+      // addresses of a single multi-address handler as equal.
+      used.addAll(requested);
     }
 
     if (!errorMessages.isEmpty())
@@ -3634,6 +3639,23 @@ public final class DirectoryServer
     {
       handler.start();
     }
+  }
+
+  private static boolean overlapsUdpListener(Collection<HostPort> used, HostPort listener)
+  {
+    // UDP handlers supply numeric addresses. A wildcard covers every specific
+    // address on the port, regardless of which handler initialized first.
+    for (HostPort other : used)
+    {
+      if (listener.getPort() == other.getPort()
+          && (HostPort.WILDCARD_ADDRESS.equals(listener.getHost())
+              || HostPort.WILDCARD_ADDRESS.equals(other.getHost())
+              || listener.getHost().equals(other.getHost())))
+      {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
