@@ -1314,6 +1314,12 @@ void serviceMain(int argc, char* argv[])
       // start failed
       DWORD serviceExit = code == SERVICE_OFFLINE_CRYPTO_BUSY ? OFFLINE_CRYPTO_IN_PROGRESS : (DWORD)-1;
       debugError("serviceMain: doStartApplication() failed");
+      // The SCM may terminate the process as soon as we report SERVICE_STOPPED.
+      reportLogEvent(
+        EVENTLOG_ERROR_TYPE,
+        WIN_EVENT_ID_SERVER_START_FAILED,
+        argCount, logArgs
+      );
       _serviceCurStatus = SERVICE_STOPPED;
       updateServiceStatus (
         _serviceCurStatus,
@@ -1322,11 +1328,7 @@ void serviceMain(int argc, char* argv[])
         CHECKPOINT_NO_ONGOING_OPERATION,
         TIMEOUT_NONE,
         _serviceStatusHandle);
-      reportLogEvent(
-        EVENTLOG_ERROR_TYPE,
-        WIN_EVENT_ID_SERVER_START_FAILED,
-        argCount, logArgs
-      );
+      return;
     }
   }
   else
