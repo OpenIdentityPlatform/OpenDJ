@@ -22,9 +22,11 @@ import javax.management.MBeanServer;
 
 import com.sun.management.snmp.agent.SnmpMib;
 
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Hashtable;
 import java.util.Iterator;
+import java.util.Map;
 import java.util.Set;
 
 import javax.management.MBeanServerNotification;
@@ -76,8 +78,8 @@ public class DsMIBImpl extends DsMIB implements NotificationListener {
    * operations and errors for each application protocol interface
    * of a Directory Server
    */
-  private Hashtable<ObjectName, DsEntry> dsApplIfOpsTableEntries =
-          new Hashtable<ObjectName, DsEntry>();
+  // Guarded by this together with the table, its index and registeredEntries.
+  private final Map<ObjectName, DsApplIfOpsEntryImpl> dsApplIfOpsTableEntries = new HashMap<>();
 
   /**
    * List of DsIntTableEntries.
@@ -119,7 +121,6 @@ public class DsMIBImpl extends DsMIB implements NotificationListener {
     this.monitor = SNMPMonitor.getMonitor(server);
     this.registeredSnmpMBean = registered;
     this.dsTableEntries.clear();
-    this.dsApplIfOpsTableEntries.clear();
     this.dsIntTableEntries.clear();
     // Initialize the MIB
     initDsTables();
@@ -161,7 +162,7 @@ public class DsMIBImpl extends DsMIB implements NotificationListener {
    * @return Set of created entries
    */
   @SuppressWarnings("unchecked")
-  public Set<ObjectName> getEntries() {
+  public synchronized Set<ObjectName> getEntries() {
     Set results = new HashSet();
     results.addAll(this.dsTableEntries.values());
     results.addAll(this.dsApplIfOpsTableEntries.values());
@@ -308,12 +309,10 @@ public class DsMIBImpl extends DsMIB implements NotificationListener {
    */
   private synchronized boolean removeRowInDsApplIfOpsTable(ObjectName connectionHandlerName) {
     try {
-      // Check if the entry is known
-      if (!this.dsApplIfOpsTableEntries.containsKey(connectionHandlerName)) {
+      DsApplIfOpsEntryImpl entry = dsApplIfOpsTableEntries.get(connectionHandlerName);
+      if (entry == null) {
         return false;
       }
-      DsApplIfOpsEntryImpl entry = (DsApplIfOpsEntryImpl)
-              this.dsApplIfOpsTableEntries.get(connectionHandlerName);
 
       this.DsApplIfOpsTable.removeEntry(entry);
       this.dsApplIfOpsTableEntries.remove(connectionHandlerName);

@@ -94,7 +94,8 @@ $ dsconfig \
 ----
 The default listen port is 161 and the default trap destination port is 162. If you change the listen port after enabling SNMP, disable and re-enable the handler.
 
-The default SNMP handler listens on all interfaces. To restrict SNMP to specific interfaces, leave the default handler disabled and set `listen-address` when you create a handler. The property is read-only after creation. Repeat `--set listen-address` for each additional address.
+The default SNMP handler listens on all interfaces. To restrict SNMP to specific interfaces, leave the default handler disabled and set `listen-address` when you create a handler. The property is read-only after creation. Repeat `--set listen-address` for each additional address on the same handler.
+The server rejects two enabled SNMP handlers on the same UDP port at startup, even if their listen addresses differ. A TCP handler can use the same port number.
 
 This example allows local monitoring over IPv4. If the handler cannot bind every configured address, it releases the ports it opened and logs the failure.
 

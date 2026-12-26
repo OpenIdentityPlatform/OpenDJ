@@ -198,19 +198,6 @@ public abstract class ConnectionHandler
     return Transport.TCP;
   }
 
-  /**
-   * Returns the endpoints to check for conflicts at server startup. Handlers
-   * that bind during initialization must include endpoints that failed to bind.
-   * UDP handlers supply numeric addresses and use {@link HostPort#WILDCARD_ADDRESS}
-   * for a listener that covers all interfaces.
-   *
-   * @return the listeners requested by this handler
-   */
-  public Collection<HostPort> getStartupListeners()
-  {
-    return getListeners();
-  }
-
 
 
   /**

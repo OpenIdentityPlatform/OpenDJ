@@ -16,14 +16,16 @@
 package org.opends.server.snmp;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.opends.messages.CoreMessages.ERR_ERROR_STARTING_CONNECTION_HANDLERS;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
 import java.io.File;
+import java.io.IOException;
+import java.net.BindException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.util.ArrayList;
@@ -51,6 +53,7 @@ import org.opends.server.DirectoryServerTestCase;
 import org.opends.server.TestCaseUtils;
 import org.opends.server.core.DirectoryServer;
 import org.opends.server.extensions.InitializationUtils;
+import org.opends.server.types.Attributes;
 import org.opends.server.types.Entry;
 import org.opends.server.types.HostPort;
 import org.opends.server.util.TestTimer;
@@ -162,8 +165,10 @@ public class SNMPListenAddressTestCase extends DirectoryServerTestCase
     TestCaseUtils.addEntry(configEntry(port, false, loopback, other));
     try
     {
-      // Keep the configuration across this restart. The server checks for conflicts
-      // between handlers only at startup.
+      // Only enabled handlers claim a port at startup.
+      Entry disabled = configEntry("Disabled SNMP", port, false, loopback);
+      disabled.replaceAttribute(Attributes.create("ds-cfg-enabled", "false"));
+      TestCaseUtils.addEntry(disabled);
       TestCaseUtils.getServer().stop(getClass().getName(), STOP);
       TestCaseUtils.getServer().start();
       assertServesMib(loopback, port);
@@ -178,7 +183,7 @@ public class SNMPListenAddressTestCase extends DirectoryServerTestCase
   @Test
   public void serverRestartsWithLdapAndSnmpOnTheSamePort() throws Exception
   {
-    int sharedPort = TestCaseUtils.findFreePort();
+    int sharedPort = freeTcpAndUdpPort();
     TestCaseUtils.addEntry(ldapEntry(sharedPort));
     try
     {
@@ -202,6 +207,12 @@ public class SNMPListenAddressTestCase extends DirectoryServerTestCase
   }
 
   @Test
+  public void serverRejectsTwoSnmpHandlersOnDifferentAddressesOfTheSamePort() throws Exception
+  {
+    assertConflictingHandlersRejected(other);
+  }
+
+  @Test
   public void serverRejectsOverlappingWildcardAndSpecificSnmpListeners() throws Exception
   {
     assertConflictingHandlersRejected(InetAddress.getByName("0.0.0.0"));
@@ -216,7 +227,7 @@ public class SNMPListenAddressTestCase extends DirectoryServerTestCase
       TestCaseUtils.getServer().stop(getClass().getName(), STOP);
       EmbeddedDirectoryServerException failure =
           expectThrows(EmbeddedDirectoryServerException.class, TestCaseUtils.getServer()::start);
-      assertThat(failure).hasMessageContaining(ERR_ERROR_STARTING_CONNECTION_HANDLERS.get().toString());
+      assertThat(failure.getMessage()).contains("Test SNMP", "Second SNMP", Integer.toString(port));
     }
     finally
     {
@@ -353,6 +364,24 @@ public class SNMPListenAddressTestCase extends DirectoryServerTestCase
       ldif.add("ds-cfg-listen-address: " + address.getHostAddress());
     }
     return TestCaseUtils.makeEntry(ldif.toArray(new String[0]));
+  }
+
+  private int freeTcpAndUdpPort() throws IOException
+  {
+    while (true)
+    {
+      try (ServerSocket tcp = TestCaseUtils.bindFreePort())
+      {
+        try (DatagramSocket udp = new DatagramSocket(tcp.getLocalPort(), loopback))
+        {
+          return udp.getLocalPort();
+        }
+        catch (BindException e)
+        {
+          // Only UDP is busy. Try the next TCP candidate assigned to this test JVM.
+        }
+      }
+    }
   }
 
   private static int freeUdpPort() throws Exception

@@ -42,10 +42,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.text.DecimalFormat;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -3600,17 +3600,15 @@ public final class DirectoryServer
    */
   private void startConnectionHandlers() throws ConfigException
   {
-    Set<HostPort> tcpListeners = new HashSet<>();
-    List<HostPort> udpListeners = new ArrayList<>();
+    Map<Transport, Set<HostPort>> listeners = new EnumMap<>(Transport.class);
     Set<LocalizableMessage> errorMessages = new LinkedHashSet<>();
     for (ConnectionHandler<?> c : connectionHandlers)
     {
-      boolean udp = c.getTransport() == Transport.UDP;
-      Collection<HostPort> used = udp ? udpListeners : tcpListeners;
-      Collection<HostPort> requested = c.getStartupListeners();
+      Set<HostPort> used = listeners.computeIfAbsent(c.getTransport(), key -> new HashSet<>());
+      Collection<HostPort> requested = c.getListeners();
       for (HostPort listener : requested)
       {
-        if (udp ? overlapsUdpListener(used, listener) : used.contains(listener))
+        if (used.contains(listener))
         {
           LocalizableMessage message = ERR_HOST_PORT_ALREADY_SPECIFIED.get(c.getConnectionHandlerName(), listener);
           logger.error(message);
@@ -3639,23 +3637,6 @@ public final class DirectoryServer
     {
       handler.start();
     }
-  }
-
-  private static boolean overlapsUdpListener(Collection<HostPort> used, HostPort listener)
-  {
-    // UDP handlers supply numeric addresses. A wildcard covers every specific
-    // address on the port, regardless of which handler initialized first.
-    for (HostPort other : used)
-    {
-      if (listener.getPort() == other.getPort()
-          && (HostPort.WILDCARD_ADDRESS.equals(listener.getHost())
-              || HostPort.WILDCARD_ADDRESS.equals(other.getHost())
-              || listener.getHost().equals(other.getHost())))
-      {
-        return true;
-      }
-    }
-    return false;
   }
 
   /**
