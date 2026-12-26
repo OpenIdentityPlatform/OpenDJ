@@ -59,6 +59,9 @@ function Invoke-Startup([int]$StartCode, [int]$RemoveCode) {
     if ($RemoveCode -ne 0 -and $state.Attempts -ne 0) {
         throw 'The self-test tried to delete the executable after service removal failed'
     }
+    if ($RemoveCode -ne 0 -and -not (Test-Path -LiteralPath $state.Service -PathType Leaf)) {
+        throw 'The service executable is missing after failed removal'
+    }
     $state.Warnings = $warnings
     return $state
 }
