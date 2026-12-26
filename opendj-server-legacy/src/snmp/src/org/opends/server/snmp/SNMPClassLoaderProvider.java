@@ -13,352 +13,241 @@
  *
  * Copyright 2008-2009 Sun Microsystems, Inc.
  * Portions Copyright 2013-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.snmp;
 
-import com.sun.management.comm.CommunicatorServer;
+import static org.opends.messages.ProtocolMessages.*;
+import static org.opends.server.snmp.SNMPConnectionHandlerDefinitions.SNMP_DOMAIN;
 
 import java.io.File;
-
-import com.sun.management.comm.SnmpV3AdaptorServer;
-import com.sun.management.snmp.InetAddressAcl;
-import com.sun.management.snmp.SnmpEngineParameters;
-import com.sun.management.snmp.UserAcl;
-
 import java.net.InetAddress;
 import java.net.UnknownHostException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
 import java.util.SortedSet;
 
 import javax.management.MBeanServer;
+import javax.management.MBeanServerDelegate;
 import javax.management.ObjectName;
 
+import com.sun.management.comm.CommunicatorServer;
+import com.sun.management.comm.SnmpAdaptorServer;
+import com.sun.management.comm.SnmpV3AdaptorServer;
+import com.sun.management.snmp.InetAddressAcl;
+import com.sun.management.snmp.SnmpEngineParameters;
+
 import org.forgerock.i18n.slf4j.LocalizedLogger;
+import org.forgerock.opendj.config.server.ConfigChangeResult;
 import org.forgerock.opendj.server.config.server.SNMPConnectionHandlerCfg;
 import org.opends.server.core.DirectoryServer;
-import org.forgerock.opendj.config.server.ConfigChangeResult;
+import org.opends.server.types.HostPort;
+import org.opends.server.types.InitializationException;
 import org.opends.server.util.StaticUtils;
-import org.forgerock.util.Reject;
 
-import static org.opends.messages.ProtocolMessages.*;
-
-/**
- * The SNMPClassLoaderProvider.
- */
+/** Loads the OpenDMK classes only once the runtime is available to the handler. */
 public class SNMPClassLoaderProvider {
-
     private static final LocalizedLogger logger = LocalizedLogger.getLoggerForThisClass();
 
-    /**
-     * The current configuration state.
-     */
+    private final List<SnmpV3AdaptorServer> adaptors = new ArrayList<>();
+    private final List<ObjectName> registeredNames = new ArrayList<>();
+    private volatile List<HostPort> listeners = List.of();
+    private List<InetAddress> listenAddresses;
     private SNMPConnectionHandlerCfg currentConfig;
-    /**
-     * MBeanServer of OpenDS.
-     */
     private MBeanServer server;
-    /**
-     * MIB to manage.
-     */
     private DIRECTORY_SERVER_MIBImpl dsMib;
-    /**
-     * ObjectName of the MIB2605.
-     */
-    private ObjectName mibObjName;
-    /**
-     * ObjectName of the SnmpAdaptor.
-     */
-    private ObjectName snmpObjName;
-    /**
-     * SNMP Port Number for SNMP requests.
-     */
-    private int snmpPort = 161;
-    /**
-     * Default SNMP trap port Number for SNMP Traps.
-     */
-    private int snmpTrapPort = 162;
-    /**
-     * Registration of the SNMP MBeans.
-     */
-    private boolean registeredSNMPMBeans = false;
-    /**
-     * The unique name for this connection handler.
-     */
-    private String connectionHandlerName;
-    /**
-     * ObjectName of the UsmMIB.
-     */
-    private ObjectName UsmObjName;
-    private SnmpV3AdaptorServer snmpAdaptor;
-    private String contextName;
-    private boolean sentTraps = true;
+    private ObjectName usmObjName;
+    private SnmpAdaptorServer trapSender;
 
     /**
-     * Default constructor.
-     */
-    public SNMPClassLoaderProvider() {
-    // No implementation required
-    }
-
-    /**
-     * Initialization.
-     * @param configuration The configuration
-     * @throws java.lang.Exception if the SNMP connection handler
-     * could not be initialized
-     */
-    public void initializeConnectionHandler(
-            SNMPConnectionHandlerCfg configuration) throws Exception {
-        // Keep the connection handler configuration
-        this.currentConfig = configuration;
-
-        // Get the Directory Server JMX MBeanServer
-        this.server = DirectoryServer.getJMXMBeanServer();
-
-        // Initialize the Connection Handler with the given configuration
-        this.initializeConnectionHandler();
-    }
-
-    /**
-     * Applies the configuration changes to this change listener.
+     * Initializes the SNMP agent.
      *
-     * @param configuration
-     *          The new configuration containing the changes.
-     * @return Returns information about the result of changing the
-     *         configuration.
+     * @param configuration the handler configuration
+     * @throws Exception if the agent cannot be started
      */
-    public ConfigChangeResult applyConfigurationChange(
-            SNMPConnectionHandlerCfg configuration) {
-        try {
-            // Register/UnRegister SNMP MBeans
-            if ((this.registeredSNMPMBeans) &&
-                    (!configuration.isRegisteredMbean())) {
-                this.unregisterSnmpMBeans();
-                this.registeredSNMPMBeans = configuration.isRegisteredMbean();
-            } else if ((!this.registeredSNMPMBeans) &&
-                    (configuration.isRegisteredMbean())) {
-                this.unregisterSnmpMBeans();
-                this.registeredSNMPMBeans = configuration.isRegisteredMbean();
-            }
+    public void initializeConnectionHandler(SNMPConnectionHandlerCfg configuration) throws Exception {
+        server = DirectoryServer.getJMXMBeanServer();
+        // The listen addresses are fixed at creation, even when a port change restarts the adaptors.
+        listenAddresses = List.copyOf(configuration.getListenAddress());
+        start(configuration, true);
+    }
 
-            // PortNumber/Version
-            if ((this.snmpPort != configuration.getListenPort())) {
-                this.server.unregisterMBean(this.snmpObjName);
-                this.snmpAdaptor.stop();
-                this.snmpPort = configuration.getListenPort();
-                this.snmpAdaptor = this.getSnmpAdaptor(configuration);
-
-
-                // Creates and starts the SNMP Adaptor
-                this.snmpObjName = new ObjectName(
-                        SNMPConnectionHandlerDefinitions.SNMP_DOMAIN +
-                        "class=SnmpAdaptorServer,protocol=snmp," +
-                        "port=" + snmpPort);
-                this.server.registerMBean(this.snmpAdaptor, this.snmpObjName);
-                this.snmpAdaptor.start();
-
-                // Send a coldStart SNMP Trap on the new trap port if required
-                if (this.snmpTrapPort != configuration.getTrapPort()) {
-                    this.snmpTrapPort = configuration.getTrapPort();
-                    this.snmpAdaptor.setTrapPort(snmpTrapPort);
-                    this.snmpAdaptor.snmpV1Trap(0, 0, null);
-                }
-            }
-        } catch (Exception ex) {
-            logger.traceException(ex);
-        }
-
-        // If security file have changed, changeConfiguration not supported.
-        return new ConfigChangeResult();
+    List<HostPort> getListeners() {
+        return listeners;
     }
 
     /**
-     * Gets the ObjectName of the crated USM MIB MBean.
-     * @return The UsmMIB ObjectName
+     * Applies a change to the SNMP handler.
+     *
+     * @param configuration the new configuration
+     * @return the result of applying the change
+     */
+    public ConfigChangeResult applyConfigurationChange(SNMPConnectionHandlerCfg configuration) {
+        ConfigChangeResult result = new ConfigChangeResult();
+        if (currentConfig.getListenPort() != configuration.getListenPort()) {
+            boolean trapPortChanged = currentConfig.getTrapPort() != configuration.getTrapPort();
+            close();
+            try {
+                start(configuration, trapPortChanged);
+            } catch (Exception ex) {
+                logger.traceException(ex);
+                result.setResultCode(DirectoryServer.getCoreConfigManager().getServerErrorResultCode());
+                result.addMessage(ERR_SNMP_CONNHANDLER_BAD_CONFIGURATION.get());
+            }
+        } else if (currentConfig.isRegisteredMbean() != configuration.isRegisteredMbean()) {
+            result.setAdminActionRequired(true);
+        }
+        return result;
+    }
+
+    /**
+     * Returns the name of the USM MIB registered with the directory server.
+     *
+     * @return the USM MIB object name, or null if registration is disabled
      */
     public ObjectName getUsmMIBName() {
-        return this.UsmObjName;
+        return usmObjName;
     }
 
-    // private methods
-    private void initializeConnectionHandler() throws Exception {
-        // Compute the connectionHandler name
-        this.connectionHandlerName = "SNMP Connection Handler " +
-                this.currentConfig.getListenPort();
+    private void start(SNMPConnectionHandlerCfg configuration, boolean sendTrap) throws Exception {
+        currentConfig = configuration;
+        File file = StaticUtils.getFileForPath(configuration.getSecurityAgentFile());
+        if (!file.isFile()) {
+            throw new InitializationException(ERR_SNMP_CONNHANDLER_BAD_CONFIGURATION.get());
+        }
+        System.setProperty("jdmk.security.file", file.getAbsolutePath());
 
-        // Gets the configuration parameters
-        this.snmpPort = this.currentConfig.getListenPort();
-        this.snmpTrapPort = this.currentConfig.getTrapPort();
-        this.registeredSNMPMBeans = this.currentConfig.isRegisteredMbean();
-        this.contextName = this.currentConfig.getCommunity();
-
-        // Creates all the required objects for SNMP MIB 2605 Support
+        InetAddressAcl acl = new SNMPInetAddressAcl(configuration);
+        int port = configuration.getListenPort();
+        List<HostPort> bound = new ArrayList<>();
         try {
-
-            // Creates and starts the SNMP Adaptor
-            this.snmpObjName = new ObjectName(
-                    SNMPConnectionHandlerDefinitions.SNMP_DOMAIN +
-                    "class=SnmpAdaptorServer,protocol=snmp,port=" + snmpPort);
-
-            // Create the SNMP Adaptor with the appropriated parameters
-            this.snmpAdaptor = this.getSnmpAdaptor(this.currentConfig);
-
-            if (this.snmpAdaptor == null) {
-              throw new Exception(
-                   ERR_SNMP_CONNHANDLER_BAD_CONFIGURATION.get().toString());
-            }
-
-            // Create the Usm MIB to allow user management
-            if (this.registeredSNMPMBeans) {
-
-                this.UsmObjName = new ObjectName(
-                        SNMPConnectionHandlerDefinitions.SNMP_DOMAIN +
-                        "type=USM_MIB");
-
-                try {
-                    this.snmpAdaptor.registerUsmMib(server, this.UsmObjName);
-                } catch (Exception ex) {
-                    throw new Exception(
-                      ERR_SNMP_CONNHANDLER_BAD_CONFIGURATION.get().toString());
+            for (InetAddress address : listenAddresses) {
+                SnmpEngineParameters parameters = new SnmpEngineParameters();
+                parameters.activateEncryption();
+                parameters.setUserAcl(new SNMPUserAcl(configuration));
+                // With no explicit address OpenDMK derives its default engine ID from the local host.
+                SnmpV3AdaptorServer adaptor = new SnmpV3AdaptorServer(parameters, null, acl, port,
+                        address.isAnyLocalAddress() ? null : address);
+                adaptor.enableCommunityStringAtContext();
+                adaptor.setTrapPort(configuration.getTrapPort());
+                adaptors.add(adaptor);
+                adaptor.start();
+                // OpenDMK retries a failed bind for five seconds.
+                if (!adaptor.waitState(CommunicatorServer.ONLINE, 10000)) {
+                    throw new InitializationException(ERR_CONNHANDLER_CANNOT_BIND.get(
+                            "SNMP", configuration.dn(), address.getHostAddress(), port, adaptor.getStateString()));
                 }
+                bound.add(new HostPort(address.getHostAddress(), port));
             }
 
-            this.snmpAdaptor.start();
+            registerMibs(configuration);
 
-            // Test  the snmpAdaptor State
-            while (this.snmpAdaptor.getState() == CommunicatorServer.STARTING) {
-                Thread.sleep(1000);
-            }
-
-            // Check if the snmpAdaptor is online
-            if (this.snmpAdaptor.getState() != CommunicatorServer.ONLINE) {
-                throw new Exception(
-                      ERR_SNMP_CONNHANDLER_BAD_CONFIGURATION.get().toString());
-            }
-
-            // Check the trap destinations before trying to sent traps
-            this.sentTraps =
-                    checkTrapsDestinations(
-                    this.currentConfig.getTrapsDestination());
-
-            if (this.sentTraps == false) {
-                logger.error(ERR_SNMP_CONNHANDLER_NO_VALID_TRAP_DESTINATIONS);
+            // OpenDMK binds outgoing traps to the adaptor's listen address, too. A sender that
+            // is never started lets the OS choose the route and sends just once per destination.
+            if (checkTrapsDestinations(configuration.getTrapsDestination())) {
+                trapSender = new SnmpAdaptorServer(acl);
+                trapSender.setTrapPort(configuration.getTrapPort());
+                if (sendTrap) {
+                    sendTrap();
+                }
             } else {
-                // Send a coldStart SNMP Trap.
-                this.snmpAdaptor.setTrapPort(snmpTrapPort);
-                this.snmpAdaptor.snmpV1Trap(
-                        null,
-                        this.currentConfig.getTrapsCommunity(),
-                        0,
-                        0,
-                        null);
+                logger.error(ERR_SNMP_CONNHANDLER_NO_VALID_TRAP_DESTINATIONS);
             }
-            // Create an instance of the customized MIB
-            this.mibObjName = new ObjectName(
-                    SNMPConnectionHandlerDefinitions.SNMP_DOMAIN +
-                    "class=DIRECTORY_SERVER_MIB");
-
-            this.dsMib = new DIRECTORY_SERVER_MIBImpl(
-                    this.registeredSNMPMBeans, this.mibObjName);
-            this.dsMib.preRegister(this.server, this.mibObjName);
-
-            // Register the DS MIB into the defined context
-            this.dsMib.setSnmpAdaptor(snmpAdaptor, this.contextName);
-
-            this.server.registerMBean(this.snmpAdaptor, snmpObjName);
-
+            listeners = List.copyOf(bound);
         } catch (Exception ex) {
-            throw new Exception(
-                    ERR_SNMP_CONNHANDLER_BAD_CONFIGURATION.get().toString());
+            close();
+            throw ex;
         }
     }
 
-    /**
-     * Finalize.
-     */
+    private void registerMibs(SNMPConnectionHandlerCfg configuration) throws Exception {
+        ObjectName mibName = new ObjectName(SNMP_DOMAIN + "class=DIRECTORY_SERVER_MIB");
+        dsMib = new DIRECTORY_SERVER_MIBImpl(configuration.isRegisteredMbean(), mibName);
+        dsMib.preRegister(server, mibName);
+        registeredNames.add(dsMib.getObjectName());
+
+        for (int i = 0; i < adaptors.size(); i++) {
+            SnmpV3AdaptorServer adaptor = adaptors.get(i);
+            if (configuration.isRegisteredMbean()) {
+                // OpenDMK uses fixed JMX names for the USM groups. Export them only once.
+                if (i == 0) {
+                    registerUsmMib(adaptor);
+                } else {
+                    adaptor.registerUsmMib();
+                }
+            }
+            // setSnmpAdaptor would remove the directory MIB from the previous adaptor.
+            adaptor.addMib(dsMib, configuration.getCommunity());
+            String name = SNMP_DOMAIN + "class=SnmpAdaptorServer,protocol=snmp,port=" + configuration.getListenPort();
+            if (i > 0) {
+                name += ",address=" + ObjectName.quote(listenAddresses.get(i).getHostAddress());
+            }
+            registeredNames.add(server.registerMBean(adaptor, new ObjectName(name)).getObjectName());
+        }
+    }
+
+    private void registerUsmMib(SnmpV3AdaptorServer adaptor) throws Exception {
+        // OpenDMK registers groups and user rows under the engine ID. Unregistering the
+        // parent alone leaves these behind and prevents a restart with the same engine ID.
+        ObjectName children = new ObjectName(adaptor.getEngineId() + "/*:*");
+        Set<ObjectName> existing = server.queryNames(children, null);
+        try {
+            usmObjName = new ObjectName(SNMP_DOMAIN + "type=USM_MIB");
+            adaptor.registerUsmMib(server, usmObjName);
+            registeredNames.add(usmObjName);
+        } finally {
+            Set<ObjectName> added = server.queryNames(children, null);
+            added.removeAll(existing);
+            registeredNames.addAll(added);
+        }
+    }
+
+    private void sendTrap() throws Exception {
+        trapSender.snmpV1Trap(null, currentConfig.getTrapsCommunity(), 0, 0, null);
+    }
+
+    /** Sends the shutdown notification and releases all listeners and MBeans. */
     public void finalizeConnectionHandler() {
         try {
-            if (this.sentTraps == true) {
-                // Send a trap when stop
-                this.snmpAdaptor.snmpV1Trap(
-                        null,
-                        this.currentConfig.getTrapsCommunity(),
-                        0,
-                        0,
-                        null);
-            }
-            this.snmpAdaptor.getMibs();
-
-            // Stop the SNMP Adaptor
-            this.snmpAdaptor.stop();
-
-            this.server.unregisterMBean(this.snmpObjName);
-
-            if (this.server.isRegistered(this.mibObjName)) {
-                this.server.unregisterMBean(this.mibObjName);
-            }
-
-
-            this.server.unregisterMBean(new ObjectName(
-                    SNMPConnectionHandlerDefinitions.SNMP_DOMAIN +
-                    "type=group,name=DsMib"));
-
-            // Unregister the created SNMP MBeans
-            if (this.registeredSNMPMBeans) {
-                this.unregisterSnmpMBeans();
-                this.server.unregisterMBean(this.UsmObjName);
+            if (trapSender != null) {
+                sendTrap();
             }
         } catch (Exception ex) {
             logger.traceException(ex);
+        } finally {
+            close();
         }
     }
 
-    private void unregisterSnmpMBeans() {
-        for (ObjectName name : this.dsMib.getMib().getEntriesObjectNames()) {
+    private void close() {
+        listeners = List.of();
+        trapSender = null;
+        for (SnmpV3AdaptorServer adaptor : adaptors) {
+            adaptor.stop();
+            adaptor.waitState(CommunicatorServer.OFFLINE, 5000);
+        }
+        adaptors.clear();
+        if (dsMib != null && dsMib.getMib() != null) {
             try {
-                this.server.unregisterMBean(name);
+                server.removeNotificationListener(MBeanServerDelegate.DELEGATE_NAME, dsMib.getMib());
             } catch (Exception ex) {
+                logger.traceException(ex);
+            }
+            if (currentConfig.isRegisteredMbean()) {
+                registeredNames.addAll(dsMib.getMib().getEntriesObjectNames());
             }
         }
-    }
-
-    private SnmpV3AdaptorServer getSnmpAdaptor(
-            SNMPConnectionHandlerCfg configuration) {
-
-        Reject.ifNull(configuration);
-        SnmpV3AdaptorServer adaptor = null;
-        try {
-
-            // Set the USM security file
-            String usmConfigPath = configuration.getSecurityAgentFile();
-            File file = StaticUtils.getFileForPath(usmConfigPath);
-            if ((!file.isFile()) || (!file.exists())) {
-                return null;
+        dsMib = null;
+        usmObjName = null;
+        for (ObjectName name : registeredNames) {
+            try {
+                server.unregisterMBean(name);
+            } catch (Exception ex) {
+                logger.traceException(ex);
             }
-            System.setProperty("jdmk.security.file", file.getAbsolutePath());
-            // Create the Security Parameters for the engine
-            SnmpEngineParameters engineParameters = new SnmpEngineParameters();
-
-            // Set V3 Security parameters
-            engineParameters.activateEncryption();
-
-            // Create the UACL controller
-            UserAcl uacls = new SNMPUserAcl(configuration);
-            engineParameters.setUserAcl(uacls);
-
-            // V1/V2 Security parameters
-            InetAddressAcl acls =
-                    new SNMPInetAddressAcl(configuration);
-
-            adaptor = new SnmpV3AdaptorServer(engineParameters, null, acls,
-                    configuration.getListenPort(), null);
-
-            // Enable the community to context translation for V1/V2 to V3
-            adaptor.enableCommunityStringAtContext();
-
-            return adaptor;
-        } catch (Exception ex) {
-            logger.trace("Could not instanciate the SNMP Adaptor");
-            return null;
         }
+        registeredNames.clear();
     }
 
     private boolean checkTrapsDestinations(SortedSet<String> destinations) {

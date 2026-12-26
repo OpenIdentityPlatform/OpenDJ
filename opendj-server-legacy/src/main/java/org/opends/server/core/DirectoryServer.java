@@ -3598,17 +3598,18 @@ public final class DirectoryServer
    */
   private void startConnectionHandlers() throws ConfigException
   {
-    Set<HostPort> usedListeners = new LinkedHashSet<>();
+    Map<HostPort, ConnectionHandler<?>> listenerOwners = new LinkedHashMap<>();
     Set<LocalizableMessage> errorMessages = new LinkedHashSet<>();
     // Check that the port specified in the connection handlers is available.
     for (ConnectionHandler<?> c : connectionHandlers)
     {
       for (HostPort listener : c.getListeners())
       {
-        if (!usedListeners.add(listener))
+        // HostPort treats all local addresses as equal. A handler can listen on
+        // several of them, so only a different handler can cause a conflict here.
+        ConnectionHandler<?> owner = listenerOwners.putIfAbsent(listener, c);
+        if (owner != null && owner != c)
         {
-          // The port was already specified: this is a configuration error,
-          // log a message.
           LocalizableMessage message = ERR_HOST_PORT_ALREADY_SPECIFIED.get(c.getConnectionHandlerName(), listener);
           logger.error(message);
           errorMessages.add(message);

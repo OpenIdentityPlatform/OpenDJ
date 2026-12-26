@@ -13,7 +13,7 @@
  *
  * Copyright 2008-2009 Sun Microsystems, Inc.
  * Portions Copyright 2014-2016 ForgeRock AS.
- * Portions Copyright 2024 3A Systems, LLC
+ * Portions Copyright 2024-2026 3A Systems, LLC.
  */
 package org.opends.server.snmp;
 
@@ -62,10 +62,6 @@ public final class SNMPConnectionHandler
      * The list of active client connection.
      */
     private LinkedList<ClientConnection> connectionList;
-    /**
-     * The set of listeners for this connection handler.
-     */
-    private LinkedList<HostPort> listeners = new LinkedList<HostPort>();
     /**
      * SNMP Connection Handler delegation class.
      */
@@ -123,27 +119,20 @@ public final class SNMPConnectionHandler
             return;
         }
 
-        // Clear the listeners list
-        this.listeners.clear();
-        this.listeners.add(new HostPort("0.0.0.0",
-                this.currentConfig.getListenPort()));
-
         if (!this.isOperational(fullpathFile)) {
             logger.error(ERR_SNMP_CONNHANDLER_OPENDMK_JARFILES_NOT_OPERATIONAL,
                   fullpathFile.getAbsolutePath());
             return;
         }
 
-        // Create the SNMPClassLoaderProvider
-        this.provider = new SNMPClassLoaderProvider();
-
-        // Call the delegate class
         try {
-          this.provider.initializeConnectionHandler(this.currentConfig);
-        }
-        catch (Exception ex) {
+            this.provider = new SNMPClassLoaderProvider();
+            this.provider.initializeConnectionHandler(this.currentConfig);
+        } catch (InitializationException ex) {
+            logger.error(ex.getMessageObject());
+        } catch (Exception ex) {
+            logger.traceException(ex);
             logger.error(ERR_SNMP_CONNHANDLER_BAD_CONFIGURATION);
-            return;
         }
     }
 
@@ -169,7 +158,7 @@ public final class SNMPConnectionHandler
      */
     @Override()
     public Collection<HostPort> getListeners() {
-        return this.listeners;
+        return provider == null ? List.of() : provider.getListeners();
     }
 
     /**
