@@ -183,6 +183,21 @@ public abstract class ConnectionHandler
    */
   public abstract String getProtocol();
 
+  /** Socket transports have separate port namespaces. */
+  public enum Transport
+  {
+    /** Stream sockets, including LDAP, HTTP and JMX. */
+    TCP,
+    /** Datagram sockets. */
+    UDP
+  }
+
+  /** @return the transport used by this handler's listeners */
+  public Transport getTransport()
+  {
+    return Transport.TCP;
+  }
+
 
 
   /**
