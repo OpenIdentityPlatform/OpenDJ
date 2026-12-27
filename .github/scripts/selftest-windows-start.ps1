@@ -16,11 +16,35 @@ param([Parameter(Mandatory)][string]$NativeDirectory)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
+
+# The SCM can report SERVICE_STOPPED before Windows releases the service image.
+# Retry only the deletion of this instance's executable, never the service commands.
+function Remove-ServiceExecutable([string]$path) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try {
+            Remove-Item -LiteralPath $path -Force
+            return
+        } catch [System.UnauthorizedAccessException], [System.IO.IOException] {
+            # ERROR_ACCESS_DENIED or ERROR_SHARING_VIOLATION
+            if (($_.Exception.HResult -band 0xffff) -notin 5, 32) { throw }
+            if ($timer.ElapsedMilliseconds -ge 5000) {
+                Get-Process -Name opendj_service -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Path -eq $path } |
+                    ForEach-Object { Write-Warning "Process $($_.Id) is still running from '$path'." }
+                throw
+            }
+            Start-Sleep -Milliseconds 100
+        }
+    }
+}
+
 $id = [Guid]::NewGuid().ToString('N')
 $serviceName = "OpenDJ-Startup-$id"
 $instance = Join-Path $env:TEMP "OpenDJ startup $id"
 $logs = Join-Path $instance 'logs'
 $registered = $false
+$passed = $false
 try {
     New-Item -ItemType Directory $logs, "$instance\bat", "$instance\lib" | Out-Null
     Copy-Item "$NativeDirectory\winlauncher.exe", "$NativeDirectory\opendj_service.exe" "$instance\lib"
@@ -52,11 +76,19 @@ exit /b %errorlevel%
     foreach ($marker in 'server.pid', 'server.starting') {
         if ((Get-Content "$logs\$marker") -ne 'another attempt') { throw "Startup replaced $marker" }
     }
+    $passed = $true
 }
 finally {
-    if ($registered) {
-        & $service remove $instance
-        if ($LASTEXITCODE -ne 0) { throw "Service removal returned $LASTEXITCODE" }
+    try {
+        if ($registered) {
+            & $service remove $instance
+            if ($LASTEXITCODE -ne 0) { throw "Service removal returned $LASTEXITCODE" }
+            Remove-ServiceExecutable $service
+        }
+        if (Test-Path -LiteralPath $instance) { Remove-Item -LiteralPath $instance -Recurse -Force }
+    } catch {
+        # An exception thrown from finally would hide the original test failure.
+        if ($passed) { throw }
+        Write-Warning "Cleanup of '$instance' also failed. $_"
     }
-    if (Test-Path $instance) { Remove-Item $instance -Recurse -Force }
 }
