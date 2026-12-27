@@ -45,6 +45,7 @@ import java.text.DecimalFormat;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -97,6 +98,7 @@ import org.opends.server.api.CertificateMapper;
 import org.opends.server.api.ClientConnection;
 import org.opends.server.api.CompressedSchema;
 import org.opends.server.api.ConnectionHandler;
+import org.opends.server.api.ConnectionHandler.Transport;
 import org.opends.server.api.DirectoryServerMBean;
 import org.opends.server.api.EntryCache;
 import org.opends.server.api.ExportTaskListener;
@@ -3598,22 +3600,24 @@ public final class DirectoryServer
    */
   private void startConnectionHandlers() throws ConfigException
   {
-    Set<HostPort> usedListeners = new LinkedHashSet<>();
+    Map<Transport, Set<HostPort>> listeners = new EnumMap<>(Transport.class);
     Set<LocalizableMessage> errorMessages = new LinkedHashSet<>();
-    // Check that the port specified in the connection handlers is available.
     for (ConnectionHandler<?> c : connectionHandlers)
     {
-      for (HostPort listener : c.getListeners())
+      Set<HostPort> used = listeners.computeIfAbsent(c.getTransport(), key -> new HashSet<>());
+      Collection<HostPort> requested = c.getListeners();
+      for (HostPort listener : requested)
       {
-        if (!usedListeners.add(listener))
+        if (used.contains(listener))
         {
-          // The port was already specified: this is a configuration error,
-          // log a message.
           LocalizableMessage message = ERR_HOST_PORT_ALREADY_SPECIFIED.get(c.getConnectionHandlerName(), listener);
           logger.error(message);
           errorMessages.add(message);
         }
       }
+      // Check only against earlier handlers. HostPort treats different local
+      // addresses of a single multi-address handler as equal.
+      used.addAll(requested);
     }
 
     if (!errorMessages.isEmpty())

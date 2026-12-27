@@ -21,6 +21,8 @@ import static org.opends.messages.ConfigMessages.ERR_CONFIG_CONNHANDLER_CANNOT_I
 import static org.opends.messages.CoreMessages.*;
 import static org.opends.server.util.StaticUtils.stackTraceToSingleLineString;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -39,6 +41,7 @@ import org.forgerock.opendj.server.config.meta.ConnectionHandlerCfgDefn;
 import org.forgerock.opendj.server.config.server.AdministrationConnectorCfg;
 import org.forgerock.opendj.server.config.server.ConnectionHandlerCfg;
 import org.forgerock.opendj.server.config.server.RootCfg;
+import org.forgerock.opendj.server.config.server.SNMPConnectionHandlerCfg;
 import org.opends.server.api.ConnectionHandler;
 import org.opends.server.config.AdministrationConnector;
 import org.opends.server.types.InitializationException;
@@ -225,32 +228,34 @@ public class ConnectionHandlerConfigManager implements
     root.addConnectionHandlerAddListener(this);
     root.addConnectionHandlerDeleteListener(this);
 
-    // Initialize existing connection handles.
+    // OpenDMK binds during initialization. Check the saved configuration before
+    // opening any SNMP sockets, even if a failed handler would report no listeners.
+    List<ConnectionHandlerCfg> enabled = new ArrayList<>();
+    Map<Integer, DN> snmpPorts = new HashMap<>();
     for (String name : root.listConnectionHandlers()) {
-      ConnectionHandlerCfg config = root
-          .getConnectionHandler(name);
-
-      // Register as a change listener for this connection handler
-      // entry so that we will be notified of any changes that may be
-      // made to it.
+      ConnectionHandlerCfg config = root.getConnectionHandler(name);
       config.addChangeListener(this);
-
-      // Ignore this connection handler if it is disabled.
-      if (config.isEnabled()) {
-        // Note that we don't want to start the connection handler
-        // because we're still in the startup process. Therefore, we
-        // will not do so and allow the server to start it at the very
-        // end of the initialization process.
-        ConnectionHandler<? extends ConnectionHandlerCfg> connectionHandler =
-             getConnectionHandler(config);
-
-        // Put this connection handler in the hash so that we will be
-        // able to find it if it is altered.
-        connectionHandlers.put(config.dn(), connectionHandler);
-
-        // Register the connection handler with the Directory Server.
-        DirectoryServer.registerConnectionHandler(connectionHandler);
+      if (!config.isEnabled()) {
+        continue;
       }
+
+      if (config instanceof SNMPConnectionHandlerCfg) {
+        // The first adaptor's JMX name includes only the port. Separate handlers
+        // cannot share it, even on disjoint addresses with registered-mbean disabled.
+        int port = ((SNMPConnectionHandlerCfg) config).getListenPort();
+        DN owner = snmpPorts.putIfAbsent(port, config.dn());
+        if (owner != null) {
+          throw new ConfigException(ERR_SNMP_PORT_ALREADY_SPECIFIED.get(owner, config.dn(), port));
+        }
+      }
+      enabled.add(config);
+    }
+
+    // DirectoryServer starts the handler threads at the end of initialization.
+    for (ConnectionHandlerCfg config : enabled) {
+      ConnectionHandler<?> handler = getConnectionHandler(config);
+      connectionHandlers.put(config.dn(), handler);
+      DirectoryServer.registerConnectionHandler(handler);
     }
   }
 
