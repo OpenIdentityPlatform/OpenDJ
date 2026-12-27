@@ -12,6 +12,7 @@
  * information: "Portions Copyright [year] [name of copyright owner]".
  *
  * Copyright 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.protocols.http.authz;
 
@@ -22,20 +23,29 @@ import static org.forgerock.http.handler.HttpClientHandler.OPTION_SSL_ENABLED_PR
 import static org.forgerock.http.handler.HttpClientHandler.OPTION_TRUST_MANAGERS;
 import static org.forgerock.opendj.rest2ldap.authz.Authorization.newConditionalOAuth2ResourceServerFilter;
 import static org.forgerock.opendj.rest2ldap.authz.ConditionalFilters.newConditionalFilter;
+import static org.forgerock.util.Utils.closeSilently;
+import static org.opends.messages.ConfigMessages.ERR_CONFIG_OAUTH2_CONFIG_ERROR;
 import static org.opends.messages.ConfigMessages.ERR_CONFIG_OAUTH2_INVALID_JSON_POINTER;
 import static org.opends.server.core.DirectoryServer.getIdentityMapper;
 import static org.opends.server.core.DirectoryServer.getKeyManagerProvider;
 import static org.opends.server.core.DirectoryServer.getTrustManagerProvider;
 
 import java.util.ArrayList;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.forgerock.http.Filter;
+import org.forgerock.http.HttpApplicationException;
+import org.forgerock.http.handler.HttpClientHandler;
 import org.forgerock.http.oauth2.AccessTokenException;
 import org.forgerock.http.oauth2.AccessTokenInfo;
 import org.forgerock.http.oauth2.AccessTokenResolver;
 import org.forgerock.http.oauth2.resolver.CachingAccessTokenResolver;
+import org.forgerock.http.protocol.Response;
+import org.forgerock.http.protocol.Status;
 import org.forgerock.json.JsonException;
 import org.forgerock.json.JsonPointer;
 import org.forgerock.opendj.config.server.ConfigException;
@@ -68,6 +78,9 @@ abstract class HttpOAuth2AuthorizationMechanism<T extends HTTPOauth2Authorizatio
   protected final T config;
   protected final ServerContext serverContext;
   private final ConditionalFilter delegate;
+  // Guarded by this. Retirement detaches the client and gives the last lookup responsibility for closing it.
+  private HttpClientHandler httpClient;
+  private int pendingLookups;
 
   HttpOAuth2AuthorizationMechanism(T config, ServerContext serverContext) throws ConfigException
   {
@@ -85,6 +98,19 @@ abstract class HttpOAuth2AuthorizationMechanism<T extends HTTPOauth2Authorizatio
           config.dn(), config.getAuthzidJsonPointer(), e.getMessage()), e);
     }
 
+    try
+    {
+      delegate = newDelegate();
+    }
+    catch (ConfigException | RuntimeException | Error e)
+    {
+      close();
+      throw e;
+    }
+  }
+
+  private ConditionalFilter newDelegate() throws ConfigException
+  {
     AccessTokenResolver resolver = newAccessTokenResolver();
     if (config.isAccessTokenCacheEnabled())
     {
@@ -98,10 +124,13 @@ abstract class HttpOAuth2AuthorizationMechanism<T extends HTTPOauth2Authorizatio
 
     final ConditionalFilter oauth2Filter = newConditionalOAuth2ResourceServerFilter(
         "no_realm", config.getRequiredScope(), resolver, "u:{" + config.getAuthzidJsonPointer()+"}");
-    this.delegate = newConditionalFilter(
-        chainOf(oauth2Filter.getFilter(), new InternalProxyAuthzFilter(getIdentityMapper(config.getIdentityMapperDN()),
-                                                                                         serverContext.getSchema())),
-        oauth2Filter.getCondition());
+    Filter lookup = oauth2Filter.getFilter();
+    if (httpClient != null)
+    {
+      lookup = trackLookups(lookup);
+    }
+    return newConditionalFilter(chainOf(lookup, new InternalProxyAuthzFilter(
+        getIdentityMapper(config.getIdentityMapperDN()), serverContext.getSchema())), oauth2Filter.getCondition());
   }
 
   abstract AccessTokenResolver newAccessTokenResolver() throws ConfigException;
@@ -112,7 +141,91 @@ abstract class HttpOAuth2AuthorizationMechanism<T extends HTTPOauth2Authorizatio
     return delegate;
   }
 
-  static Options toHttpOptions(DN trustManagerDN, DN keyManagerDN) throws ConfigException
+  final HttpClientHandler newHttpClient(DN trustManagerDN, DN keyManagerDN) throws ConfigException
+  {
+    try
+    {
+      httpClient = new HttpClientHandler(toHttpOptions(trustManagerDN, keyManagerDN));
+      return httpClient;
+    }
+    catch (HttpApplicationException e)
+    {
+      throw new ConfigException(ERR_CONFIG_OAUTH2_CONFIG_ERROR.get(config.dn(), e.getMessage()), e);
+    }
+  }
+
+  private Filter trackLookups(Filter filter)
+  {
+    return (context, request, next) -> {
+      final HttpClientHandler client;
+      synchronized (this)
+      {
+        client = httpClient;
+        if (client == null)
+        {
+          // A request may have selected the old route just before it was rebound.
+          return Response.newResponsePromise(new Response(Status.SERVICE_UNAVAILABLE));
+        }
+        pendingLookups++;
+      }
+
+      // A successful handoff also completes the outer promise, so release only once.
+      AtomicBoolean finished = new AtomicBoolean();
+      Runnable release = () -> {
+        if (finished.compareAndSet(false, true))
+        {
+          lookupFinished(client);
+        }
+      };
+      try
+      {
+        return filter.filter(context, request, (ctx, req) -> {
+          // The handler can retire this client synchronously on its own I/O thread.
+          // Keep the lookup counted until the handler returns its promise.
+          try
+          {
+            return next.handle(ctx, req);
+          }
+          finally
+          {
+            release.run();
+          }
+        }).thenFinally(release);
+      }
+      catch (RuntimeException | Error e)
+      {
+        release.run();
+        throw e;
+      }
+    };
+  }
+
+  private synchronized void lookupFinished(HttpClientHandler client)
+  {
+    if (--pendingLookups == 0 && httpClient == null)
+    {
+      // Apache close() joins the reactor thread. Never do that from its own I/O callback.
+      CompletableFuture.runAsync(() -> closeSilently(client));
+    }
+  }
+
+  @Override
+  public final void close()
+  {
+    final HttpClientHandler client;
+    synchronized (this)
+    {
+      client = httpClient;
+      httpClient = null;
+      if (pendingLookups != 0)
+      {
+        return;
+      }
+    }
+    closeSilently(client);
+  }
+
+  private static Options toHttpOptions(DN trustManagerDN, DN keyManagerDN) throws ConfigException
   {
     try
     {

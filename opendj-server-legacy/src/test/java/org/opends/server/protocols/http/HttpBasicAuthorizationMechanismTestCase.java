@@ -39,6 +39,8 @@ import org.forgerock.http.protocol.Response;
 import org.forgerock.http.protocol.Status;
 import org.forgerock.opendj.ldap.Connection;
 import org.forgerock.opendj.ldap.DN;
+import org.forgerock.opendj.ldap.LinkedHashMapEntry;
+import org.forgerock.opendj.ldap.ResultCode;
 import org.forgerock.services.context.ClientContext;
 import org.forgerock.services.context.Context;
 import org.forgerock.services.context.RootContext;
@@ -54,7 +56,7 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
-/** Checks that embedded HTTP Basic authentication enforces the server's password policy. */
+/** Tests HTTP Basic configuration changes and password policy enforcement. */
 @Test(groups = { "precommit", "http" }, sequential = true)
 public class HttpBasicAuthorizationMechanismTestCase extends DirectoryServerTestCase
 {
@@ -69,6 +71,51 @@ public class HttpBasicAuthorizationMechanismTestCase extends DirectoryServerTest
     ServerContext serverContext = TestCaseUtils.getServerContext();
     basicAuthentication = new HttpAuthorizationMechanismFactory(serverContext)
         .newInstance(serverContext.getRootConfig().getHTTPAuthorizationMechanism("HTTP Basic"));
+  }
+
+  @DataProvider
+  public Object[][] runtimeChanges()
+  {
+    return new Object[][] { { false, ResultCode.SUCCESS }, { true, ResultCode.UNWILLING_TO_PERFORM } };
+  }
+
+  @Test(dataProvider = "runtimeChanges")
+  public void endpointUsesUpdatedMechanismAddedAtRuntime(boolean initiallyEnabled, ResultCode expected) throws Exception
+  {
+    String suffix = ",cn=HTTP Authorization Mechanisms,cn=config";
+    DN dn = DN.valueOf("cn=Runtime Basic" + suffix);
+    String endpointDN = "ds-cfg-base-path=/runtime-test,cn=HTTP Endpoints,cn=config";
+    try (Connection admin = newRootConnectionFactory().getConnection())
+    {
+      admin.add(new LinkedHashMapEntry(admin.readEntry("cn=HTTP Basic" + suffix))
+          .setName(dn)
+          .replaceAttribute("cn", "Runtime Basic")
+          .replaceAttribute("ds-cfg-enabled", initiallyEnabled));
+      try
+      {
+        admin.modify("dn: " + dn, "changetype: modify", "replace: ds-cfg-enabled",
+            "ds-cfg-enabled: " + !initiallyEnabled);
+        // A disabled endpoint still checks the mechanism against the active filters.
+        ResultCode result = TestCaseUtils.addEntryOperation("dn: " + endpointDN,
+            "objectClass: top", "objectClass: ds-cfg-http-endpoint", "objectClass: ds-cfg-admin-endpoint",
+            "ds-cfg-base-path: /runtime-test", "ds-cfg-enabled: false",
+            "ds-cfg-java-class: org.opends.server.protocols.http.rest2ldap.AdminEndpoint",
+            "ds-cfg-http-authorization-mechanism: " + dn);
+        if (result == ResultCode.SUCCESS)
+        {
+          admin.delete(endpointDN);
+        }
+        assertEquals(result, expected);
+
+        admin.modify("dn: " + dn, "changetype: modify", "replace: ds-cfg-enabled",
+            "ds-cfg-enabled: " + initiallyEnabled);
+        assertEquals(TestCaseUtils.getServerContext().getConfigurationHandler().getChangeListeners(dn).size(), 1);
+      }
+      finally
+      {
+        admin.delete(dn.toString());
+      }
+    }
   }
 
   @DataProvider

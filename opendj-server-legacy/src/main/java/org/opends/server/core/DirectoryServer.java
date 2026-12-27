@@ -4272,6 +4272,11 @@ public final class DirectoryServer
       directoryServer.workQueue.waitUntilIdle(ServerShutdownMonitor.WAIT_TIME);
     }
 
+    if (directoryServer.httpEndpointConfigManager != null)
+    {
+      directoryServer.httpEndpointConfigManager.closeAuthorizationMechanisms();
+    }
+
     // shutdown replication
     for (SynchronizationProvider<?> provider : directoryServer.synchronizationProviders)
     {
