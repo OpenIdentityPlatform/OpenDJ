@@ -79,6 +79,13 @@ public final class JmxConnectionHandler extends
   /** The JMX RMI Connector associated with the Connection handler. */
   private RmiConnector rmiConnector;
 
+  // A disable can arrive before run() or while RMI is exporting the registry. Keep the
+  // whole start, reconfiguration and stop ordered, without locking the Thread itself.
+  private final Object lifecycleLock = new Object();
+  private Lifecycle lifecycle = Lifecycle.NEW;
+
+  private enum Lifecycle { NEW, STARTED, STOPPED }
+
   /** The unique name for this connection handler. */
   private String connectionHandlerName;
 
@@ -109,6 +116,14 @@ public final class JmxConnectionHandler extends
   @Override
   public ConfigChangeResult applyConfigurationChange(
       JMXConnectionHandlerCfg config) {
+    synchronized (lifecycleLock)
+    {
+      return lifecycle == Lifecycle.STOPPED ? new ConfigChangeResult() : updateConfiguration(config);
+    }
+  }
+
+  private ConfigChangeResult updateConfiguration(JMXConnectionHandlerCfg config)
+  {
     final ConfigChangeResult ccr = new ConfigChangeResult();
 
     // Determine whether the RMI connection needs restarting.
@@ -147,15 +162,19 @@ public final class JmxConnectionHandler extends
       listeners.clear();
       listeners.add(new HostPort(listenAddress.getHostAddress(), config.getListenPort()));
 
-      rmiConnector.finalizeConnectionHandler(portChanged);
-      try
+      // If the initial start is still pending, run() will pick up the new configuration.
+      if (lifecycle == Lifecycle.STARTED)
       {
-        rmiConnector.initialize();
-      }
-      catch (RuntimeException e)
-      {
-        ccr.setResultCode(DirectoryServer.getCoreConfigManager().getServerErrorResultCode());
-        ccr.addMessage(LocalizableMessage.raw(e.getMessage()));
+        rmiConnector.finalizeConnectionHandler(portChanged);
+        try
+        {
+          rmiConnector.initialize();
+        }
+        catch (RuntimeException e)
+        {
+          ccr.setResultCode(DirectoryServer.getCoreConfigManager().getServerErrorResultCode());
+          ccr.addMessage(LocalizableMessage.raw(e.getMessage()));
+        }
       }
     }
 
@@ -180,11 +199,15 @@ public final class JmxConnectionHandler extends
 
   @Override
   public void finalizeConnectionHandler(LocalizableMessage finalizeReason) {
-    // Make sure that we don't get notified of any more changes.
-    currentConfig.removeJMXChangeListener(this);
-
-    // We should also close the RMI registry.
-    rmiConnector.finalizeConnectionHandler(true);
+    synchronized (lifecycleLock)
+    {
+      if (lifecycle != Lifecycle.STOPPED)
+      {
+        lifecycle = Lifecycle.STOPPED;
+        currentConfig.removeJMXChangeListener(this);
+        rmiConnector.finalizeConnectionHandler(true);
+      }
+    }
   }
 
 
@@ -414,8 +437,7 @@ public final class JmxConnectionHandler extends
 
   @Override
   public void processServerShutdown(LocalizableMessage reason) {
-    // We should also close the RMI registry.
-    rmiConnector.finalizeConnectionHandler(true);
+    finalizeConnectionHandler(reason);
   }
 
 
@@ -443,13 +465,21 @@ public final class JmxConnectionHandler extends
 
   @Override
   public void run() {
-    try
+    synchronized (lifecycleLock)
     {
-      rmiConnector.initialize();
-    }
-    catch (RuntimeException ignore)
-    {
-      // Already caught and logged
+      if (lifecycle != Lifecycle.NEW)
+      {
+        return;
+      }
+      lifecycle = Lifecycle.STARTED;
+      try
+      {
+        rmiConnector.initialize();
+      }
+      catch (RuntimeException ignore)
+      {
+        // Already caught and logged
+      }
     }
   }
 
