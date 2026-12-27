@@ -107,18 +107,18 @@ public class RmiConnector
 
 
   /**
-   * Allowlist of the JDK and JMX management types OpenDJ legitimately receives
-   * as MBean operation arguments / attribute values, rejecting everything else
-   * via the trailing {@code !*}. OpenDJ exposes read-only configuration and
-   * monitoring attributes and no MBean operations, so the only types that need
-   * to cross this filter are strings, primitive wrappers and the standard
-   * {@code javax.management} request types ({@code ObjectName},
-   * {@code Attribute}, {@code AttributeList}, {@code QueryExp}, ...).
+   * Allowlist of JDK and JMX management types used in RMI requests.
+   * The trailing {@code !*} rejects other types. RMI transports queries and
+   * operation arguments in {@code MarshalledObject}, which reapplies this filter
+   * when it deserializes its contents. Older JDK clients send a {@code Subject[]}
+   * when registering notification listeners, even without subject delegation.
    */
   private static final String JMX_OPERATION_SERIAL_FILTER =
       "maxdepth=20;"
       + "java.lang.*;java.math.BigInteger;java.math.BigDecimal;"
       + "java.util.*;"
+      + "java.rmi.MarshalledObject;"
+      + "javax.security.auth.Subject;"
       + "javax.management.*;javax.management.openmbean.*;"
       + "!*";
 
