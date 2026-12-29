@@ -34,7 +34,9 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
+import javax.management.MBeanServer;
 import javax.management.ObjectName;
+import javax.management.modelmbean.RequiredModelMBean;
 
 import com.sun.management.snmp.SnmpDefinitions;
 import com.sun.management.snmp.SnmpVarBindList;
@@ -60,6 +62,7 @@ import org.opends.server.util.TestTimer;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /** The SNMP agent and its monitor must agree on the addresses in use. */
@@ -140,13 +143,16 @@ public class SNMPListenAddressTestCase extends DirectoryServerTestCase
   @Test
   public void servesEveryAddressAndSendsEachTrapOnce() throws Exception
   {
-    start(config(port, true, loopback, other));
+    start(InitializationUtils.getConfiguration(SNMPConnectionHandlerCfgDefn.getInstance(),
+        configEntry("SNMP Connection Handler", port, true, loopback, other)));
+    assertThat(handler.getConnectionHandlerName()).isEqualTo("SNMP Connection Handler");
     assertServesMib(loopback, port);
     assertServesMib(other, port);
     assertListeners(port, loopback, other);
     assertOneTrap();
 
     String domain = SNMPConnectionHandlerDefinitions.SNMP_DOMAIN;
+    assertTrue(DirectoryServer.getJMXMBeanServer().isRegistered(new ObjectName(domain + "type=group,name=DsMib")));
     assertThat(DirectoryServer.getJMXMBeanServer().queryNames(
         new ObjectName(domain + "class=SnmpAdaptorServer,port=" + port + ",*"), null)).hasSize(2);
     assertTrue(DirectoryServer.getJMXMBeanServer().isRegistered(new ObjectName(domain + "type=USM_MIB")));
@@ -235,6 +241,121 @@ public class SNMPListenAddressTestCase extends DirectoryServerTestCase
     }
   }
 
+  @DataProvider
+  public Object[][] mbeanRegistrations()
+  {
+    return new Object[][] { { false, false }, { true, true }, { false, true }, { true, false } };
+  }
+
+  @Test(dataProvider = "mbeanRegistrations")
+  public void servesBothSnmpPortsAcrossRestart(boolean registerFirst, boolean registerSecond) throws Exception
+  {
+    String securityFile = System.getProperty("jdmk.security.file");
+    Entry first = configEntry(port, registerFirst, loopback);
+    TestCaseUtils.addEntry(first);
+    try
+    {
+      assertServesMib(loopback, port);
+      int secondPort = freeUdpPort();
+      Entry second = configEntry("Second SNMP", secondPort, registerSecond, loopback);
+      TestCaseUtils.addEntry(second);
+      assertHandlerActive(secondPort, registerSecond);
+      assertHandlerActive(port, registerFirst);
+      assertThat(System.getProperty("jdmk.security.file")).isEqualTo(securityFile);
+
+      TestCaseUtils.getServer().stop(getClass().getName(), STOP);
+      TestCaseUtils.getServer().start();
+      assertHandlerActive(port, registerFirst);
+      assertHandlerActive(secondPort, registerSecond);
+
+      TestCaseUtils.deleteEntry(first);
+      assertHandlerRemoved(port);
+      assertHandlerActive(secondPort, registerSecond);
+
+      TestCaseUtils.deleteEntry(second);
+      assertHandlerRemoved(secondPort);
+    }
+    finally
+    {
+      TestCaseUtils.restartServer();
+    }
+  }
+
+  @Test
+  public void preservesConfiguredEngineIdsAcrossRestart() throws Exception
+  {
+    String firstId = "0x8000002a017f000001000000b1";
+    String secondId = "0x8000002a017f000001000000c1";
+    addHandlerWithEngineId("Test SNMP", port, firstId);
+    try
+    {
+      int secondPort = freeUdpPort();
+      addHandlerWithEngineId("Second SNMP", secondPort, secondId);
+      assertEngineId(port, firstId);
+      assertEngineId(secondPort, secondId);
+
+      TestCaseUtils.getServer().stop(getClass().getName(), STOP);
+      TestCaseUtils.getServer().start();
+      assertEngineId(port, firstId);
+      assertEngineId(secondPort, secondId);
+    }
+    finally
+    {
+      TestCaseUtils.restartServer();
+    }
+  }
+
+  private void addHandlerWithEngineId(String name, int listenPort, String engineId) throws Exception
+  {
+    Entry entry = configEntry(name, listenPort, true, loopback);
+    String file = TestCaseUtils.createTempFile("localEngineID=" + engineId, "localEngineBoots=0");
+    entry.replaceAttribute(Attributes.create("ds-cfg-security-agent-file", file));
+    TestCaseUtils.addEntry(entry);
+  }
+
+  private static void assertEngineId(int listenPort, String engineId) throws Exception
+  {
+    assertThat(DirectoryServer.getJMXMBeanServer().getAttribute(usmMibName(listenPort), "MibName"))
+        .as("USM MIB on UDP port %s", listenPort)
+        .isEqualTo(engineId + "/SNMP_USER_BASED_SM_MIB");
+  }
+
+  private static ObjectName usmMibName(int listenPort) throws Exception
+  {
+    return new ObjectName(SNMPConnectionHandlerDefinitions.SNMP_DOMAIN + "type=USM_MIB,port=" + listenPort);
+  }
+
+  private void assertHandlerActive(int listenPort, boolean register) throws Exception
+  {
+    assertServesMib(loopback, listenPort);
+    assertThat(DirectoryServer.getMonitorProviders()).containsKey("snmp connection handler " + listenPort);
+    MBeanServer server = DirectoryServer.getJMXMBeanServer();
+    String domain = SNMPConnectionHandlerDefinitions.SNMP_DOMAIN;
+    String portKey = ",port=" + listenPort;
+    assertTrue(server.isRegistered(new ObjectName(domain + "type=group,name=DsMib" + portKey)));
+    ObjectName usm = usmMibName(listenPort);
+    assertThat(server.isRegistered(usm)).isEqualTo(register);
+    if (register)
+    {
+      assertThat(server.getAttribute(usm, "MibName").toString()).endsWith("/SNMP_USER_BASED_SM_MIB");
+      assertThat(server.queryNames(new ObjectName("*/UsmUserTable:port=" + listenPort + ",*"), null)).isNotEmpty();
+      assertThat(server.queryNames(new ObjectName(domain + "type=DsTableEntry" + portKey + ",*"), null)).hasSize(1);
+      assertThat(server.queryNames(new ObjectName(domain + "type=DsApplIfOpsEntry" + portKey + ",*"), null))
+          .isNotEmpty();
+    }
+  }
+
+  private void assertHandlerRemoved(int listenPort) throws Exception
+  {
+    assertCanBind(loopback, listenPort);
+    assertThat(DirectoryServer.getMonitorProviders()).doesNotContainKey("snmp connection handler " + listenPort);
+    MBeanServer server = DirectoryServer.getJMXMBeanServer();
+    String pattern = "port=" + listenPort + ",*";
+    assertThat(server.queryNames(new ObjectName(SNMPConnectionHandlerDefinitions.SNMP_DOMAIN + pattern), null))
+        .isEmpty();
+    assertThat(server.queryNames(new ObjectName("*/*:" + pattern), null)).isEmpty();
+  }
+
   @Test
   public void failedSecondHandlerPreservesTheFirstHandlersMBeans() throws Exception
   {
@@ -248,9 +369,20 @@ public class SNMPListenAddressTestCase extends DirectoryServerTestCase
       assertThat(interfaces).isNotEmpty();
 
       int secondPort = freeUdpPort();
-      TestCaseUtils.addEntry(configEntry("Second SNMP", secondPort, true, loopback));
+      // Force rollback after the second handler has registered its MIB and rows.
+      ObjectName occupied = new ObjectName(SNMPConnectionHandlerDefinitions.SNMP_DOMAIN
+          + "class=SnmpAdaptorServer,protocol=snmp,port=" + secondPort);
+      DirectoryServer.getJMXMBeanServer().registerMBean(new RequiredModelMBean(), occupied);
+      try
+      {
+        TestCaseUtils.addEntry(configEntry("Second SNMP", secondPort, true, loopback));
+      }
+      finally
+      {
+        DirectoryServer.getJMXMBeanServer().unregisterMBean(occupied);
+      }
       assertCanBind(loopback, secondPort);
-      assertServesMib(loopback, port);
+      assertHandlerActive(port, true);
       assertThat(rows("DsTableEntry")).containsAll(servers);
       assertThat(rows("DsApplIfOpsEntry")).containsAll(interfaces);
 
@@ -433,7 +565,7 @@ public class SNMPListenAddressTestCase extends DirectoryServerTestCase
       SnmpVarBindList list = new SnmpVarBindList();
       list.addVarBind("1.3.6.1.2.1.66");
       SnmpRequest request = session.snmpGetNextRequest(peer, null, list);
-      assertTrue(request.waitForCompletion(5000), "No response from " + address);
+      assertTrue(request.waitForCompletion(5000), "No response from " + address + ":" + port);
       assertThat(request.getErrorStatus()).isEqualTo(SnmpDefinitions.snmpRspNoError);
       assertThat(request.getResponseVarBindList().getVarBindAt(0).getOid().toString()).startsWith("1.3.6.1.2.1.66.");
     }

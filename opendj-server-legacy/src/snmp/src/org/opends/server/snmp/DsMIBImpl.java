@@ -60,10 +60,7 @@ public class DsMIBImpl extends DsMIB implements NotificationListener {
   /**
    * Register or not the SNMP MBean.
    */
-  private boolean registeredSnmpMBean = false;
-
-  // A row can be present in the local MIB even if another handler owns its JMX name.
-  private final Set<ObjectName> registeredEntries = new HashSet<>();
+  private final boolean registeredSnmpMBean;
 
   /**
    * List of DsTableEntries.
@@ -78,7 +75,7 @@ public class DsMIBImpl extends DsMIB implements NotificationListener {
    * operations and errors for each application protocol interface
    * of a Directory Server
    */
-  // Guarded by this together with the table, its index and registeredEntries.
+  // Guarded by this together with the table and its index.
   private final Map<ObjectName, DsApplIfOpsEntryImpl> dsApplIfOpsTableEntries = new HashMap<>();
 
   /**
@@ -142,19 +139,8 @@ public class DsMIBImpl extends DsMIB implements NotificationListener {
 
   private void registerEntry(DsEntry entry) throws Exception {
     if (registeredSnmpMBean) {
-      ObjectName name = entry.getObjectName();
-      server.registerMBean(entry, name);
-      registeredEntries.add(name);
+      server.registerMBean(entry, entry.getObjectName());
     }
-  }
-
-  // After removing the notification listener, wait for any in-flight callback
-  // and prevent late callbacks from registering more rows during shutdown.
-  synchronized Set<ObjectName> detachRegisteredEntries() {
-    registeredSnmpMBean = false;
-    Set<ObjectName> names = Set.copyOf(registeredEntries);
-    registeredEntries.clear();
-    return names;
   }
 
   /**
@@ -316,7 +302,7 @@ public class DsMIBImpl extends DsMIB implements NotificationListener {
 
       this.DsApplIfOpsTable.removeEntry(entry);
       this.dsApplIfOpsTableEntries.remove(connectionHandlerName);
-      if (registeredEntries.remove(entry.getObjectName())) {
+      if (registeredSnmpMBean) {
         server.unregisterMBean(entry.getObjectName());
       }
       return true;
