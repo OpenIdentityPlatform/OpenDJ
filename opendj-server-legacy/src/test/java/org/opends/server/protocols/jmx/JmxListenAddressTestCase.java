@@ -31,6 +31,7 @@ import java.rmi.registry.LocateRegistry;
 import java.rmi.registry.Registry;
 import java.rmi.server.ObjID;
 import java.rmi.server.RMIClientSocketFactory;
+import java.rmi.server.RMIServerSocketFactory;
 import java.security.cert.X509Certificate;
 import java.util.HashMap;
 import java.util.Map;
@@ -365,6 +366,43 @@ public class JmxListenAddressTestCase extends DirectoryServerTestCase
     if (fixed)
     {
       assertPortReleased(listenAddress, rmiPort);
+    }
+  }
+
+  @Test
+  public void rebindsAfterDelayedReleaseOfTheFixedRmiPort() throws Exception
+  {
+    try (ServerSocket previous = new ServerSocket(0, 50, listenAddress))
+    {
+      final int port = previous.getLocalPort();
+      RMIServerSocketFactory factory = p ->
+      {
+        try
+        {
+          return new ServerSocket(p, 50, listenAddress);
+        }
+        catch (BindException e)
+        {
+          // Model a pending accept completing just after the first bind.
+          previous.close();
+          throw e;
+        }
+      };
+      try (ServerSocket replacement = RmiConnector.rebind(factory, port))
+      {
+        assertEquals(replacement.getLocalPort(), port);
+        assertTrue(isAcceptingConnections(listenAddress, port));
+      }
+    }
+  }
+
+  @Test
+  public void rejectsAPersistentlyOccupiedFixedRmiPort() throws Exception
+  {
+    try (ServerSocket other = new ServerSocket(0, 50, listenAddress))
+    {
+      assertThrows(BindException.class, () ->
+          RmiConnector.rebind(new OpendsRmiServerSocketFactory(listenAddress), other.getLocalPort()));
     }
   }
 
