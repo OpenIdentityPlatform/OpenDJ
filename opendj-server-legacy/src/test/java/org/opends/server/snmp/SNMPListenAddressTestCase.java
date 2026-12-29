@@ -281,6 +281,50 @@ public class SNMPListenAddressTestCase extends DirectoryServerTestCase
     }
   }
 
+  @Test
+  public void preservesConfiguredEngineIdsAcrossRestart() throws Exception
+  {
+    String firstId = "0x8000002a017f000001000000b1";
+    String secondId = "0x8000002a017f000001000000c1";
+    addHandlerWithEngineId("Test SNMP", port, firstId);
+    try
+    {
+      int secondPort = freeUdpPort();
+      addHandlerWithEngineId("Second SNMP", secondPort, secondId);
+      assertEngineId(port, firstId);
+      assertEngineId(secondPort, secondId);
+
+      TestCaseUtils.getServer().stop(getClass().getName(), STOP);
+      TestCaseUtils.getServer().start();
+      assertEngineId(port, firstId);
+      assertEngineId(secondPort, secondId);
+    }
+    finally
+    {
+      TestCaseUtils.restartServer();
+    }
+  }
+
+  private void addHandlerWithEngineId(String name, int listenPort, String engineId) throws Exception
+  {
+    Entry entry = configEntry(name, listenPort, true, loopback);
+    String file = TestCaseUtils.createTempFile("localEngineID=" + engineId, "localEngineBoots=0");
+    entry.replaceAttribute(Attributes.create("ds-cfg-security-agent-file", file));
+    TestCaseUtils.addEntry(entry);
+  }
+
+  private static void assertEngineId(int listenPort, String engineId) throws Exception
+  {
+    assertThat(DirectoryServer.getJMXMBeanServer().getAttribute(usmMibName(listenPort), "MibName"))
+        .as("USM MIB on UDP port %s", listenPort)
+        .isEqualTo(engineId + "/SNMP_USER_BASED_SM_MIB");
+  }
+
+  private static ObjectName usmMibName(int listenPort) throws Exception
+  {
+    return new ObjectName(SNMPConnectionHandlerDefinitions.SNMP_DOMAIN + "type=USM_MIB,port=" + listenPort);
+  }
+
   private void assertHandlerActive(int listenPort, boolean register) throws Exception
   {
     assertServesMib(loopback, listenPort);
@@ -289,7 +333,7 @@ public class SNMPListenAddressTestCase extends DirectoryServerTestCase
     String domain = SNMPConnectionHandlerDefinitions.SNMP_DOMAIN;
     String portKey = ",port=" + listenPort;
     assertTrue(server.isRegistered(new ObjectName(domain + "type=group,name=DsMib" + portKey)));
-    ObjectName usm = new ObjectName(domain + "type=USM_MIB" + portKey);
+    ObjectName usm = usmMibName(listenPort);
     assertThat(server.isRegistered(usm)).isEqualTo(register);
     if (register)
     {
