@@ -24,19 +24,30 @@ import java.io.File;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.SortedSet;
 
+import javax.management.InstanceAlreadyExistsException;
+import javax.management.InstanceNotFoundException;
+import javax.management.MBeanRegistrationException;
 import javax.management.MBeanServer;
 import javax.management.MBeanServerDelegate;
+import javax.management.MalformedObjectNameException;
+import javax.management.NotCompliantMBeanException;
+import javax.management.ObjectInstance;
 import javax.management.ObjectName;
+import javax.management.StandardMBean;
 
+import com.sun.jdmk.MBeanServerForwarder;
 import com.sun.management.comm.CommunicatorServer;
 import com.sun.management.comm.SnmpAdaptorServer;
 import com.sun.management.comm.SnmpV3AdaptorServer;
 import com.sun.management.snmp.InetAddressAcl;
 import com.sun.management.snmp.SnmpEngineParameters;
+import com.sun.management.snmp.agent.SnmpMibAgent;
+import com.sun.management.snmp.agent.SnmpMibAgentMBean;
 
 import org.forgerock.i18n.slf4j.LocalizedLogger;
 import org.forgerock.opendj.config.server.ConfigChangeResult;
@@ -51,11 +62,10 @@ public class SNMPClassLoaderProvider {
     private static final LocalizedLogger logger = LocalizedLogger.getLoggerForThisClass();
 
     private final List<SnmpV3AdaptorServer> adaptors = new ArrayList<>();
-    private final List<ObjectName> registeredNames = new ArrayList<>();
     private volatile List<HostPort> listeners = List.of();
     private List<InetAddress> listenAddresses;
     private SNMPConnectionHandlerCfg currentConfig;
-    private MBeanServer server;
+    private MibServer server;
     private DIRECTORY_SERVER_MIBImpl dsMib;
     private ObjectName usmObjName;
     private SnmpAdaptorServer trapSender;
@@ -67,7 +77,6 @@ public class SNMPClassLoaderProvider {
      * @throws Exception if the agent cannot be started
      */
     public void initializeConnectionHandler(SNMPConnectionHandlerCfg configuration) throws Exception {
-        server = DirectoryServer.getJMXMBeanServer();
         // The listen addresses are fixed at creation, even when a port change restarts the adaptors.
         listenAddresses = List.copyOf(configuration.getListenAddress());
         start(configuration, true);
@@ -116,7 +125,6 @@ public class SNMPClassLoaderProvider {
         if (!file.isFile()) {
             throw new InitializationException(ERR_SNMP_CONNHANDLER_BAD_CONFIGURATION.get());
         }
-        System.setProperty("jdmk.security.file", file.getAbsolutePath());
 
         InetAddressAcl acl = new SNMPInetAddressAcl(configuration);
         int port = configuration.getListenPort();
@@ -124,6 +132,7 @@ public class SNMPClassLoaderProvider {
         try {
             for (InetAddress address : listenAddresses) {
                 SnmpEngineParameters parameters = new SnmpEngineParameters();
+                parameters.setSecurityFile(file.getAbsolutePath());
                 parameters.activateEncryption();
                 parameters.setUserAcl(new SNMPUserAcl(configuration));
                 // With no explicit address OpenDMK derives its default engine ID from the local host.
@@ -162,17 +171,18 @@ public class SNMPClassLoaderProvider {
     }
 
     private void registerMibs(SNMPConnectionHandlerCfg configuration) throws Exception {
+        server = new MibServer(DirectoryServer.getJMXMBeanServer(), configuration);
         ObjectName mibName = new ObjectName(SNMP_DOMAIN + "class=DIRECTORY_SERVER_MIB");
         dsMib = new DIRECTORY_SERVER_MIBImpl(configuration.isRegisteredMbean(), mibName);
         dsMib.preRegister(server, mibName);
-        registeredNames.add(dsMib.getObjectName());
 
         for (int i = 0; i < adaptors.size(); i++) {
             SnmpV3AdaptorServer adaptor = adaptors.get(i);
             if (configuration.isRegisteredMbean()) {
-                // OpenDMK uses fixed JMX names for the USM groups. Export them only once.
+                // Export the USM MIB once per handler, even with several listen addresses.
                 if (i == 0) {
-                    registerUsmMib(adaptor);
+                    usmObjName = server.qualify(new ObjectName(SNMP_DOMAIN + "type=USM_MIB"));
+                    adaptor.registerUsmMib(server, usmObjName);
                 } else {
                     adaptor.registerUsmMib();
                 }
@@ -183,23 +193,81 @@ public class SNMPClassLoaderProvider {
             if (i > 0) {
                 name += ",address=" + ObjectName.quote(listenAddresses.get(i).getHostAddress());
             }
-            registeredNames.add(server.registerMBean(adaptor, new ObjectName(name)).getObjectName());
+            server.registerMBean(adaptor, new ObjectName(name));
         }
     }
 
-    private void registerUsmMib(SnmpV3AdaptorServer adaptor) throws Exception {
-        // OpenDMK registers groups and user rows under the engine ID. Unregistering the
-        // parent alone leaves these behind and prevents a restart with the same engine ID.
-        ObjectName children = new ObjectName(adaptor.getEngineId() + "/*:*");
-        Set<ObjectName> existing = server.queryNames(children, null);
-        try {
-            usmObjName = new ObjectName(SNMP_DOMAIN + "type=USM_MIB");
-            adaptor.registerUsmMib(server, usmObjName);
-            registeredNames.add(usmObjName);
-        } finally {
-            Set<ObjectName> added = server.queryNames(children, null);
-            added.removeAll(existing);
-            registeredNames.addAll(added);
+    /** Scope the names generated by both the directory MIB and OpenDMK to one handler. */
+    @SuppressWarnings("unchecked") // OpenDMK's queryNames and queryMBeans return raw sets.
+    private static final class MibServer extends MBeanServerForwarder {
+        private final Set<ObjectName> registeredNames = new LinkedHashSet<>();
+        private final String qualifier;
+        private boolean closed;
+
+        MibServer(MBeanServer server, SNMPConnectionHandlerCfg configuration) {
+            super(server);
+            // Keep the built-in handler's historical names regardless of startup order.
+            qualifier = SNMPConnectionHandler.isDefaultHandler(configuration)
+                    ? "" : ",port=" + configuration.getListenPort();
+        }
+
+        private ObjectName qualify(ObjectName name) throws MBeanRegistrationException {
+            if (qualifier.isEmpty() || name.getKeyProperty("port") != null) {
+                return name;
+            }
+            try {
+                return new ObjectName(name + qualifier);
+            } catch (MalformedObjectNameException e) {
+                throw new MBeanRegistrationException(e);
+            }
+        }
+
+        @Override
+        public synchronized ObjectInstance registerMBean(Object bean, ObjectName name)
+                throws InstanceAlreadyExistsException, MBeanRegistrationException, NotCompliantMBeanException {
+            if (closed) {
+                throw new MBeanRegistrationException(new IllegalStateException("SNMP handler is closed"));
+            }
+            ObjectName qualified = qualify(name);
+            if (bean instanceof SnmpMibAgent) {
+                // OpenDMK names USM children by engine ID, which handlers can share. Run
+                // preRegister through this server so those children get the same port key.
+                // Expose the original management interface without running preRegister twice.
+                SnmpMibAgent mib = (SnmpMibAgent) bean;
+                try {
+                    mib.preRegister(this, qualified);
+                } catch (Exception e) {
+                    throw new MBeanRegistrationException(e);
+                }
+                bean = new StandardMBean(mib, SnmpMibAgentMBean.class);
+            }
+            ObjectInstance registered = super.registerMBean(bean, qualified);
+            registeredNames.add(registered.getObjectName());
+            return registered;
+        }
+
+        @Override
+        public synchronized void unregisterMBean(ObjectName name)
+                throws InstanceNotFoundException, MBeanRegistrationException {
+            ObjectName qualified = qualify(name);
+            // A local row can exist even if its JMX registration failed.
+            if (!registeredNames.remove(qualified)) {
+                throw new InstanceNotFoundException(qualified.toString());
+            }
+            super.unregisterMBean(qualified);
+        }
+
+        // Wait for in-flight row registrations and prevent late notifications from adding more.
+        synchronized void unregisterAll() {
+            closed = true;
+            for (ObjectName name : registeredNames) {
+                try {
+                    super.unregisterMBean(name);
+                } catch (Exception ex) {
+                    logger.traceException(ex);
+                }
+            }
+            registeredNames.clear();
         }
     }
 
@@ -228,24 +296,20 @@ public class SNMPClassLoaderProvider {
             adaptor.waitState(CommunicatorServer.OFFLINE, 5000);
         }
         adaptors.clear();
+        if (server == null) {
+            return;
+        }
         if (dsMib != null && dsMib.getMib() != null) {
             try {
                 server.removeNotificationListener(MBeanServerDelegate.DELEGATE_NAME, dsMib.getMib());
             } catch (Exception ex) {
                 logger.traceException(ex);
             }
-            registeredNames.addAll(dsMib.getMib().detachRegisteredEntries());
         }
         dsMib = null;
         usmObjName = null;
-        for (ObjectName name : registeredNames) {
-            try {
-                server.unregisterMBean(name);
-            } catch (Exception ex) {
-                logger.traceException(ex);
-            }
-        }
-        registeredNames.clear();
+        server.unregisterAll();
+        server = null;
     }
 
     private boolean checkTrapsDestinations(SortedSet<String> destinations) {

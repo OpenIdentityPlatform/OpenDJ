@@ -55,6 +55,8 @@ public final class SNMPConnectionHandler
         AlertGenerator {
 
     private static final LocalizedLogger logger = LocalizedLogger.getLoggerForThisClass();
+    private static final String DEFAULT_NAME = "SNMP Connection Handler";
+    private static final DN DEFAULT_DN = DN.valueOf("cn=" + DEFAULT_NAME + ",cn=Connection Handlers,cn=config");
 
     // Current configuration
     SNMPConnectionHandlerCfg currentConfig;
@@ -142,7 +144,12 @@ public final class SNMPConnectionHandler
      */
     @Override()
     public String getConnectionHandlerName() {
-        return "SNMP Connection Handler";
+        return currentConfig == null || isDefaultHandler(currentConfig)
+                ? DEFAULT_NAME : DEFAULT_NAME + " " + currentConfig.getListenPort();
+    }
+
+    static boolean isDefaultHandler(SNMPConnectionHandlerCfg configuration) {
+        return DEFAULT_DN.equals(configuration.dn());
     }
 
     /**
