@@ -22,6 +22,7 @@ import static org.opends.server.util.StaticUtils.*;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.net.BindException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.UnknownHostException;
@@ -73,6 +74,9 @@ import org.opends.server.util.SelectableCertificateKeyManager;
 public class RmiConnector
 {
   private static final LocalizedLogger logger = LocalizedLogger.getLoggerForThisClass();
+
+  private static final int MAX_REBIND_RETRIES = 10;
+  private static final long REBIND_RETRY_DELAY_MS = 10;
 
   /**
    * JDK 10+ JMX environment property scoping a JEP 290 deserialization
@@ -291,6 +295,7 @@ public class RmiConnector
   private static final class FixedPortSocketFactory implements RMIServerSocketFactory
   {
     private volatile RMIServerSocketFactory delegate;
+    private volatile int lastStartedPort;
 
     @Override
     public ServerSocket createServerSocket(int port) throws IOException
@@ -300,7 +305,36 @@ public class RmiConnector
       {
         throw new IOException("The JMX connector has stopped");
       }
-      return factory.createServerSocket(port);
+      return port == lastStartedPort ? rebind(factory, port) : factory.createServerSocket(port);
+    }
+  }
+
+  // On Linux a pending accept can keep the old listener bound briefly after close() returns.
+  // Retry only the bind on the same fixed port, before RMI exports the new connector.
+  static ServerSocket rebind(RMIServerSocketFactory factory, int port) throws IOException
+  {
+    for (int retries = 0; ; retries++)
+    {
+      try
+      {
+        return factory.createServerSocket(port);
+      }
+      catch (BindException e)
+      {
+        if (retries >= MAX_REBIND_RETRIES)
+        {
+          throw e;
+        }
+        try
+        {
+          Thread.sleep(REBIND_RETRY_DELAY_MS);
+        }
+        catch (InterruptedException interrupted)
+        {
+          Thread.currentThread().interrupt();
+          throw e;
+        }
+      }
     }
   }
 
@@ -485,6 +519,7 @@ public class RmiConnector
       jmxRmiConnectorNoClientCertificate = new RMIConnectorServer(url, env,
           opendsRmiConnectorServer, mbs);
       jmxRmiConnectorNoClientCertificate.start();
+      fixedPortFactory.lastStartedPort = rmiPort;
 
       // Register the connector into the RMI registry
       // TODO Should we do that?
