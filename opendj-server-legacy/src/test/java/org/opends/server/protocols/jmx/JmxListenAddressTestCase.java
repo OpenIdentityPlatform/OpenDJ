@@ -37,6 +37,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Filter;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -399,10 +400,17 @@ public class JmxListenAddressTestCase extends DirectoryServerTestCase
   @Test
   public void rejectsAPersistentlyOccupiedFixedRmiPort() throws Exception
   {
-    try (ServerSocket other = new ServerSocket(0, 50, listenAddress))
+    try (ServerSocket other = new ServerSocket(0, 50, listenAddress);
+         OpendsRmiServerSocketFactory delegate = new OpendsRmiServerSocketFactory(listenAddress))
     {
-      assertThrows(BindException.class, () ->
-          RmiConnector.rebind(new OpendsRmiServerSocketFactory(listenAddress), other.getLocalPort()));
+      AtomicInteger attempts = new AtomicInteger();
+      RMIServerSocketFactory factory = port ->
+      {
+        attempts.incrementAndGet();
+        return delegate.createServerSocket(port);
+      };
+      assertThrows(BindException.class, () -> RmiConnector.rebind(factory, other.getLocalPort()));
+      assertEquals(attempts.get(), 11, "Expected the initial bind and ten retries");
     }
   }
 
