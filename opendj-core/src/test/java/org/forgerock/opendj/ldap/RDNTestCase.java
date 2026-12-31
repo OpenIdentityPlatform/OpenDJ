@@ -351,6 +351,21 @@ public final class RDNTestCase extends SdkTestCase {
         assertEquals(rdn.size(), 3);
     }
 
+    @Test
+    public void normalizingMultiValuedRdnShouldNotComputeOrderingValues() {
+        final AVA owner = new AVA("owner", "cn=Alice");
+        final AVA cn = new AVA("cn", "Group");
+        final RDN rdn = new RDN(owner, cn);
+        final RDN reversed = new RDN(cn, owner);
+
+        assertThat(rdn.toNormalizedByteString(new ByteStringBuilder()))
+                .isEqualTo(reversed.toNormalizedByteString(new ByteStringBuilder()));
+        assertThat(rdn.toNormalizedUrlSafeString(new StringBuilder()).toString())
+                .isEqualTo(reversed.toNormalizedUrlSafeString(new StringBuilder()).toString());
+        assertThat(owner).hasFieldOrPropertyWithValue("orderingNormalizedAttributeValue", null);
+        assertThat(cn).hasFieldOrPropertyWithValue("orderingNormalizedAttributeValue", null);
+    }
+
     /**
      * Test RDN string decoder against illegal strings.
      *

@@ -73,7 +73,7 @@ import com.forgerock.opendj.util.SubstringReader;
 public final class RDN implements Iterable<AVA>, Comparable<RDN> {
 
     /**
-     * Comparator used to detect duplicate attribute types within a multi-valued RDN.
+     * Comparator used to sort AVAs within a multi-valued RDN.
      * It only compares the attribute types and, deliberately, does not normalize the
      * attribute values (which can be very expensive for DN-syntax values).
      */
@@ -379,11 +379,11 @@ public final class RDN implements Iterable<AVA>, Comparable<RDN> {
         // Need to sort the AVAs before comparing.
         final AVA[] a1 = new AVA[sz1];
         System.arraycopy(avas, 0, a1, 0, sz1);
-        Arrays.sort(a1);
+        Arrays.sort(a1, ATTRIBUTE_TYPE_COMPARATOR);
 
         final AVA[] a2 = new AVA[sz1];
         System.arraycopy(rdn.avas, 0, a2, 0, sz1);
-        Arrays.sort(a2);
+        Arrays.sort(a2, ATTRIBUTE_TYPE_COMPARATOR);
 
         for (int i = 0; i < sz1; i++) {
             final int result = a1[i].compareTo(a2[i]);
@@ -588,7 +588,9 @@ public final class RDN implements Iterable<AVA>, Comparable<RDN> {
     }
 
     private Iterator<AVA> getSortedAvas() {
-        TreeSet<AVA> sortedAvas = new TreeSet<>();
+        // Attribute types are unique within an RDN. Even comparing an AVA with itself
+        // on the first insertion would otherwise normalize its value a second time.
+        TreeSet<AVA> sortedAvas = new TreeSet<>(ATTRIBUTE_TYPE_COMPARATOR);
         Collections.addAll(sortedAvas, avas);
         return sortedAvas.iterator();
     }
