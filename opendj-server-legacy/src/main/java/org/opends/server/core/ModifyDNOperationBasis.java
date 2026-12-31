@@ -248,7 +248,9 @@ public class ModifyDNOperationBasis
     {
       if (newRDN == null)
       {
-        newRDN = RDN.valueOf(rawNewRDN.toString());
+        newRDN = isInternalOperation() || isSynchronizationOperation()
+            ? RDN.valueOf(rawNewRDN.toString())
+            : RequestDN.decodeRDN(rawNewRDN, clientConnection);
       }
     }
     catch (LocalizedIllegalArgumentException e)
@@ -554,7 +556,11 @@ public class ModifyDNOperationBasis
           return null;
         }
       }
-      newDN = parentDN.child(getNewRDN());
+      RDN rdn = getNewRDN();
+      if (rdn != null)
+      {
+        newDN = parentDN.child(rdn);
+      }
     }
     return newDN;
   }

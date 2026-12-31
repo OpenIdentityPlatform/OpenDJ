@@ -14,12 +14,14 @@
  * Copyright 2006-2010 Sun Microsystems, Inc.
  * Portions Copyright 2011-2016 ForgeRock AS.
  * Portions copyright 2013 Manuel Gaupp
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.core;
 
 import static org.assertj.core.api.Assertions.*;
 import static org.forgerock.opendj.ldap.ResultCode.*;
 import static org.forgerock.opendj.ldap.requests.Requests.*;
+import static org.opends.messages.CoreMessages.ERR_REQUEST_DN_TOO_LONG;
 import static org.opends.server.TestCaseUtils.*;
 import static org.opends.server.protocols.internal.InternalClientConnection.*;
 import static org.opends.server.types.NullOutputStream.nullPrintStream;
@@ -610,6 +612,61 @@ public class TestModifyDNOperation extends OperationTestCase
     ModifyDNOperation modifyDNOperation =
         runModifyDNOpRaw("invalid DN", "uid=user.test0", true, "dc=example,dc=com");
     examineUnparsedOperation(modifyDNOperation, INVALID_DN_SYNTAX);
+  }
+
+  @Test
+  public void testAnonymousNewRDNLimit() throws Exception
+  {
+    assertNewRDNLimit(new InternalClientConnection(DN.rootDN()), 16 * 1024);
+  }
+
+  @Test
+  public void testAuthenticatedNewRDNLimit()
+  {
+    assertNewRDNLimit(getRootConnection(), 128 * 1024);
+  }
+
+  private void assertNewRDNLimit(InternalClientConnection connection, int maxBytes)
+  {
+    // Check the RDN itself, before the parent contributes to the destination DN length.
+    String atLimit = "cn=x" + "é".repeat((maxBytes - 4) / 2);
+    ModifyDNOperationBasis op = new ModifyDNOperationBasis(connection, nextOperationID(), nextMessageID(),
+        null, b("uid=old,dc=example,dc=com"), b(atLimit), true, b("dc=example,dc=com"));
+    assertNotNull(op.getNewRDN());
+
+    op.setRawNewRDN(b(atLimit + "x"));
+    assertNull(op.getNewDN());
+    assertEquals(op.getResultCode(), INVALID_DN_SYNTAX);
+    assertEquals(op.getErrorMessage().toString(), ERR_REQUEST_DN_TOO_LONG.get(maxBytes).toString());
+
+    op.setRawNewRDN(b("uid=new+cn=New"));
+    assertEquals(op.getNewDN(), DN.valueOf("uid=new+cn=New,dc=example,dc=com"));
+  }
+
+  @Test
+  public void testNewRDNLengthCheckedBeforeSyntax() throws Exception
+  {
+    try (RemoteConnection connection = new RemoteConnection("127.0.0.1", getServerLdapPort()))
+    {
+      // A trailing comma is invalid in an RDN. The byte limit must take precedence.
+      String oversized = "cn=" + "x".repeat(16 * 1024 - 3) + ",";
+      ModifyDNResponseProtocolOp response = connection.modifyDN("uid=old,dc=example,dc=com", oversized, true);
+      assertEquals(response.getResultCode(), INVALID_DN_SYNTAX.intValue());
+      assertEquals(response.getErrorMessage().toString(), ERR_REQUEST_DN_TOO_LONG.get(16 * 1024).toString());
+    }
+  }
+
+  @Test
+  public void testInternalAndReplicatedNewRDNKeepExistingLimits()
+  {
+    String rdn = "cn=" + "x".repeat(128 * 1024);
+    ModifyDNOperationBasis internal = newModifyDNOpRaw("uid=old,dc=example,dc=com", rdn, true, null);
+    internal.setInternalOperation(true);
+    assertNotNull(internal.getNewRDN());
+
+    ModifyDNOperationBasis replay = newModifyDNOpRaw("uid=old,dc=example,dc=com", rdn, true, null);
+    replay.setSynchronizationOperation(true);
+    assertNotNull(replay.getNewRDN());
   }
 
   @Test

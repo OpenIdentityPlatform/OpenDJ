@@ -24,6 +24,7 @@ import org.forgerock.i18n.LocalizedIllegalArgumentException;
 import org.forgerock.opendj.ldap.ByteString;
 import org.forgerock.opendj.ldap.DN;
 import org.forgerock.opendj.ldap.DecodeException;
+import org.forgerock.opendj.ldap.RDN;
 import org.forgerock.opendj.ldap.schema.Schema;
 import org.opends.server.api.ClientConnection;
 
@@ -55,6 +56,14 @@ public final class RequestDN
       return decode(rawDN, MAX_AUTHENTICATED_BYTES, MAX_AUTHENTICATED_RDNS);
     }
     return decodeBeforeAuthentication(rawDN);
+  }
+
+  /** Checks the encoded length before decoding the single RDN of an external ModifyDN request. */
+  static RDN decodeRDN(ByteString rawRDN, ClientConnection connection)
+  {
+    checkLength(rawRDN.length(), connection.getAuthenticationInfo().isAuthenticated()
+        ? MAX_AUTHENTICATED_BYTES : MAX_UNAUTHENTICATED_BYTES);
+    return RDN.valueOf(rawRDN.toString());
   }
 
   /**
