@@ -575,6 +575,19 @@ public class LDIFBackend
   public void deleteSubtree(DN entryDN, DeleteOperation deleteOperation, SubordinateDeleteCheck check)
       throws DirectoryException
   {
+    deleteEntry(entryDN, deleteOperation, authorizeSubordinates(entryDN, check));
+  }
+
+  @Override
+  public AuthorizedMove authorizeSubtreeMove(DN currentDN, ModifyDNOperation operation, SubordinateCheck check)
+      throws DirectoryException
+  {
+    Map<DN, Entry> authorized = authorizeSubordinates(currentDN, check);
+    return entry -> renameEntry(currentDN, entry, operation, authorized);
+  }
+
+  private Map<DN, Entry> authorizeSubordinates(DN entryDN, SubordinateCheck check) throws DirectoryException
+  {
     final Map<DN, Entry> authorized;
     backendLock.readLock().lock();
     try
@@ -589,7 +602,7 @@ public class LDIFBackend
     {
       check.check(entry);
     }
-    deleteEntry(entryDN, deleteOperation, authorized);
+    return authorized;
   }
 
   private void deleteEntry(DN entryDN, DeleteOperation deleteOperation, Map<DN, Entry> authorized)
@@ -710,6 +723,12 @@ public class LDIFBackend
                           ModifyDNOperation modifyDNOperation)
          throws DirectoryException
   {
+    renameEntry(currentDN, entry, modifyDNOperation, null);
+  }
+
+  private void renameEntry(DN currentDN, Entry entry, ModifyDNOperation modifyDNOperation, Map<DN, Entry> authorized)
+      throws DirectoryException
+  {
     backendLock.writeLock().lock();
 
     try
@@ -747,6 +766,11 @@ public class LDIFBackend
       {
         throw new DirectoryException(ResultCode.NO_SUCH_OBJECT,
             ERR_LDIF_BACKEND_MODDN_NEW_PARENT_DOESNT_EXIST.get(newParentDN));
+      }
+
+      if (authorized != null)
+      {
+        verifySubordinates(currentDN, authorized, snapshotSubordinates(currentDN, childDNs, entryMap));
       }
 
       // Remove the entry from the list of children for the old parent and

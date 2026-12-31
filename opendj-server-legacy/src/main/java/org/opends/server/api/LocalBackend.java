@@ -19,7 +19,7 @@ package org.opends.server.api;
 
 import static org.opends.messages.BackendMessages.*;
 import static org.opends.messages.CoreMessages.ERR_DELETE_AUTHZ_INSUFFICIENT_ACCESS_RIGHTS;
-import static org.opends.messages.CoreMessages.ERR_DELETE_CANNOT_LOCK_ENTRY;
+import static org.opends.messages.CoreMessages.ERR_MODDN_AUTHZ_INSUFFICIENT_ACCESS_RIGHTS;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -439,17 +439,23 @@ public abstract class LocalBackend<C extends Configuration> extends Backend<C>
   public abstract void deleteEntry(DN entryDN, DeleteOperation deleteOperation)
          throws DirectoryException, CanceledOperationException;
 
-  /** Authorization check to run on each subordinate before removing a subtree. */
+  /** Authorization check to run on each subordinate before moving or removing a subtree. */
   @FunctionalInterface
-  public interface SubordinateDeleteCheck
+  public interface SubordinateCheck
   {
     /**
      * Checks access to a subordinate entry.
      *
      * @param entry the subordinate entry
-     * @throws DirectoryException if deletion is not allowed or access cannot be determined
+     * @throws DirectoryException if access is denied or cannot be determined
      */
     void check(Entry entry) throws DirectoryException;
+  }
+
+  /** Retains the existing callback type for backends implementing subtree deletion. */
+  @FunctionalInterface
+  public interface SubordinateDeleteCheck extends SubordinateCheck
+  {
   }
 
   /**
@@ -502,7 +508,7 @@ public abstract class LocalBackend<C extends Configuration> extends Backend<C>
   }
 
   /**
-   * Rejects deletion if the current entries differ from the entries that were checked.
+   * Rejects the operation if the current entries differ from the entries that were checked.
    *
    * @param target the target DN for error reporting
    * @param authorized the entries checked, or null for a trusted direct backend call
@@ -515,7 +521,7 @@ public abstract class LocalBackend<C extends Configuration> extends Backend<C>
     if (authorized != null && (!authorized.keySet().equals(current.keySet())
         || current.entrySet().stream().anyMatch(entry -> authorized.get(entry.getKey()) != entry.getValue())))
     {
-      throw new DirectoryException(ResultCode.BUSY, ERR_DELETE_CANNOT_LOCK_ENTRY.get(target));
+      throw new DirectoryException(ResultCode.BUSY, ERR_BACKEND_SUBTREE_CHANGED.get(target));
     }
   }
 
@@ -543,6 +549,51 @@ public abstract class LocalBackend<C extends Configuration> extends Backend<C>
   public abstract void replaceEntry(Entry oldEntry, Entry newEntry,
       ModifyOperation modifyOperation) throws DirectoryException,
       CanceledOperationException;
+
+  /** A move bound to the subordinate entries checked before pre-operation plugins ran. */
+  @FunctionalInterface
+  public interface AuthorizedMove
+  {
+    /**
+     * Verifies that the authorized subtree is unchanged and moves it.
+     *
+     * @param entry the updated target entry
+     * @throws DirectoryException if the subtree changed or the move fails
+     * @throws CanceledOperationException if the operation is canceled
+     */
+    void execute(Entry entry) throws DirectoryException, CanceledOperationException;
+  }
+
+  /**
+   * Authorizes each subordinate at its original DN. The caller holds both subtree write locks
+   * from authorization through execution. Backends without subtree support may move only known leaves.
+   *
+   * @param currentDN the original target DN
+   * @param operation the modify DN operation
+   * @param check the authorization check for each subordinate
+   * @return the move to execute after pre-operation processing
+   * @throws DirectoryException if access is denied or cannot be determined
+   * @throws CanceledOperationException if the operation is canceled
+   */
+  public AuthorizedMove authorizeSubtreeMove(DN currentDN, ModifyDNOperation operation, SubordinateCheck check)
+      throws DirectoryException, CanceledOperationException
+  {
+    requireLeaf(currentDN);
+    return entry ->
+    {
+      requireLeaf(currentDN);
+      renameEntry(currentDN, entry, operation);
+    };
+  }
+
+  private void requireLeaf(DN dn) throws DirectoryException
+  {
+    if (hasSubordinates(dn) != ConditionResult.FALSE)
+    {
+      throw new DirectoryException(ResultCode.INSUFFICIENT_ACCESS_RIGHTS,
+          ERR_MODDN_AUTHZ_INSUFFICIENT_ACCESS_RIGHTS.get(dn));
+    }
+  }
 
   /**
    * Moves and/or renames the provided entry in this backend, altering

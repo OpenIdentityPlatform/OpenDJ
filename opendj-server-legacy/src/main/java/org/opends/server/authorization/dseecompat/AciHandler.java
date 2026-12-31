@@ -310,6 +310,12 @@ public final class AciHandler extends
   }
 
   @Override
+  public boolean isAllowed(ModifyDNOperation operation, Entry subordinate)
+  {
+    return isAllowed(new AciLDAPOperationContainer(operation, ACI_EXPORT, subordinate), operation);
+  }
+
+  @Override
   public boolean isAllowed(DeleteOperation operation, Entry subordinate)
   {
     return isAllowed(new AciLDAPOperationContainer(operation, ACI_DELETE, subordinate), operation);

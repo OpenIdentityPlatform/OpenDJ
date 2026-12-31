@@ -333,6 +333,20 @@ public abstract class AccessControlHandler
   public abstract boolean isAllowed(ModifyDNOperation modifyDNOperation)
     throws DirectoryException;
 
+  /**
+   * Checks whether the authorization identity may export a subordinate from its current location.
+   * Handlers that do not implement this check deny subtree moves.
+   *
+   * @param operation the original modify DN operation
+   * @param subordinate the entry at its original DN
+   * @return whether the subordinate may be moved
+   * @throws DirectoryException if the authorization check fails
+   */
+  public boolean isAllowed(ModifyDNOperation operation, Entry subordinate) throws DirectoryException
+  {
+    return false;
+  }
+
 
 
   /**

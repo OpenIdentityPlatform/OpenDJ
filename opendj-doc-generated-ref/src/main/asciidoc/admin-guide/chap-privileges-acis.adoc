@@ -413,7 +413,9 @@ aci: (targetattr = "description")(version 3.0;
 ----
 
 ModifyDN::
-If the entry is being moved to a `newSuperior`, the `export` permission must be allowed on the target, and the `import` permission must be allowed on the `newSuperior` entry.
+Moving an entry to a `newSuperior` requires `export` permission on the target and every entry below it at their original DNs, and `import` permission on the `newSuperior` entry.
+If any entry lacks export permission, the server rejects the entire move.
+Renaming an entry without specifying a `newSuperior` does not require `export` or `import` permission.
 
 +
 The ACI must allow `write` permission to the attributes in the old RDN and the new RDN. All values of the old RDN and new RDN can be written implicitly; use `targattrfilters` to explicitly deny access to values used if required.

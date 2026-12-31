@@ -20,7 +20,6 @@ package org.opends.server.backends.pluggable;
 
 import static org.forgerock.util.Utils.*;
 import static org.opends.messages.BackendMessages.*;
-import static org.opends.messages.CoreMessages.ERR_DELETE_CANNOT_LOCK_ENTRY;
 import static org.opends.server.backends.pluggable.DnKeyFormat.*;
 import static org.opends.server.backends.pluggable.IndexFilter.*;
 import static org.opends.server.backends.pluggable.VLVIndex.*;
@@ -73,7 +72,7 @@ import org.opends.messages.CoreMessages;
 import org.opends.server.api.AccessControlHandler;
 import org.opends.server.api.ClientConnection;
 import org.opends.server.api.EntryCache;
-import org.opends.server.api.LocalBackend.SubordinateDeleteCheck;
+import org.opends.server.api.LocalBackend.SubordinateCheck;
 import org.opends.server.api.VirtualAttributeProvider;
 import org.opends.server.api.plugin.PluginResult.SubordinateDelete;
 import org.opends.server.api.plugin.PluginResult.SubordinateModifyDN;
@@ -2060,7 +2059,7 @@ public class EntryContainer
     }
 
     // Some storage engines cannot roll back a write. Resolve and verify every key before deleting any of them.
-    final List<Pair<ByteString, ByteString>> records = verifySubtreeDelete(txn, entryDN, operation, authorized);
+    final List<Pair<ByteString, ByteString>> records = verifySubordinates(txn, entryDN, operation, authorized);
     final List<Long> deleted = new ArrayList<>();
     deleted.add(target.longValue());
     dn2id.remove(txn, entryDN);
@@ -2073,16 +2072,16 @@ public class EntryContainer
     return deleted;
   }
 
-  byte[] authorizeSubtreeDelete(DN entryDN, DeleteOperation operation, SubordinateDeleteCheck check)
+  byte[] authorizeSubordinates(DN entryDN, Operation operation, SubordinateCheck check)
       throws DirectoryException, CanceledOperationException
   {
-    List<Pair<ByteString, ByteString>> records = readForSubtreeDelete(txn -> subordinateRecords(txn, entryDN, operation));
+    List<Pair<ByteString, ByteString>> records = readSubtree(txn -> subordinateRecords(txn, entryDN, operation));
     MessageDigest digest = newSubtreeDigest();
     for (int first = 0; first < records.size();)
     {
       final int end = first + Math.min(64, records.size() - first);
       final List<Pair<ByteString, ByteString>> batch = records.subList(first, end);
-      List<Entry> entries = readForSubtreeDelete(txn ->
+      List<Entry> entries = readSubtree(txn ->
       {
         List<Entry> loaded = new ArrayList<>(batch.size());
         for (Pair<ByteString, ByteString> record : batch)
@@ -2105,7 +2104,7 @@ public class EntryContainer
     return digest.digest();
   }
 
-  private <T> T readForSubtreeDelete(ReadOperation<T> operation)
+  private <T> T readSubtree(ReadOperation<T> operation)
       throws DirectoryException, CanceledOperationException
   {
     beginSharedAccess();
@@ -2124,8 +2123,8 @@ public class EntryContainer
     }
   }
 
-  private List<Pair<ByteString, ByteString>> verifySubtreeDelete(ReadableTransaction txn, DN entryDN,
-      DeleteOperation operation, byte[] authorized) throws DirectoryException, CanceledOperationException
+  private List<Pair<ByteString, ByteString>> verifySubordinates(ReadableTransaction txn, DN entryDN,
+      Operation operation, byte[] authorized) throws DirectoryException, CanceledOperationException
   {
     List<Pair<ByteString, ByteString>> records = subordinateRecords(txn, entryDN, operation);
     MessageDigest digest = newSubtreeDigest();
@@ -2142,7 +2141,7 @@ public class EntryContainer
   }
 
   private List<Pair<ByteString, ByteString>> subordinateRecords(ReadableTransaction txn, DN entryDN,
-      DeleteOperation operation) throws CanceledOperationException
+      Operation operation) throws CanceledOperationException
   {
     List<Pair<ByteString, ByteString>> records = new ArrayList<>();
     try (SequentialCursor<ByteString, ByteString> cursor = dn2id.openSubordinateRecords(txn, entryDN))
@@ -2193,7 +2192,7 @@ public class EntryContainer
 
   private static DirectoryException subtreeChanged(DN entryDN)
   {
-    return new DirectoryException(ResultCode.BUSY, ERR_DELETE_CANNOT_LOCK_ENTRY.get(entryDN));
+    return new DirectoryException(ResultCode.BUSY, ERR_BACKEND_SUBTREE_CHANGED.get(entryDN));
   }
 
   /**
@@ -2405,6 +2404,7 @@ public class EntryContainer
    * @param modifyDNOperation The modify DN operation with which this action
    *                          is associated.  This may be <CODE>null</CODE>
    *                          for modify DN operations performed internally.
+   * @param authorized        The checked subtree fingerprint, or null for an ordinary rename or trusted operation.
    * @throws DirectoryException
    *          If a problem occurs while trying to perform the rename.
    * @throws CanceledOperationException
@@ -2413,7 +2413,8 @@ public class EntryContainer
    *          modify DN operation.
    * @throws StorageRuntimeException If an error occurs in the storage.
    */
-  void renameEntry(final DN oldTargetDN, final Entry newTargetEntry, final ModifyDNOperation modifyDNOperation)
+  void renameEntry(final DN oldTargetDN, final Entry newTargetEntry, final ModifyDNOperation modifyDNOperation,
+      final byte[] authorized)
       throws StorageRuntimeException, DirectoryException, CanceledOperationException
   {
     final IndexBuffer indexBuffer = new IndexBuffer();
@@ -2459,6 +2460,12 @@ public class EntryContainer
             {
               throw new DirectoryException(ResultCode.ENTRY_ALREADY_EXISTS,
                                            ERR_MODIFYDN_ALREADY_EXISTS.get(newTargetDN));
+            }
+
+            // Check the authorized snapshot before the first write, including on transaction retries.
+            if (authorized != null)
+            {
+              verifySubordinates(txn, oldTargetDN, modifyDNOperation, authorized);
             }
 
             /* We want to preserve the invariant that the ID of an entry is greater than its parent, since search

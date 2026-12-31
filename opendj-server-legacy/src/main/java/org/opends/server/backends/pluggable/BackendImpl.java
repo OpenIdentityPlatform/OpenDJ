@@ -522,7 +522,7 @@ public abstract class BackendImpl<C extends PluggableBackendCfg> extends LocalBa
     EntryContainer ec = accessBegin(deleteOperation, entryDN);
     try
     {
-      final byte[] authorized = check == null ? null : ec.authorizeSubtreeDelete(entryDN, deleteOperation, check);
+      final byte[] authorized = check == null ? null : ec.authorizeSubordinates(entryDN, deleteOperation, check);
       ec.beginSharedAccess();
       try
       {
@@ -567,7 +567,33 @@ public abstract class BackendImpl<C extends PluggableBackendCfg> extends LocalBa
   }
 
   @Override
+  public AuthorizedMove authorizeSubtreeMove(DN currentDN, ModifyDNOperation operation, SubordinateCheck check)
+      throws DirectoryException, CanceledOperationException
+  {
+    EntryContainer ec = accessBegin(operation, currentDN);
+    try
+    {
+      byte[] authorized = ec.authorizeSubordinates(currentDN, operation, check);
+      return entry -> renameEntry(currentDN, entry, operation, authorized);
+    }
+    catch (StorageRuntimeException e)
+    {
+      throw createDirectoryException(e);
+    }
+    finally
+    {
+      accessEnd();
+    }
+  }
+
+  @Override
   public void renameEntry(DN currentDN, Entry entry, ModifyDNOperation modifyDNOperation)
+      throws DirectoryException, CanceledOperationException
+  {
+    renameEntry(currentDN, entry, modifyDNOperation, null);
+  }
+
+  private void renameEntry(DN currentDN, Entry entry, ModifyDNOperation modifyDNOperation, byte[] authorized)
       throws DirectoryException, CanceledOperationException
   {
     EntryContainer currentContainer = accessBegin(modifyDNOperation, currentDN);
@@ -584,7 +610,7 @@ public abstract class BackendImpl<C extends PluggableBackendCfg> extends LocalBa
     currentContainer.beginSharedAccess();
     try
     {
-      currentContainer.renameEntry(currentDN, entry, modifyDNOperation);
+      currentContainer.renameEntry(currentDN, entry, modifyDNOperation, authorized);
     }
     catch (StorageRuntimeException e)
     {

@@ -82,6 +82,12 @@ class DefaultAccessControlHandler
   }
 
   @Override
+  public boolean isAllowed(ModifyDNOperation operation, Entry subordinate)
+  {
+    return true;
+  }
+
+  @Override
   public boolean isAllowed(DeleteOperation deleteOperation, Entry subordinate)
   {
     return true;

@@ -34,6 +34,7 @@ import org.forgerock.opendj.ldap.controls.TransactionSpecificationRequestControl
 import org.forgerock.opendj.ldap.schema.AttributeType;
 import org.opends.server.api.AccessControlHandler;
 import org.opends.server.api.LocalBackend;
+import org.opends.server.api.LocalBackend.AuthorizedMove;
 import org.opends.server.api.ClientConnection;
 import org.opends.server.api.SynchronizationProvider;
 import org.opends.server.controls.LDAPAssertionRequestControl;
@@ -56,6 +57,7 @@ import org.opends.server.types.DirectoryException;
 import org.opends.server.types.Entry;
 import org.opends.server.types.LockManager.DNLock;
 import org.opends.server.types.Modification;
+import org.opends.server.types.Privilege;
 import org.forgerock.opendj.ldap.RDN;
 import org.opends.server.types.SearchFilter;
 import org.opends.server.types.operation.*;
@@ -375,14 +377,34 @@ public class LocalBackendModifyDNOperation
       // FIXME: earlier checks to see if the entry or new superior
       // already exists may have already exposed sensitive information
       // to the client.
+      final AuthorizedMove move;
       try
       {
-        if (!getAccessControlHandler().isAllowed(this))
+        AccessControlHandler<?> handler = getAccessControlHandler();
+        if (!handler.isAllowed(this))
         {
           setResultCodeAndMessageNoInfoDisclosure(currentEntry, entryDN,
               ResultCode.INSUFFICIENT_ACCESS_RIGHTS,
               ERR_MODDN_AUTHZ_INSUFFICIENT_ACCESS_RIGHTS.get(entryDN));
           return;
+        }
+
+        if (newSuperior != null && !isSynchronizationOperation()
+            && !getClientConnection().hasPrivilege(Privilege.BYPASS_ACL, this))
+        {
+          move = currentBackend.authorizeSubtreeMove(entryDN, this, subordinate ->
+          {
+            if (subordinate == null || !handler.isAllowed(this, subordinate))
+            {
+              // Do not disclose the DN of the protected subordinate.
+              throw new DirectoryException(ResultCode.INSUFFICIENT_ACCESS_RIGHTS,
+                  ERR_MODDN_AUTHZ_INSUFFICIENT_ACCESS_RIGHTS.get(entryDN));
+            }
+          });
+        }
+        else
+        {
+          move = entry -> currentBackend.renameEntry(entryDN, entry, this);
         }
       }
       catch (DirectoryException e)
@@ -461,7 +483,7 @@ public class LocalBackendModifyDNOperation
         {
           return;
         }
-        currentBackend.renameEntry(entryDN, newEntry, this);
+        move.execute(newEntry);
         if (trx!=null) {
           trx.success(this);
         }
