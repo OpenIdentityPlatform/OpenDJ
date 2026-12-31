@@ -13,6 +13,7 @@
  *
  * Copyright 2008-2009 Sun Microsystems, Inc.
  * Portions Copyright 2011-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.controls;
 
@@ -37,6 +38,7 @@ import org.forgerock.opendj.ldap.requests.SimpleBindRequest;
 import org.forgerock.opendj.ldap.responses.Result;
 import org.forgerock.opendj.ldif.ConnectionEntryReader;
 import org.opends.server.TestCaseUtils;
+import org.opends.server.protocols.internal.InternalClientConnection;
 import org.opends.server.types.DirectoryException;
 import org.testng.Assert;
 import org.testng.annotations.BeforeClass;
@@ -588,6 +590,19 @@ public class PasswordPolicyControlTestCase
       Result result = modifyFails(conn, modifyRequest);
       assertEquals(result.getResultCode(), ResultCode.CONSTRAINT_VIOLATION);
       assertTrue(passwordPolicyControlExists(result.getControls(), CHANGE_AFTER_RESET));
+
+      InternalClientConnection internal = new InternalClientConnection(org.forgerock.opendj.ldap.DN.valueOf(userDN));
+      assertEquals(internal.processModify(modifyRequest).getResultCode(), AUTHORIZATION_DENIED);
+
+      SearchRequest search = newSearchRequest(entryDN, SearchScope.BASE_OBJECT, "(objectClass=*)")
+          .addControl(ProxiedAuthV2RequestControl.newControl("dn:" + authzDN));
+      LdapException denied = expectThrows(LdapException.class, () -> conn.searchSingleEntry(search));
+      assertEquals(denied.getResult().getResultCode(), AUTHORIZATION_DENIED);
+
+      conn.modify(newModifyRequest(authzDN).addModification(REPLACE, "userPassword", "changed")
+          .addControl(ProxiedAuthV2RequestControl.newControl("dn:" + authzDN)));
+      assertEquals(conn.searchSingleEntry(search).getName().toString(), entryDN);
+      assertEquals(internal.processModify(modifyRequest).getResultCode(), SUCCESS);
     }
     finally
     {

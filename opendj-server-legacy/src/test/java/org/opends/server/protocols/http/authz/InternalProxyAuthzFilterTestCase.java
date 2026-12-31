@@ -16,10 +16,14 @@
 package org.opends.server.protocols.http.authz;
 
 import static java.util.Collections.singletonMap;
+import static org.forgerock.opendj.adapter.server3x.Adapters.newConnection;
+import static org.forgerock.opendj.adapter.server3x.Adapters.newRootConnectionFactory;
 import static org.forgerock.opendj.ldap.ModificationType.REPLACE;
 import static org.forgerock.opendj.ldap.requests.Requests.newModifyRequest;
+import static org.forgerock.opendj.ldap.requests.Requests.newPasswordModifyExtendedRequest;
 import static org.forgerock.services.context.SecurityContext.AUTHZID_DN;
 import static org.forgerock.services.context.SecurityContext.AUTHZID_ID;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyZeroInteractions;
@@ -30,15 +34,20 @@ import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 
 import java.lang.reflect.Constructor;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Map;
 
+import org.forgerock.http.Filter;
 import org.forgerock.http.Handler;
 import org.forgerock.http.protocol.Request;
 import org.forgerock.http.protocol.Response;
 import org.forgerock.http.protocol.Status;
 import org.forgerock.opendj.ldap.Connection;
+import org.forgerock.opendj.ldap.DN;
 import org.forgerock.opendj.ldap.ResultCode;
 import org.forgerock.opendj.rest2ldap.AuthenticatedConnectionContext;
+import org.forgerock.opendj.server.config.server.HTTPOauth2FileAuthorizationMechanismCfg;
 import org.forgerock.services.context.ClientContext;
 import org.forgerock.services.context.Context;
 import org.forgerock.services.context.RootContext;
@@ -51,6 +60,7 @@ import org.opends.server.core.ServerContext;
 import org.opends.server.protocols.http.HttpLogContext;
 import org.opends.server.protocols.http.LDAPContext;
 import org.opends.server.protocols.http.LDAPContext.InternalConnectionFactory;
+import org.opends.server.protocols.internal.InternalClientConnection;
 import org.opends.server.schema.GeneralizedTimeSyntax;
 import org.opends.server.types.DirectoryException;
 import org.opends.server.types.Entry;
@@ -78,6 +88,7 @@ public class InternalProxyAuthzFilterTestCase extends DirectoryServerTestCase
         "ds-cfg-java-class: org.opends.server.core.PasswordPolicyFactory",
         "ds-cfg-password-attribute: userPassword",
         "ds-cfg-default-password-storage-scheme: cn=Salted SHA-1,cn=Password Storage Schemes,cn=config",
+        "ds-cfg-force-change-on-reset: true",
         "ds-cfg-lockout-failure-count: 1",
         "ds-cfg-max-password-age: 5 days",
         "ds-cfg-expire-passwords-without-warning: true",
@@ -99,6 +110,7 @@ public class InternalProxyAuthzFilterTestCase extends DirectoryServerTestCase
     String recentChange = "pwdChangedTime: " + GeneralizedTimeSyntax.format(System.currentTimeMillis());
     return new Object[][] {
         { "ds-pwp-account-disabled: true", recentChange },
+        { "pwdReset: true", recentChange },
         { "pwdAccountLockedTime: 20000101000000Z", recentChange },
         { "ds-pwp-account-expiration-time: 20000101000000Z", recentChange },
         { "description: expired password", "pwdChangedTime: 20000101000000Z" } };
@@ -120,6 +132,59 @@ public class InternalProxyAuthzFilterTestCase extends DirectoryServerTestCase
 
     assertEquals(response.getStatus(), Status.FORBIDDEN);
     verifyZeroInteractions(connections);
+  }
+
+  @Test
+  public void deniesAccessAfterResetUntilUserChangesPassword() throws Exception
+  {
+    DN userDN = DN.valueOf("uid=" + USER_ID + ",o=test");
+    Path directory = Files.createTempDirectory("oauth2-policy");
+    Path token = directory.resolve("policy-token");
+    try (Connection admin = newRootConnectionFactory().getConnection())
+    {
+      admin.add("dn: " + userDN, "objectClass: inetOrgPerson", "uid: " + USER_ID,
+          "cn: Policy Fixture", "sn: Fixture", "userPassword: initial",
+          "ds-pwp-password-policy-dn: " + policy.getName());
+      try
+      {
+        Files.writeString(token, "{\"uid\":\"" + USER_ID + "\",\"scope\":[\"read\",\"write\",\"uid\"],"
+            + "\"expireTime\":" + (System.currentTimeMillis() + 3600000L) + "}");
+        ServerContext server = TestCaseUtils.getServerContext();
+        HTTPOauth2FileAuthorizationMechanismCfg config = mock(HTTPOauth2FileAuthorizationMechanismCfg.class,
+            delegatesTo(server.getRootConfig().getHTTPAuthorizationMechanism("HTTP OAuth2 File")));
+        when(config.getAccessTokenDirectory()).thenReturn(directory.toString());
+        Filter filter = new HttpOAuth2FileAuthorizationMechanism(config, server).getFilter();
+        assertAccess(filter, Status.OK);
+        admin.extendedRequest(newPasswordModifyExtendedRequest().setUserIdentity("dn:" + userDN)
+            .setNewPassword("temporary".toCharArray()));
+        assertAccess(filter, Status.FORBIDDEN);
+        try (Connection user = newConnection(new InternalClientConnection(userDN)))
+        {
+          user.extendedRequest(newPasswordModifyExtendedRequest().setOldPassword("temporary".toCharArray())
+              .setNewPassword("changed".toCharArray()));
+        }
+        assertAccess(filter, Status.OK);
+      }
+      finally
+      {
+        admin.delete(userDN.toString());
+      }
+    }
+    finally
+    {
+      Files.deleteIfExists(token);
+      Files.delete(directory);
+    }
+  }
+
+  private static void assertAccess(Filter filter, Status expected) throws Exception
+  {
+    Request request = newRequest();
+    request.getHeaders().put("Authorization", "Bearer policy-token");
+    Context context = newLdapContext(request, entry -> mock(Connection.class));
+    Response response = filter.filter(context, request,
+        (ctx, req) -> Response.newResponsePromise(new Response(Status.OK))).getOrThrow();
+    assertEquals(response.getStatus(), expected);
   }
 
   @Test
@@ -234,11 +299,16 @@ public class InternalProxyAuthzFilterTestCase extends DirectoryServerTestCase
   private static Context newContext(Request request, InternalConnectionFactory connections, String authzKey,
       String authzValue) throws Exception
   {
+    return new SecurityContext(newLdapContext(request, connections), USER_ID, singletonMap(authzKey, authzValue));
+  }
+
+  private static Context newLdapContext(Request request, InternalConnectionFactory connections) throws Exception
+  {
     Constructor<HttpLogContext> logContextConstructor =
         HttpLogContext.class.getDeclaredConstructor(Context.class, ServerContext.class, Request.class);
     logContextConstructor.setAccessible(true);
     Context logContext = logContextConstructor.newInstance(ClientContext.newInternalClientContext(new RootContext()),
         DirectoryServer.getInstance().getServerContext(), request);
-    return new SecurityContext(new LDAPContext(logContext, connections), USER_ID, singletonMap(authzKey, authzValue));
+    return new LDAPContext(logContext, connections);
   }
 }

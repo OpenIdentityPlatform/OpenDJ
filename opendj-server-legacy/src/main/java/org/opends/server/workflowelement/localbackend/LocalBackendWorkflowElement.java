@@ -414,7 +414,7 @@ public class LocalBackendWorkflowElement
     {
       final ProxiedAuthV2Control proxyControlV2 = operation.getRequestControl(ProxiedAuthV2Control.DECODER);
       checkPrivilegeForProxyAuthControl(operation);
-      authorizationEntry = proxyControlV2.getAuthorizationEntry();
+      authorizationEntry = proxyControlV2.getAuthorizationEntry(operation);
     }
     else
     {

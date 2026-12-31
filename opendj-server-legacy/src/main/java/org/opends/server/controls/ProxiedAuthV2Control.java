@@ -182,7 +182,7 @@ public class ProxiedAuthV2Control
    * this processing.
    *
    * @return  The entry for user specified as the authorization identity in this
-   *          proxied authorization V1 control, or {@code null} if the
+   *          proxied authorization V2 control, or {@code null} if the
    *          authorization DN is the null DN.
    *
    * @throws  DirectoryException  If the target user does not exist or is not
@@ -191,6 +191,36 @@ public class ProxiedAuthV2Control
    */
   public Entry getAuthorizationEntry()
          throws DirectoryException
+  {
+    return getAuthorizationEntry(null);
+  }
+
+  /**
+   * Resolves the proxied identity and checks whether it can be used for the operation.
+   *
+   * @param operation The operation being authorized, or {@code null} to enforce all restrictions.
+   * @return The resolved entry, or {@code null} for anonymous access.
+   * @throws DirectoryException If the identity cannot be resolved or authorized.
+   */
+  public Entry getAuthorizationEntry(Operation operation) throws DirectoryException
+  {
+    Entry userEntry = resolveAuthorizationEntry();
+    if (userEntry != null)
+    {
+      // External LDAP Modify enforces the change itself so users can change their password
+      // and clients receive the CHANGE_AFTER_RESET password policy response for other edits.
+      boolean deferPasswordChangeCheck = operation != null && operation.getOperationType() == OperationType.MODIFY
+          && !operation.isInternalOperation();
+      LocalizableMessage error = getAccountUsabilityError(userEntry, deferPasswordChangeCheck);
+      if (error != null)
+      {
+        throw new DirectoryException(ResultCode.AUTHORIZATION_DENIED, error);
+      }
+    }
+    return userEntry;
+  }
+
+  private Entry resolveAuthorizationEntry() throws DirectoryException
   {
     // Check for a zero-length value, which would be for an anonymous user.
     if (authorizationID.length() == 0)
@@ -229,11 +259,6 @@ public class ProxiedAuthV2Control
           throw new DirectoryException(ResultCode.AUTHORIZATION_DENIED, message);
         }
 
-        // FIXME -- We should provide some mechanism for enabling debug
-        // processing.
-        checkAccountIsUsable(userEntry);
-
-        // If we've made it here, then the user is acceptable.
         return userEntry;
       }
     }
@@ -262,14 +287,7 @@ public class ProxiedAuthV2Control
         LocalizableMessage message = ERR_PROXYAUTH2_NO_SUCH_USER.get(lowerAuthzID);
         throw new DirectoryException(ResultCode.AUTHORIZATION_DENIED, message);
       }
-      else
-      {
-        // FIXME -- We should provide some mechanism for enabling debug
-        // processing.
-        checkAccountIsUsable(userEntry);
-
-        return userEntry;
-      }
+      return userEntry;
     }
     else
     {
@@ -279,15 +297,6 @@ public class ProxiedAuthV2Control
   }
 
 
-
-  private static void checkAccountIsUsable(Entry userEntry) throws DirectoryException
-  {
-    LocalizableMessage error = getAccountUsabilityError(userEntry);
-    if (error != null)
-    {
-      throw new DirectoryException(ResultCode.AUTHORIZATION_DENIED, error);
-    }
-  }
 
   /**
    * Evaluates the account state for proxied authorization.
@@ -299,6 +308,12 @@ public class ProxiedAuthV2Control
    *           If the authentication policy cannot be evaluated.
    */
   public static LocalizableMessage getAccountUsabilityError(Entry userEntry) throws DirectoryException
+  {
+    return getAccountUsabilityError(userEntry, false);
+  }
+
+  private static LocalizableMessage getAccountUsabilityError(Entry userEntry, boolean deferPasswordChangeCheck)
+      throws DirectoryException
   {
     AuthenticationPolicyState state = AuthenticationPolicyState.forUser(
         userEntry, false);
@@ -322,6 +337,10 @@ public class ProxiedAuthV2Control
       if (pwpState.isPasswordExpired())
       {
         return ERR_PROXYAUTH2_PASSWORD_EXPIRED.get(userEntry.getName());
+      }
+      if (!deferPasswordChangeCheck && pwpState.mustChangePassword())
+      {
+        return ERR_PROXYAUTH2_MUST_CHANGE_PASSWORD.get(userEntry.getName());
       }
     }
     return null;
