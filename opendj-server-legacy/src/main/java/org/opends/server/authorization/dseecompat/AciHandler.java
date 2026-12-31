@@ -680,6 +680,7 @@ public final class AciHandler extends
       // type are being replaced or deleted. If only a subset is being
       // deleted than this access check is skipped.
       ModificationType modType = m.getModificationType();
+      boolean checkedExistingValue = false;
       if (((modType == ModificationType.DELETE && modAttr.isEmpty())
               || modType == ModificationType.REPLACE
               || modType == ModificationType.INCREMENT)
@@ -700,7 +701,22 @@ public final class AciHandler extends
             {
               return false;
             }
+            checkedExistingValue = true;
           }
+        }
+      }
+
+      // The type may exist without the requested options. If there is no value to
+      // remove or supply, the client still needs write access to the attribute.
+      if (!skipAccessCheck && !checkedExistingValue && modAttr.isEmpty()
+          && (modType == ModificationType.REPLACE || modType == ModificationType.DELETE))
+      {
+        container.setCurrentAttributeType(modAttrType);
+        container.setCurrentAttributeValue(null);
+        container.setRights(ACI_WRITE);
+        if (!accessAllowed(container))
+        {
+          return false;
         }
       }
 

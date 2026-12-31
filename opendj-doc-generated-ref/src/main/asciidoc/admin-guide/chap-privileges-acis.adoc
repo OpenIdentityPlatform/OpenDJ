@@ -406,6 +406,11 @@ Modify::
 The ACI must allow the `write` permission to attributes in the target entries. This implicitly allows all values in the target attribute to be modified. Use `targattrfilters` to explicitly deny access to specific values if required.
 
 +
+When a client requests an empty replacement of an absent attribute, OpenDJ checks `write` permission on the attribute itself.
+The same check applies when the requested attribute options are absent or the client uses the Permissive Modify control to delete an absent attribute without specifying values.
+An ACI that grants access only through `targattrfilters` cannot authorize these changes because there are no values to match.
+
++
 For example, the ACI required to allow `uid=bjensen,ou=People,dc=example,dc=com` to modify the `description` attribute in an entry is:
 +
 
