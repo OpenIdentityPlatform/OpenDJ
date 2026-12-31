@@ -60,6 +60,7 @@ import org.opends.server.types.Privilege;
 import org.opends.server.types.SearchFilter;
 import org.opends.server.types.SearchResultEntry;
 import org.opends.server.types.SearchResultReference;
+import org.opends.server.workflowelement.localbackend.AttributePrivilegeChecker;
 import org.opends.server.workflowelement.localbackend.LocalBackendAddOperation;
 import org.opends.server.workflowelement.localbackend.LocalBackendCompareOperation;
 import org.opends.server.workflowelement.localbackend.LocalBackendDeleteOperation;
@@ -661,12 +662,7 @@ public final class AciHandler extends
       Attribute modAttr = m.getAttribute();
       AttributeType modAttrType = modAttr.getAttributeDescription().getAttributeType();
 
-      if (modAttrType.equals(aciType)
-          /*
-           * Check that the operation has modify privileges if it contains an "aci" attribute type.
-           */
-          && !operation.getClientConnection().hasPrivilege(
-              Privilege.MODIFY_ACL, operation))
+      if (!AttributePrivilegeChecker.canModifyAci(operation, modAttrType))
       {
         logger.debug(INFO_ACI_MODIFY_FAILED_PRIVILEGE, container.getResourceDN(), container.getClientDN());
         return false;

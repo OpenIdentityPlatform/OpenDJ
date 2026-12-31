@@ -408,16 +408,17 @@ public class LocalBackendModifyDNOperation
 
       // Apply any changes to the entry based on the change in its RDN.
       // Also perform schema checking on the updated entry.
+      int firstRDNChange = modifications.size();
       applyRDNChanges(modifications);
 
-      // If the operation is not a synchronization operation,
-      // - Apply the RDN changes.
-      // - Invoke the pre-operation modify DN plugins.
-      // - apply additional modifications provided by the plugins.
-      // If the operation is a synchronization operation
-      // - apply the operation as it was originally done on the master.
       if (!isSynchronizationOperation())
       {
+        // Only check changes caused by the client's rename, before plugins add their own changes.
+        for (int i = firstRDNChange; i < modifications.size(); i++)
+        {
+          AttributePrivilegeChecker.checkRDNChange(this, modifications.get(i));
+        }
+
         // Check for a request to cancel this operation.
         checkIfCanceled(false);
 

@@ -806,15 +806,7 @@ public class LocalBackendModifyOperation
             ERR_MODIFY_ATTR_IS_OBSOLETE.get(entryDN, attrDesc));
       }
 
-
-      // See if the attribute is one which controls the privileges available for a user.
-      // If it is, then the client must have the PRIVILEGE_CHANGE privilege.
-      if (t.hasName(OP_ATTR_PRIVILEGE_NAME)
-          && !clientConnection.hasPrivilege(Privilege.PRIVILEGE_CHANGE, this))
-      {
-        throw new DirectoryException(ResultCode.INSUFFICIENT_ACCESS_RIGHTS,
-                ERR_MODIFY_CHANGE_PRIVILEGE_INSUFFICIENT_PRIVILEGES.get());
-      }
+      AttributePrivilegeChecker.checkPrivilegeChange(this, t);
 
       // If the modification is not updating the password attribute,
       // then perform any schema processing.
@@ -932,7 +924,7 @@ public class LocalBackendModifyOperation
     {
       if (isPassword(m.getAttribute().getAttributeDescription().getAttributeType()))
       {
-        if (!selfChange && !clientConnection.hasPrivilege(Privilege.PASSWORD_RESET, this))
+        if (!selfChange && !AttributePrivilegeChecker.canResetPassword(this))
         {
           pwpErrorType = PasswordPolicyErrorType.PASSWORD_MOD_NOT_ALLOWED;
           throw new DirectoryException(ResultCode.INSUFFICIENT_ACCESS_RIGHTS,
