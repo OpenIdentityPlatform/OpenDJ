@@ -199,38 +199,7 @@ public class TaskScheduler
 
     try
     {
-      String id = recurringTask.getRecurringTaskID();
-
-      if (recurringTasks.containsKey(id))
-      {
-        LocalizableMessage message =
-            ERR_TASKSCHED_DUPLICATE_RECURRING_ID.get(id);
-        throw new DirectoryException(ResultCode.ENTRY_ALREADY_EXISTS, message);
-      }
-
-      Attribute attr = Attributes.create(ATTR_TASK_STATE, TaskState.RECURRING.toString());
-      Entry recurringTaskEntry = recurringTask.getRecurringTaskEntry();
-      recurringTaskEntry.putAttribute(attr.getAttributeDescription().getAttributeType(), newArrayList(attr));
-
-      if (scheduleIteration)
-      {
-        Task task = recurringTask.scheduleNextIteration(
-                new GregorianCalendar());
-        if (task != null)
-        {
-          // If there is an existing task with the same id
-          // and it is in completed state, take its place.
-          Task t = tasks.get(task.getTaskID());
-          if (t != null && TaskState.isDone(t.getTaskState()))
-          {
-            removeCompletedTask(t.getTaskID());
-          }
-
-          scheduleTask(task, false);
-        }
-      }
-
-      recurringTasks.put(id, recurringTask);
+      registerRecurringTask(recurringTask, scheduleIteration);
       writeState();
     }
     finally
@@ -239,7 +208,42 @@ public class TaskScheduler
     }
   }
 
+  // The caller holds the lock or is still constructing the scheduler. Never persist a partial reload.
+  private void registerRecurringTask(RecurringTask recurringTask, boolean scheduleIteration) throws DirectoryException
+  {
+    String id = recurringTask.getRecurringTaskID();
 
+    if (recurringTasks.containsKey(id))
+    {
+      LocalizableMessage message =
+          ERR_TASKSCHED_DUPLICATE_RECURRING_ID.get(id);
+      throw new DirectoryException(ResultCode.ENTRY_ALREADY_EXISTS, message);
+    }
+
+    Attribute attr = Attributes.create(ATTR_TASK_STATE, TaskState.RECURRING.toString());
+    Entry recurringTaskEntry = recurringTask.getRecurringTaskEntry();
+    recurringTaskEntry.putAttribute(attr.getAttributeDescription().getAttributeType(), newArrayList(attr));
+
+    if (scheduleIteration)
+    {
+      Task task = recurringTask.scheduleNextIteration(
+              new GregorianCalendar());
+      if (task != null)
+      {
+        // If there is an existing task with the same id
+        // and it is in completed state, take its place.
+        Task t = tasks.get(task.getTaskID());
+        if (t != null && TaskState.isDone(t.getTaskState()))
+        {
+          removeCompletedTask(t.getTaskID());
+        }
+
+        scheduleTask(task, false);
+      }
+    }
+
+    recurringTasks.put(id, recurringTask);
+  }
 
   /**
    * Removes the recurring task with the given ID.
@@ -1111,8 +1115,8 @@ public class TaskScheduler
           {
             try
             {
-              RecurringTask recurringTask = entryToRecurringTask(entry);
-              addRecurringTask(recurringTask, false);
+              RecurringTask recurringTask = RecurringTask.fromBackingFile(serverContext, this, entry);
+              registerRecurringTask(recurringTask, false);
             }
             catch (DirectoryException de)
             {
@@ -1874,11 +1878,9 @@ public class TaskScheduler
       throw new DirectoryException(DirectoryServer.getCoreConfigManager().getServerErrorResultCode(), message);
     }
 
-    if (!TaskState.isDone(task.getTaskState()) &&
-        !DirectoryServer.getCoreConfigManager().getAllowedTasks().contains(taskClassName))
+    if (!TaskState.isDone(task.getTaskState()))
     {
-      LocalizableMessage message = ERR_TASKSCHED_NOT_ALLOWED_TASK.get(taskClassName);
-      throw new DirectoryException(ResultCode.UNWILLING_TO_PERFORM, message);
+      checkTaskAllowed(taskClassName);
     }
 
     // Access to cancel a task is governed by the access controls on its entry.
@@ -1886,15 +1888,28 @@ public class TaskScheduler
     {
       task.authorizeSubmission(operation);
     }
-    task.setOperation(operation);
 
     // Avoid task specific initialization for completed tasks.
-    if (!TaskState.isDone(task.getTaskState())) {
-      task.initializeTask();
+    if (!TaskState.isDone(task.getTaskState()))
+    {
+      task.initializeTaskForSubmission(operation);
     }
-    task.setOperation(null);
 
     return task;
+  }
+
+  static boolean isTaskAllowed(String taskClassName)
+  {
+    return DirectoryServer.getCoreConfigManager().getAllowedTasks().contains(taskClassName);
+  }
+
+  static void checkTaskAllowed(String taskClassName) throws DirectoryException
+  {
+    if (!isTaskAllowed(taskClassName))
+    {
+      LocalizableMessage message = ERR_TASKSCHED_NOT_ALLOWED_TASK.get(taskClassName);
+      throw new DirectoryException(ResultCode.UNWILLING_TO_PERFORM, message);
+    }
   }
 
 

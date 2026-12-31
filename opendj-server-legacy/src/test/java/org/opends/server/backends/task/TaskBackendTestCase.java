@@ -17,24 +17,39 @@
  */
 package org.opends.server.backends.task;
 
+import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
 import java.text.SimpleDateFormat;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.GregorianCalendar;
 import java.util.TimeZone;
 import java.util.UUID;
 
+import org.forgerock.i18n.LocalizableMessage;
 import org.forgerock.opendj.ldap.ResultCode;
 import org.opends.server.TestCaseUtils;
 import org.opends.server.api.ClientConnection;
 import org.opends.server.backends.BackendTestCase;
 import org.opends.server.core.AddOperation;
 import org.opends.server.core.DirectoryServer;
+import org.opends.server.tasks.AddSchemaFileTask;
+import org.opends.server.tasks.BackupTask;
+import org.opends.server.tasks.DisconnectClientTask;
 import org.opends.server.tasks.DummyTask;
+import org.opends.server.tasks.EnterLockdownModeTask;
+import org.opends.server.tasks.ExportTask;
+import org.opends.server.tasks.ImportTask;
 import org.opends.server.tasks.InitializeTargetTask;
 import org.opends.server.tasks.InitializeTask;
+import org.opends.server.tasks.LeaveLockdownModeTask;
 import org.opends.server.tasks.PurgeConflictsHistoricalTask;
+import org.opends.server.tasks.RebuildTask;
 import org.opends.server.tasks.ResetChangeNumberTask;
+import org.opends.server.tasks.RestoreTask;
 import org.opends.server.tasks.SetGenerationIdTask;
+import org.opends.server.tasks.ShutdownTask;
 import org.opends.server.tasks.TasksTestCase;
 import org.opends.server.types.DirectoryException;
 import org.opends.server.types.Entry;
@@ -102,6 +117,212 @@ public class TaskBackendTestCase
       DirectoryException rejection = expectThrows(DirectoryException.class, () -> task.authorizeSubmission(operation));
       assertEquals(rejection.getResultCode(), ResultCode.INSUFFICIENT_ACCESS_RIGHTS, task.getClass().getSimpleName());
     }
+  }
+
+  @DataProvider
+  public Object[][] restrictedRecurringTasks()
+  {
+    return new Object[][] {
+        { AddSchemaFileTask.class, ResultCode.INSUFFICIENT_ACCESS_RIGHTS },
+        { BackupTask.class, ResultCode.INSUFFICIENT_ACCESS_RIGHTS },
+        { DisconnectClientTask.class, ResultCode.INSUFFICIENT_ACCESS_RIGHTS },
+        { EnterLockdownModeTask.class, ResultCode.UNWILLING_TO_PERFORM },
+        { ExportTask.class, ResultCode.INSUFFICIENT_ACCESS_RIGHTS },
+        { ImportTask.class, ResultCode.INSUFFICIENT_ACCESS_RIGHTS },
+        { LeaveLockdownModeTask.class, ResultCode.UNWILLING_TO_PERFORM },
+        { RebuildTask.class, ResultCode.INSUFFICIENT_ACCESS_RIGHTS },
+        { RestoreTask.class, ResultCode.INSUFFICIENT_ACCESS_RIGHTS },
+        { ShutdownTask.class, ResultCode.INSUFFICIENT_ACCESS_RIGHTS }
+    };
+  }
+
+  @Test
+  public void recheckAllowedTaskForNextIteration() throws Exception
+  {
+    RecurringTask definition = recurringDefinition(DummyTask.class, null, false);
+    String allowedTask = "allowed-task:" + DummyTask.class.getName();
+    dsconfig("set-global-configuration-prop", "--remove", allowedTask);
+    try
+    {
+      DirectoryException next = expectThrows(DirectoryException.class,
+          () -> definition.scheduleNextIteration(new GregorianCalendar()));
+      assertEquals(next.getResultCode(), ResultCode.UNWILLING_TO_PERFORM);
+      DirectoryException submission = expectThrows(DirectoryException.class,
+          () -> recurringDefinition(DummyTask.class, null, false));
+      assertEquals(submission.getResultCode(), ResultCode.UNWILLING_TO_PERFORM);
+    }
+    finally
+    {
+      dsconfig("set-global-configuration-prop", "--add", allowedTask);
+    }
+  }
+
+  /** Counts instances so a disabled definition cannot silently initialize a task. */
+  public static class CountingTask extends DummyTask
+  {
+    private static int instances;
+
+    public CountingTask()
+    {
+      instances++;
+    }
+  }
+
+  @Test
+  public void retainDisabledRecurringTaskAcrossRestarts() throws Exception
+  {
+    File directory = createTemporaryDirectory("recurring-tasks");
+    File file = new File(directory, "tasks.ldif");
+    File previous = new File(directory, "tasks.ldif.save");
+    try
+    {
+      // Create the normal LDIF hierarchy, then seed two definitions without pending iterations.
+      loadScheduler(file);
+      Files.write(file.toPath(), Arrays.asList(
+          "dn: ds-recurring-task-id=nightly,cn=Recurring Tasks,cn=tasks",
+          "objectClass: top",
+          "objectClass: extensibleObject",
+          "objectClass: ds-task",
+          "objectClass: ds-recurring-task",
+          "ds-task-id: nightly",
+          "ds-recurring-task-id: nightly",
+          "ds-recurring-task-schedule: 0 12 * * *",
+          "ds-task-class-name: " + CountingTask.class.getName(),
+          DummyTask.TASK_SLEEP_TIME_ATTRIBUTE + ": 123",
+          "",
+          "dn: ds-recurring-task-id=active,cn=Recurring Tasks,cn=tasks",
+          "objectClass: top",
+          "objectClass: extensibleObject",
+          "objectClass: ds-task",
+          "objectClass: ds-recurring-task",
+          "ds-task-id: active",
+          "ds-recurring-task-id: active",
+          "ds-recurring-task-schedule: 0 13 * * *",
+          "ds-task-class-name: " + DummyTask.class.getName(),
+          ""), StandardOpenOption.APPEND);
+
+      CountingTask.instances = 0;
+      TaskScheduler disabled = loadScheduler(file);
+      assertEquals(disabled.getScheduledTaskCount(), 1L);
+      assertEquals(CountingTask.instances, 0);
+      assertFalse(previous.exists(), "Reload must not write a partially populated scheduler");
+      disabled.writeState();
+      disabled.writeState();
+      assertTrue(previous.exists());
+      for (File copy : Arrays.asList(previous, file))
+      {
+        TaskScheduler reloaded = loadScheduler(copy);
+        assertNightlyDefinition(reloaded);
+        assertEquals(reloaded.getScheduledTaskCount(), 1L);
+      }
+      assertEquals(CountingTask.instances, 0);
+
+      String allowedTask = "allowed-task:" + CountingTask.class.getName();
+      dsconfig("set-global-configuration-prop", "--add", allowedTask);
+      try
+      {
+        TaskScheduler restored = loadScheduler(file);
+        assertNightlyDefinition(restored);
+        assertEquals(restored.getScheduledTaskCount(), 2L);
+        assertTrue(CountingTask.instances > 0);
+      }
+      finally
+      {
+        dsconfig("set-global-configuration-prop", "--remove", allowedTask);
+      }
+    }
+    finally
+    {
+      deleteDirectory(directory);
+    }
+  }
+
+  private TaskScheduler loadScheduler(File file) throws Exception
+  {
+    TaskBackend backend = mock(TaskBackend.class);
+    when(backend.getTaskBackingFile()).thenReturn(file.getAbsolutePath());
+    when(backend.getConfigEntryDN()).thenReturn(DN.valueOf("cn=tasks,cn=Backends,cn=config"));
+    when(backend.getTaskRootDN()).thenReturn(DN.valueOf("cn=tasks"));
+    when(backend.getScheduledTasksParentDN()).thenReturn(DN.valueOf("cn=Scheduled Tasks,cn=tasks"));
+    when(backend.getRecurringTasksParentDN()).thenReturn(DN.valueOf("cn=Recurring Tasks,cn=tasks"));
+    TaskScheduler scheduler = new TaskScheduler(getServerContext(), backend);
+    DirectoryServer.deregisterAlertGenerator(scheduler);
+    return scheduler;
+  }
+
+  private void assertNightlyDefinition(TaskScheduler scheduler)
+  {
+    RecurringTask nightly = scheduler.getRecurringTask("nightly");
+    assertNotNull(nightly);
+    Entry entry = nightly.getRecurringTaskEntry();
+    assertEquals(entry.parseAttribute("ds-recurring-task-id").asString(), "nightly");
+    assertEquals(entry.parseAttribute("ds-recurring-task-schedule").asString(), "0 12 * * *");
+    assertEquals(entry.parseAttribute(DummyTask.TASK_SLEEP_TIME_ATTRIBUTE).asString(), "123");
+  }
+
+  @Test
+  public void releaseOperationAfterInitialization() throws Exception
+  {
+    AddOperation operation = mock(AddOperation.class);
+    class TestTask extends DummyTask
+    {
+      private int calls;
+
+      @Override
+      public void initializeTask() throws DirectoryException
+      {
+        assertSame(getOperation(), operation);
+        if (++calls == 2)
+        {
+          throw new DirectoryException(ResultCode.OTHER, LocalizableMessage.raw("Initialization failed"));
+        }
+      }
+    }
+
+    Task task = new TestTask();
+    task.initializeTaskForSubmission(operation);
+    assertNull(task.getOperation());
+
+    expectThrows(DirectoryException.class, () -> task.initializeTaskForSubmission(operation));
+    assertNull(task.getOperation());
+  }
+
+  @Test(dataProvider = "restrictedRecurringTasks")
+  public void rejectUnauthorizedRecurringDefinition(Class<? extends Task> taskClass, ResultCode expected)
+      throws Exception
+  {
+    DirectoryException rejection = expectThrows(DirectoryException.class,
+        () -> recurringDefinition(taskClass, null, false));
+    assertEquals(rejection.getResultCode(), expected);
+  }
+
+  @Test
+  public void checkRecurringRestartPrivilege() throws Exception
+  {
+    DirectoryException rejection = expectThrows(DirectoryException.class,
+        () -> recurringDefinition(ShutdownTask.class, Privilege.SERVER_SHUTDOWN, true));
+    assertEquals(rejection.getResultCode(), ResultCode.INSUFFICIENT_ACCESS_RIGHTS);
+    recurringDefinition(ShutdownTask.class, Privilege.SERVER_RESTART, true);
+    recurringDefinition(ShutdownTask.class, Privilege.SERVER_SHUTDOWN, false);
+  }
+
+  // Decode the definition without registering it or running any task.
+  private RecurringTask recurringDefinition(Class<? extends Task> taskClass, Privilege privilege, boolean restart)
+      throws Exception
+  {
+    Entry entry = makeEntry(
+        "dn: ds-recurring-task-id=check,cn=Recurring Tasks,cn=tasks",
+        "objectClass: top",
+        "objectClass: extensibleObject",
+        "ds-recurring-task-id: check",
+        "ds-recurring-task-schedule: * * * * *",
+        "ds-task-class-name: " + taskClass.getName(),
+        "ds-task-restart-server: " + restart);
+    TaskScheduler scheduler = mock(TaskScheduler.class);
+    TaskBackend backend = (TaskBackend) getServerContext().getBackendConfigManager()
+        .findLocalBackendForEntry(DN.valueOf("cn=tasks"));
+    when(scheduler.getTaskBackend()).thenReturn(backend);
+    return new RecurringTask(getServerContext(), scheduler, entry, addOperationWithPrivilege(privilege));
   }
 
   @Test

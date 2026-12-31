@@ -76,8 +76,8 @@ public class RecurringTask
    */
   private final String taskClassName;
 
-  /** Task instance. */
-  private Task task;
+  /** Null for a definition restored while its class was disabled. */
+  private final Task task;
 
   /** Task scheduler for this task. */
   private final TaskScheduler taskScheduler;
@@ -144,6 +144,18 @@ public class RecurringTask
   RecurringTask(ServerContext serverContext, TaskScheduler taskScheduler, Entry recurringTaskEntry,
                 Operation operation) throws DirectoryException
   {
+    this(serverContext, taskScheduler, recurringTaskEntry, operation, false);
+  }
+
+  static RecurringTask fromBackingFile(ServerContext serverContext, TaskScheduler scheduler, Entry entry)
+      throws DirectoryException
+  {
+    return new RecurringTask(serverContext, scheduler, entry, null, true);
+  }
+
+  private RecurringTask(ServerContext serverContext, TaskScheduler taskScheduler, Entry recurringTaskEntry,
+                        Operation operation, boolean restoring) throws DirectoryException
+  {
     this.serverContext = serverContext;
     this.taskScheduler = taskScheduler;
     this.recurringTaskEntry = recurringTaskEntry;
@@ -176,7 +188,16 @@ public class RecurringTask
         ERR_TASKSCHED_MULTIPLE_CLASS_TYPES, ERR_TASKSCHED_NO_CLASS_VALUES);
     taskClassName = getSingleAttributeValue(attr,
         ResultCode.CONSTRAINT_VIOLATION, ERR_TASKSCHED_MULTIPLE_CLASS_VALUES, ATTR_TASK_CLASS);
-
+    if (!restoring)
+    {
+      TaskScheduler.checkTaskAllowed(taskClassName);
+    }
+    else if (!TaskScheduler.isTaskAllowed(taskClassName))
+    {
+      // Keep the entry available for searches, deletion and subsequent LDIF writes.
+      task = null;
+      return;
+    }
 
     // Make sure that the specified class can be loaded.
     Class<?> taskClass;
@@ -228,7 +249,7 @@ public class RecurringTask
       throw new DirectoryException(DirectoryServer.getCoreConfigManager().getServerErrorResultCode(), message, ie);
     }
 
-    task.initializeTask();
+    task.initializeTaskForSubmission(operation);
   }
 
   private String getSingleAttributeValue(Attribute attr, ResultCode erorrRc, Arg1<Object> multipleAttrValueErrorMsg,
@@ -320,12 +341,21 @@ public class RecurringTask
   /**
    * Schedules the next iteration of this recurring task for processing.
    * @param  calendar date and time to schedule next iteration from.
-   * @return The task that has been scheduled for processing.
+   * @return The scheduled task, or null if the definition was restored inactive.
    * @throws DirectoryException to indicate an error.
    */
   public Task scheduleNextIteration(GregorianCalendar calendar)
           throws DirectoryException
   {
+    // An inactive definition is initialized only on a subsequent reload with the class enabled.
+    if (task == null)
+    {
+      return null;
+    }
+
+    // The administrator may have disabled this task since its definition was accepted.
+    TaskScheduler.checkTaskAllowed(taskClassName);
+
     Task nextTask = null;
     Date nextTaskDate = null;
 

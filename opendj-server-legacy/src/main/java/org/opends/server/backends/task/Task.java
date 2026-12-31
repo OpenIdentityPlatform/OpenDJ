@@ -1037,6 +1037,23 @@ public abstract class Task implements Comparable<Task>
   }
 
   /**
+   * Make the submitting operation available to tasks that check privileges in
+   * initializeTask(), without retaining the client connection after submission.
+   */
+  final void initializeTaskForSubmission(Operation operation) throws DirectoryException
+  {
+    setOperation(operation);
+    try
+    {
+      initializeTask();
+    }
+    finally
+    {
+      setOperation(null);
+    }
+  }
+
+  /**
    * Performs any task-specific initialization that may be required before
    * processing can start.  This default implementation does not do anything,
    * but subclasses may override it as necessary.  This method will be called at
