@@ -5374,7 +5374,7 @@ ID: 265::
 Severity: ERROR
 
 +
-Message: Entry %s cannot be modified because an attempt was made to increment the value of attribute %s but the value "%s" could not be parsed as an integer.
+Message: Entry %s cannot be modified because an operand for incrementing attribute %s is not an integer.
 
 [#log-ref-log-ref-ERR_MODIFY_VIOLATES_SCHEMA_266]
 ID: 266::

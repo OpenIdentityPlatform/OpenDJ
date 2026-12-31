@@ -444,7 +444,14 @@ public class LocalBackendModifyOperation
         return;
       }
 
-      processNonPasswordModifications();
+      try
+      {
+        processNonPasswordModifications();
+      }
+      catch (DirectoryException e)
+      {
+        throw filterModificationError(e);
+      }
 
       // Check to see if the client has permission to perform the modify.
       // The access control check is not made any earlier because the handler
@@ -547,13 +554,55 @@ public class LocalBackendModifyOperation
     }
   }
 
+  /**
+   * Preparing the changes can fail before the write check has a complete entry to evaluate.
+   * Even an error on a readable attribute can reveal that an earlier change succeeded.
+   * Check read access to every requested type, including absent ones, on the original entry.
+   */
+  private DirectoryException filterModificationError(DirectoryException failure)
+  {
+    if (isSynchronizationOperation())
+    {
+      return failure;
+    }
+
+    AccessControlHandler<?> handler = getAccessControlHandler();
+    try
+    {
+      if (handler.canDiscloseInformation(currentEntry, entryDN, this))
+      {
+        HashSet<AttributeType> checked = new HashSet<>();
+        for (Modification modification : modifications)
+        {
+          AttributeType type = modification.getAttribute().getAttributeDescription().getAttributeType();
+          if (checked.add(type) && !handler.isAllowed(this, currentEntry, SearchFilter.createPresenceFilter(type)))
+          {
+            return new DirectoryException(ResultCode.INSUFFICIENT_ACCESS_RIGHTS,
+                ERR_MODIFY_AUTHZ_INSUFFICIENT_ACCESS_RIGHTS.get(entryDN));
+          }
+        }
+        return failure;
+      }
+    }
+    catch (DirectoryException e)
+    {
+      // If visibility cannot be established, withhold both the entry and the original error.
+      logger.traceException(e);
+    }
+    DirectoryException masked = new DirectoryException(ResultCode.NO_SUCH_OBJECT,
+        ERR_MODIFY_NO_SUCH_ENTRY.get(entryDN));
+    // Preserve the code for access logs without retaining the original message or cause.
+    masked.setMaskedResultCode(failure.getMaskedResultCode());
+    return masked;
+  }
+
   private boolean operationIsAllowed()
   {
     try
     {
       if (!getAccessControlHandler().isAllowed(this) || (relaxRules && !clientConnection.hasPrivilege(Privilege.BYPASS_ACL, this)))
       {
-        setResultCodeAndMessageNoInfoDisclosure(modifiedEntry,
+        setResultCodeAndMessageNoInfoDisclosure(currentEntry,
             ResultCode.INSUFFICIENT_ACCESS_RIGHTS,
             ERR_MODIFY_AUTHZ_INSUFFICIENT_ACCESS_RIGHTS.get(entryDN));
         return false;
@@ -1404,7 +1453,7 @@ public class LocalBackendModifyOperation
         && rdn.hasAttributeType(t)
         && !modifiedEntry.hasValue(attrDesc, rdn.getAttributeValue(t)))
     {
-      throw newDirectoryException(modifiedEntry, ResultCode.NOT_ALLOWED_ON_RDN,
+      throw newDirectoryException(currentEntry, ResultCode.NOT_ALLOWED_ON_RDN,
           ERR_MODIFY_DELETE_RDN_ATTR.get(entryDN, attrDesc));
     }
   }
@@ -1425,19 +1474,19 @@ public class LocalBackendModifyOperation
     RDN rdn = modifiedEntry.getName().rdn();
     if (rdn != null && rdn.hasAttributeType(t))
     {
-      throw newDirectoryException(modifiedEntry, ResultCode.NOT_ALLOWED_ON_RDN,
+      throw newDirectoryException(currentEntry, ResultCode.NOT_ALLOWED_ON_RDN,
           ERR_MODIFY_INCREMENT_RDN.get(entryDN, attrDesc));
     }
 
     // The provided attribute must have a single value, and it must be an integer
     if (attr.isEmpty())
     {
-      throw newDirectoryException(modifiedEntry, ResultCode.PROTOCOL_ERROR,
+      throw newDirectoryException(currentEntry, ResultCode.PROTOCOL_ERROR,
           ERR_MODIFY_INCREMENT_REQUIRES_VALUE.get(entryDN, attrDesc));
     }
     else if (attr.size() > 1)
     {
-      throw newDirectoryException(modifiedEntry, ResultCode.PROTOCOL_ERROR,
+      throw newDirectoryException(currentEntry, ResultCode.PROTOCOL_ERROR,
           ERR_MODIFY_INCREMENT_REQUIRES_SINGLE_VALUE.get(entryDN, attrDesc));
     }
 
@@ -1447,7 +1496,7 @@ public class LocalBackendModifyOperation
     Attribute modifiedAttr = modifiedEntry.getAttribute(attrDesc);
     if (modifiedAttr == null)
     {
-      throw newDirectoryException(modifiedEntry,
+      throw newDirectoryException(currentEntry,
           ResultCode.CONSTRAINT_VIOLATION,
           ERR_MODIFY_INCREMENT_REQUIRES_EXISTING_VALUE.get(entryDN, attrDesc));
     }
@@ -1479,11 +1528,11 @@ public class LocalBackendModifyOperation
     }
     try {
       return new BigInteger(v.toString());
-    } catch (Exception e) {
-      logger.traceException(e);
+    } catch (NumberFormatException e) {
+      // The operand can come from the entry. The parser exception can also contain its value.
       throw new DirectoryException(ResultCode.INVALID_ATTRIBUTE_SYNTAX,
-          ERR_MODIFY_INCREMENT_REQUIRES_INTEGER_VALUE.get(entryDN, attrDesc, v), e);
-    } 
+          ERR_MODIFY_INCREMENT_REQUIRES_INTEGER_VALUE.get(entryDN, attrDesc));
+    }
   }
   
   /**
