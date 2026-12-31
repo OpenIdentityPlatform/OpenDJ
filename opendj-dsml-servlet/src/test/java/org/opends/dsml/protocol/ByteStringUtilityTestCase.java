@@ -111,6 +111,7 @@ public class ByteStringUtilityTestCase extends ForgeRockTestCase
       { "http://[64:ff9b:1:0:c0:a801:100:0]/" }, // NAT64 local-use, /64 layout -> 192.168.1.1
       { "http://[2002:0a00:0001::]/" },      // 6to4 -> 10.0.0.1
       { "http://[2001:0000::3f57:fefe]/" },  // Teredo -> 192.168.1.1 (obfuscated)
+      { "http://[::ffff:0:c0a8:101]/" },     // IPv4-translated -> 192.168.1.1
       { "http://[2001:db8::200:5efe:c0a8:101]/" }, // ISATAP (RFC 5214) -> 192.168.1.1
       { "http://[2001:db8::5efe:0a00:0001]/" },    // ISATAP marker 0000:5efe -> 10.0.0.1
     };
@@ -197,6 +198,14 @@ public class ByteStringUtilityTestCase extends ForgeRockTestCase
       { "2001:0000::f7f7:f7f7", false },// Teredo -> 8.8.8.8 (public, obfuscated)
       // A regular global-unicast address under 2001::/16 must not be misread as Teredo/6to4.
       { "2001:4860:4860::8844", false },
+      // IPv4-translated addresses (RFC 2765, Section 2.1).
+      { "::ffff:0:7f00:1", true },      // loopback
+      { "::ffff:0:a9fe:1", true },      // link-local
+      { "::ffff:0:808:808", false },    // 8.8.8.8 (public)
+      // Only the exact /96 prefix identifies this format.
+      { "2001:db8::ffff:0:7f00:1", false },
+      { "::fffe:0:7f00:1", false },
+      { "::ffff:1:7f00:1", false },
       // The ISATAP interface identifier starts with 0000:5efe or 0200:5efe.
       // Under a global prefix, check the IPv4 address in the low 32 bits
       // for both markers (RFC 5214, Section 6.1, GHSA-97x5-8pm7-xfp7).
@@ -244,6 +253,16 @@ public class ByteStringUtilityTestCase extends ForgeRockTestCase
     ByteStringUtility.setNat64Prefixes("2001:db8:122:344::/64");
     assertTrue(isInternal("2001:db8:122:344:a:0:100:0"));   // -> 10.0.0.1
     assertFalse(isInternal("2001:db8:122:344:8:808:800:0"));// -> 8.8.8.8 (public)
+  }
+
+  @Test
+  public void testConfiguredNat64PrefixTakesPrecedenceOverIPv4Translated() throws Exception
+  {
+    String address = "::ffff:0:808:808";
+    assertFalse(isInternal(address)); // IPv4-translated -> 8.8.8.8
+    // Synthetic overlap to verify that the configured /64 layout still wins.
+    ByteStringUtility.setNat64Prefixes("::/64");
+    assertTrue(isInternal(address));  // NAT64 /64 -> 255.0.0.8 (reserved)
   }
 
   @Test
