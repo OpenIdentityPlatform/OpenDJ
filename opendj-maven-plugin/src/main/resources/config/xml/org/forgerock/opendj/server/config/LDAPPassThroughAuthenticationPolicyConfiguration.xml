@@ -225,7 +225,34 @@
     </adm:profile>
   </adm:property>
 
-  <adm:property-reference name="use-ssl" />
+  <adm:property name="use-ssl">
+    <adm:synopsis>
+      Indicates whether the
+      <adm:user-friendly-name />
+      should use SSL.
+    </adm:synopsis>
+    <adm:description>
+      When enabled, OpenDJ encrypts connections to remote LDAP servers
+      and verifies that each server certificate matches the configured
+      host name or IP address.
+    </adm:description>
+    <adm:requires-admin-action>
+      <adm:component-restart />
+    </adm:requires-admin-action>
+    <adm:default-behavior>
+      <adm:defined>
+        <adm:value>false</adm:value>
+      </adm:defined>
+    </adm:default-behavior>
+    <adm:syntax>
+      <adm:boolean />
+    </adm:syntax>
+    <adm:profile name="ldap">
+      <ldap:attribute>
+        <ldap:name>ds-cfg-use-ssl</ldap:name>
+      </ldap:attribute>
+    </adm:profile>
+  </adm:property>
 
   <adm:property name="trust-manager-provider">
     <adm:synopsis>

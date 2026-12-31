@@ -38,6 +38,8 @@ import java.util.Date;
 import org.bouncycastle.asn1.x500.X500Name;
 import org.bouncycastle.asn1.x509.BasicConstraints;
 import org.bouncycastle.asn1.x509.Extension;
+import org.bouncycastle.asn1.x509.GeneralName;
+import org.bouncycastle.asn1.x509.GeneralNames;
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
 import org.bouncycastle.operator.ContentSigner;
@@ -73,7 +75,7 @@ public final class CertificateFixture
   {
     this.caSubject = caSubject;
     this.caKeyPair = newKeyPair();
-    this.caCertificate = sign(caSubject, caKeyPair.getPublic(), caSubject, caKeyPair, true);
+    this.caCertificate = sign(caSubject, caKeyPair.getPublic(), caSubject, caKeyPair, true, null);
   }
 
   /**
@@ -184,7 +186,7 @@ public final class CertificateFixture
       String subject, boolean withChain) throws Exception
   {
     final KeyPair keyPair = newKeyPair();
-    final X509Certificate certificate = sign(subject, keyPair.getPublic(), caSubject, caKeyPair, false);
+    final X509Certificate certificate = sign(subject, keyPair.getPublic(), caSubject, caKeyPair, false, null);
     final Certificate[] chain = withChain
         ? new Certificate[] { certificate, caCertificate }
         : new Certificate[] { certificate };
@@ -208,6 +210,25 @@ public final class CertificateFixture
     }
   }
 
+  /**
+   * Returns an in-memory key store with a server certificate for the given DNS name.
+   *
+   * @param dnsName The DNS subject alternative name.
+   * @param password The password protecting the private key.
+   * @return The server key store, including the CA certificate in the chain.
+   * @throws Exception If the key pair or certificate cannot be generated.
+   */
+  public KeyStore newServerKeyStore(String dnsName, char[] password) throws Exception
+  {
+    final KeyPair pair = newKeyPair();
+    final X509Certificate certificate =
+        sign("CN=" + dnsName, pair.getPublic(), caSubject, caKeyPair, false, dnsName);
+    final KeyStore keys = KeyStore.getInstance("JKS");
+    keys.load(null, null);
+    keys.setKeyEntry("server", pair.getPrivate(), password, new Certificate[] { certificate, caCertificate });
+    return keys;
+  }
+
   private static KeyPair newKeyPair() throws Exception
   {
     final KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
@@ -216,7 +237,7 @@ public final class CertificateFixture
   }
 
   private static X509Certificate sign(String subject, java.security.PublicKey subjectKey, String issuer,
-      KeyPair issuerKeyPair, boolean isCa) throws Exception
+      KeyPair issuerKeyPair, boolean isCa, String dnsName) throws Exception
   {
     final Instant now = Instant.now();
     final JcaX509v3CertificateBuilder builder = new JcaX509v3CertificateBuilder(
@@ -227,6 +248,12 @@ public final class CertificateFixture
         new X500Name(subject),
         subjectKey);
     builder.addExtension(Extension.basicConstraints, true, new BasicConstraints(isCa));
+
+    if (dnsName != null)
+    {
+      builder.addExtension(Extension.subjectAlternativeName, false,
+          new GeneralNames(new GeneralName(GeneralName.dNSName, dnsName)));
+    }
 
     final ContentSigner signer =
         new JcaContentSignerBuilder(SIGNATURE_ALGORITHM).build(issuerKeyPair.getPrivate());

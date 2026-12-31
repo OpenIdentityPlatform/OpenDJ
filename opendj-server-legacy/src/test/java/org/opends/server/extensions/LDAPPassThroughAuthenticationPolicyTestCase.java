@@ -12,6 +12,7 @@
  * information: "Portions Copyright [year] [name of copyright owner]".
  *
  * Portions Copyright 2011-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.extensions;
 
@@ -19,6 +20,8 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.security.KeyStore;
+import java.security.cert.CertificateException;
 import java.util.Collection;
 import java.util.LinkedList;
 import java.util.List;
@@ -35,6 +38,11 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
+import javax.net.ssl.TrustManagerFactory;
+
 import org.forgerock.i18n.LocalizableMessage;
 import org.forgerock.opendj.config.server.ConfigurationChangeListener;
 import org.forgerock.opendj.io.ASN1;
@@ -44,6 +52,7 @@ import org.forgerock.opendj.ldap.ByteStringBuilder;
 import org.forgerock.opendj.ldap.DN;
 import org.forgerock.opendj.ldap.DereferenceAliasesPolicy;
 import org.forgerock.opendj.ldap.Filter;
+import org.forgerock.opendj.ldap.LDAPListener;
 import org.forgerock.opendj.ldap.ResultCode;
 import org.forgerock.opendj.ldap.SearchScope;
 import org.forgerock.opendj.ldap.schema.AttributeType;
@@ -53,6 +62,7 @@ import org.forgerock.opendj.server.config.server.LDAPPassThroughAuthenticationPo
 import org.opends.server.TestCaseUtils;
 import org.opends.server.api.AuthenticationPolicy;
 import org.opends.server.api.AuthenticationPolicyState;
+import org.opends.server.api.TrustManagerProvider;
 import org.opends.server.core.DirectoryServer;
 import org.opends.server.extensions.LDAPPassThroughAuthenticationPolicyFactory.Connection;
 import org.opends.server.extensions.LDAPPassThroughAuthenticationPolicyFactory.ConnectionFactory;
@@ -76,13 +86,17 @@ import org.opends.server.types.Entry;
 import org.opends.server.types.LDAPException;
 import org.opends.server.types.RawFilter;
 import org.opends.server.types.SearchFilter;
+import org.opends.server.util.CertificateFixture;
 import org.opends.server.util.StaticUtils;
 import org.opends.server.util.TimeThread;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static com.forgerock.reactive.RxJavaStreams.emptyStream;
 import static org.forgerock.opendj.server.config.meta.LDAPPassThroughAuthenticationPolicyCfgDefn.MappingPolicy.*;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import static org.opends.server.extensions.LDAPPassThroughAuthenticationPolicyFactory.*;
 import static org.opends.server.protocols.ldap.LDAPConstants.*;
 import static org.testng.Assert.*;
@@ -337,6 +351,8 @@ public class LDAPPassThroughAuthenticationPolicyTestCase extends
     private String mappedSearchBindPasswordFile;
     private String mappedSearchBindPasswordProperty;
     private boolean usePasswordCaching;
+    private boolean useSSL;
+    private DN trustManagerDN;
 
     @Override
     public void addChangeListener(
@@ -454,7 +470,7 @@ public class LDAPPassThroughAuthenticationPolicyTestCase extends
     @Override
     public boolean isUseSSL()
     {
-      return false;
+      return useSSL;
     }
 
     @Override
@@ -1232,8 +1248,6 @@ public class LDAPPassThroughAuthenticationPolicyTestCase extends
   private final String policyDNString = "cn=test policy,o=test";
   private DN searchBindDN;
   private final String searchBindDNString = "cn=search bind dn";
-  private DN trustManagerDN;
-  private final String trustManagerDNString = "cn=ignored";
   private final String adDNString = "uid=aduser,o=ad";
   private final String opendjDNString = "cn=test user,o=opendj";
   private Entry userEntry;
@@ -1252,7 +1266,6 @@ public class LDAPPassThroughAuthenticationPolicyTestCase extends
     TestCaseUtils.startServer();
 
     policyDN = DN.valueOf(policyDNString);
-    trustManagerDN = DN.valueOf(trustManagerDNString);
     searchBindDN = DN.valueOf(searchBindDNString);
     userEntry = TestCaseUtils.makeEntry(
         /* @formatter:off */
@@ -2224,6 +2237,59 @@ public class LDAPPassThroughAuthenticationPolicyTestCase extends
     {
       server.stop();
     }
+  }
+
+  @Test
+  public void testLDAPConnectionFactoryVerifiesRemoteServerName() throws Exception
+  {
+    // BCJSSE requires a DNS SAN. The administration connector's certificate only has a CN.
+    final String host = "localhost";
+    final CertificateFixture ca = new CertificateFixture("CN=PTA test CA");
+    final KeyStore trustStore = KeyStore.getInstance("JKS");
+    trustStore.load(null, null);
+    trustStore.setCertificateEntry("ca", ca.getCaCertificate());
+    final TrustManagerFactory trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+    trust.init(trustStore);
+    final TrustManagerProvider<?> provider = mock(TrustManagerProvider.class);
+    when(provider.getTrustManagers()).thenReturn(trust.getTrustManagers());
+
+    final MockPolicyCfg cfg = mockCfg().withConnectionTimeout(5000);
+    cfg.useSSL = true;
+    cfg.trustManagerDN = DN.valueOf("cn=PTA test CA,cn=Trust Manager Providers,cn=config");
+    DirectoryServer.registerTrustManagerProvider(cfg.trustManagerDN, provider);
+    try (LDAPListener listener = newTlsListener(ca, host))
+    {
+      final int port = listener.firstSocketAddress().getPort();
+      new LDAPConnectionFactory(host, port, cfg).getConnection().close();
+
+      // Reach the same listener by its numeric address, which is absent from the certificate.
+      final String ip = listener.firstSocketAddress().getAddress().getHostAddress();
+      final DirectoryException failure = expectThrows(DirectoryException.class,
+          () -> new LDAPConnectionFactory(ip, port, cfg).getConnection().close());
+      assertEquals(failure.getResultCode(), ResultCode.CLIENT_SIDE_CONNECT_ERROR);
+      // SunJSSE and BCJSSE wrap certificate failures in different TLS exceptions.
+      assertTrue(StaticUtils.stackTraceContainsCause(failure, CertificateException.class), failure.toString());
+    }
+    finally
+    {
+      DirectoryServer.deregisterTrustManagerProvider(cfg.trustManagerDN);
+    }
+  }
+
+  private static LDAPListener newTlsListener(CertificateFixture ca, String host) throws Exception
+  {
+    final char[] password = "test".toCharArray();
+    final KeyManagerFactory keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+    keys.init(ca.newServerKeyStore(host, password), password);
+    final SSLContext tls = SSLContext.getInstance("TLS");
+    tls.init(keys.getKeyManagers(), null, null);
+
+    return new LDAPListener(host, 0, context -> {
+      final SSLEngine engine = tls.createSSLEngine();
+      engine.setUseClientMode(false);
+      context.enableTLS(engine, false);
+      return (client, request) -> emptyStream();
+    });
   }
 
   /**

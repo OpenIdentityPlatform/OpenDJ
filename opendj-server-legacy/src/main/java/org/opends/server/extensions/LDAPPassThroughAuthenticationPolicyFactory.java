@@ -57,6 +57,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock.WriteLock;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManager;
@@ -1183,7 +1184,10 @@ public final class LDAPPassThroughAuthenticationPolicyFactory implements
                   new String[0]));
             }
 
-            // Force TLS negotiation.
+            // Verify the configured host passed to createSocket before sending any LDAP requests.
+            final SSLParameters parameters = sslSocket.getSSLParameters();
+            parameters.setEndpointIdentificationAlgorithm("LDAPS");
+            sslSocket.setSSLParameters(parameters);
             sslSocket.startHandshake();
           }
           else

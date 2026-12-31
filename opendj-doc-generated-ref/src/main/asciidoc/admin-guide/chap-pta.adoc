@@ -12,7 +12,7 @@
   information: "Portions copyright [year] [name of copyright owner]".
  
   Copyright 2017 ForgeRock AS.
-  Portions Copyright 2024 3A Systems LLC.
+  Portions Copyright 2024-2026 3A Systems, LLC.
 ////
 
 :figure-caption!:
@@ -49,6 +49,12 @@ You configure PTA as an authentication policy that you associate with a user's e
 === Setting Up Pass-Through Authentication
 
 When setting up pass-through authentication, you need to know to which remote server or servers to redirect binds, and you need to know how you map user entries in OpenDJ to user entries in the remote directory.
+
+When `use-ssl` is enabled, OpenDJ checks the certificate of each primary and secondary LDAP server against the host name or IP address configured for that server.
+Before upgrading, check each entry in `primary-remote-ldap-server` and `secondary-remote-ldap-server`.
+Use a DNS name covered by the certificate or an IP address listed in an IP subject alternative name.
+OpenDJ rejects the connection if the name does not match, even when it trusts the issuing CA.
+The certificate name must also match when the `Blind` trust manager provider is configured.
 
 [#configure-ssl-to-test-pta]
 .To Set Up SSL Communication For Testing
