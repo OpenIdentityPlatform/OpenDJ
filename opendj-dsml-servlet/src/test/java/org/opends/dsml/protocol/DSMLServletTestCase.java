@@ -893,8 +893,9 @@ public class DSMLServletTestCase extends ForgeRockTestCase
         while (closedConnections < expectedConnections)
         {
           final long remaining = deadline - System.currentTimeMillis();
-          assertTrue(remaining > 0, "the client did not disconnect: "
-              + closedConnections + " connection(s) served out of " + expectedConnections);
+          assertTrue(remaining > 0, "timed out after serving "
+              + closedConnections + " of " + expectedConnections
+              + " LDAP connections, received operation types: " + receivedOpTypes);
           lock.wait(remaining);
         }
       }
@@ -956,6 +957,12 @@ public class DSMLServletTestCase extends ForgeRockTestCase
           // no entries: the search completes with an empty result
           writer.writeMessage(new LDAPMessage(message.getMessageID(),
               new SearchResultDoneProtocolOp(LDAPResultCode.SUCCESS)));
+        }
+        else if (message.getProtocolOpType() == OP_TYPE_UNBIND_REQUEST)
+        {
+          // Unbind ends the LDAP session (RFC 4511 section 4.3). Close our
+          // side without waiting for a separate TCP EOF from the client.
+          return;
         }
       }
     }
