@@ -346,6 +346,10 @@ Understanding how OpenDJ evaluates the `aci` values is critical when implementin
 [NOTE]
 ====
 Some operations require multiple permissions and involve multiple targets. Evaluation will therefore take place multiple times. For example, a search operation requires the `search` permission for each attribute in the search filter. If all those are allowed, the `read` permission is used to decide what attributes and values can be returned.
+
+An extensible match filter without an attribute type requires `search` permission for every user and operational attribute in the entry, including attributes the client did not request in the results. If the filter specifies `:dn`, the check also covers the attribute types in the entry's DN. If any required permission is missing, OpenDJ omits the entry from the search results.
+
+An LDAP assertion control requires `read` permission for the same set of attributes. Clients with access to selected attributes can name the attribute in the filter to limit the check to that type.
 ====
 
 

@@ -18,6 +18,8 @@
  */
 package org.opends.server.authorization.dseecompat;
 
+import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.SortedSet;
@@ -53,6 +55,7 @@ import org.opends.server.types.AuthenticationInfo;
 import org.opends.server.types.Control;
 import org.opends.server.types.DirectoryException;
 import org.opends.server.types.Entry;
+import org.opends.server.types.FilterType;
 import org.opends.server.types.InitializationException;
 import org.opends.server.types.Modification;
 import org.opends.server.types.Operation;
@@ -1107,8 +1110,8 @@ public final class AciHandler extends
   }
 
   /**
-   * Test the attribute types of the search filter for access. This
-   * method supports the search right.
+   * Check the right supplied by the caller for each attribute in the filter.
+   * Searches require search access and assertion controls require read access.
    *
    * @param container
    *          The container used in the access evaluation.
@@ -1151,9 +1154,41 @@ public final class AciHandler extends
     }
     default:
     {
-      container.setCurrentAttributeType(filter.getAttributeType());
+      AttributeType type = filter.getAttributeType();
+      if (type == null && filter.getFilterType() == FilterType.EXTENSIBLE_MATCH)
+      {
+        return canAccessAllFilterAttributes(container, filter.getDNAttributes());
+      }
+      container.setCurrentAttributeType(type);
       return accessAllowed(container);
     }
+    }
+    return true;
+  }
+
+  // An extensible match without a type can use any attribute, regardless of the
+  // requested return attributes or which value happened to match first.
+  private boolean canAccessAllFilterAttributes(AciContainer container, boolean includeDN)
+  {
+    Collection<AttributeType> types = getAllAttrs(container.getResourceEntry());
+    if (includeDN)
+    {
+      types = new LinkedHashSet<>(types);
+      for (RDN rdn : container.getResourceDN())
+      {
+        for (AVA ava : rdn)
+        {
+          types.add(ava.getAttributeType());
+        }
+      }
+    }
+    for (AttributeType type : types)
+    {
+      container.setCurrentAttributeType(type);
+      if (!accessAllowed(container))
+      {
+        return false;
+      }
     }
     return true;
   }
