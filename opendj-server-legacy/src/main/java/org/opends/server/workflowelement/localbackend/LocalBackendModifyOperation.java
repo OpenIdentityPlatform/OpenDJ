@@ -24,6 +24,8 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.ListIterator;
 
+import com.forgerock.opendj.util.IntegerLimits;
+
 import org.forgerock.i18n.LocalizableMessage;
 import org.forgerock.i18n.LocalizableMessageBuilder;
 import org.forgerock.i18n.LocalizableMessageDescriptor.Arg3;
@@ -38,6 +40,7 @@ import org.forgerock.opendj.ldap.ResultCode;
 import org.forgerock.opendj.ldap.controls.RelaxRulesControl;
 import org.forgerock.opendj.ldap.controls.TransactionSpecificationRequestControl;
 import org.forgerock.opendj.ldap.schema.AttributeType;
+import org.forgerock.opendj.ldap.schema.CoreSchema;
 import org.forgerock.opendj.ldap.schema.MatchingRule;
 import org.forgerock.opendj.ldap.schema.ObjectClass;
 import org.forgerock.opendj.ldap.schema.Syntax;
@@ -1251,23 +1254,28 @@ public class LocalBackendModifyOperation
             ? invalidSyntaxErrorMsg.get(entryDN, attrDesc, v, invalidReason)
             : invalidSyntaxNoValueErrorMsg.get(entryDN, attrDesc, invalidReason);
 
-        switch (syntaxPolicy)
-        {
-        case REJECT:
-          throw newDirectoryException(currentEntry, ResultCode.INVALID_ATTRIBUTE_SYNTAX, msg);
-
-        case WARN:
-          // FIXME remove next line of code. According to Matt, since this is
-          // just a warning, the code should not set the resultCode
-          setResultCode(ResultCode.INVALID_ATTRIBUTE_SYNTAX);
-          logger.error(msg);
-          invalidReason = new LocalizableMessageBuilder();
-          break;
-        default:
-          // No action needed for the remaining values.
-          break;
-        }
+        handleInvalidSyntax(syntaxPolicy, msg);
+        invalidReason = new LocalizableMessageBuilder();
       }
+    }
+  }
+
+  private void handleInvalidSyntax(AcceptRejectWarn syntaxPolicy, LocalizableMessage msg) throws DirectoryException
+  {
+    switch (syntaxPolicy)
+    {
+    case REJECT:
+      throw newDirectoryException(currentEntry, ResultCode.INVALID_ATTRIBUTE_SYNTAX, msg);
+
+    case WARN:
+      // FIXME remove next line of code. According to Matt, since this is
+      // just a warning, the code should not set the resultCode
+      setResultCode(ResultCode.INVALID_ATTRIBUTE_SYNTAX);
+      logger.error(msg);
+      break;
+    default:
+      // No action needed for the remaining values.
+      break;
     }
   }
 
@@ -1446,11 +1454,19 @@ public class LocalBackendModifyOperation
 
     // Increment each attribute value by the specified amount.
     AttributeDescription modifiedAttrDesc = modifiedAttr.getAttributeDescription();
+    boolean checkIntegerResult = mustCheckSchema() && t.getSyntax().equals(CoreSchema.getIntegerSyntax());
     AttributeBuilder builder = new AttributeBuilder(modifiedAttrDesc);
     for (ByteString existingValue : modifiedAttr)
     {
       BigInteger currentValue = parseLdapInteger(existingValue, modifiedAttrDesc, entryDN);
-      builder.add(currentValue.add(incrementValue).toString());
+      ByteString result = ByteString.valueOfUtf8(currentValue.add(incrementValue).toString());
+      // A carry can add a digit even when both operands fit the limit.
+      if (checkIntegerResult && IntegerLimits.exceedsDigitLimit(result))
+      {
+        handleInvalidSyntax(DirectoryServer.getCoreConfigManager().getSyntaxEnforcementPolicy(),
+            IntegerLimits.tooLongMessage());
+      }
+      builder.add(result);
     }
 
     // Replace the existing attribute with the incremented version.
@@ -1458,6 +1474,9 @@ public class LocalBackendModifyOperation
   }
 
   private BigInteger parseLdapInteger(ByteString v, AttributeDescription attrDesc, DN entryDN) throws DirectoryException {
+    if (IntegerLimits.exceedsDigitLimit(v)) {
+      throw new DirectoryException(ResultCode.INVALID_ATTRIBUTE_SYNTAX, IntegerLimits.tooLongMessage());
+    }
     try {
       return new BigInteger(v.toString());
     } catch (Exception e) {

@@ -20,6 +20,8 @@ import java.math.BigInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import com.forgerock.opendj.util.IntegerLimits;
+
 import org.forgerock.util.Reject;
 import org.forgerock.i18n.LocalizableMessage;
 
@@ -336,15 +338,23 @@ public final class GSERParser {
      *
      * @return the input matching the integer pattern
      *
-     * @throws DecodeException If the input does not match the integer pattern
+     * @throws DecodeException If the input does not match the integer pattern or exceeds
+     *         {@value com.forgerock.opendj.util.IntegerLimits#MAX_DIGITS} digits
      */
     public BigInteger nextBigInteger() throws DecodeException {
-        if (!hasNext(GSER_INTEGER)) {
+        // One extra digit distinguishes an oversized number from a valid number followed by a separator.
+        final int end = pos + Math.min(length - pos, IntegerLimits.MAX_DIGITS + 1);
+        final Matcher matcher = GSER_INTEGER.matcher(gserValue).region(pos, end);
+        if (!matcher.lookingAt()) {
             final LocalizableMessage msg =
                     WARN_GSER_NO_VALID_INTEGER.get(gserValue.substring(pos, length));
             throw DecodeException.error(msg);
         }
-        return new BigInteger(next(GSER_INTEGER));
+        if (matcher.end() - pos > IntegerLimits.MAX_DIGITS) {
+            throw DecodeException.error(IntegerLimits.tooLongMessage());
+        }
+        pos = matcher.end();
+        return new BigInteger(matcher.group());
     }
 
     /**

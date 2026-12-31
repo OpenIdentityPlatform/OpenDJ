@@ -13,6 +13,7 @@
  *
  * Copyright 2009 Sun Microsystems, Inc.
  * Portions copyright 2014-2015 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.forgerock.opendj.ldap.schema;
 
@@ -20,6 +21,8 @@ import static com.forgerock.opendj.ldap.CoreMessages.WARN_ATTR_SYNTAX_ILLEGAL_IN
 import static org.forgerock.opendj.ldap.schema.SchemaConstants.*;
 
 import java.math.BigInteger;
+
+import com.forgerock.opendj.util.IntegerLimits;
 
 import org.forgerock.opendj.ldap.ByteSequence;
 import org.forgerock.opendj.ldap.ByteString;
@@ -58,6 +61,9 @@ final class IntegerOrderingMatchingRuleImpl extends AbstractOrderingMatchingRule
      * When the value is negative all bits from bit 1 onwards are inverted.
      */
     static ByteString normalizeValueAndEncode(final ByteSequence value) throws DecodeException {
+        if (IntegerLimits.exceedsDigitLimit(value)) {
+            throw DecodeException.error(IntegerLimits.tooLongMessage());
+        }
         final BigInteger bi;
         try {
             bi = new BigInteger(value.toString());

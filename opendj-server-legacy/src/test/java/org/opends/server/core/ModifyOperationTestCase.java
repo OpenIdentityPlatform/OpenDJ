@@ -13,7 +13,7 @@
  *
  * Copyright 2006-2011 Sun Microsystems, Inc.
  * Portions Copyright 2011-2016 ForgeRock AS.
- * Portions Copyright 2026 3A Systems, LLC
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.opends.server.core;
 
@@ -1777,6 +1777,75 @@ public class ModifyOperationTestCase
   }
 
 
+
+  @Test(dataProvider = "baseDNs")
+  public void testIncrementDigitLimit(String baseDN) throws Exception
+  {
+    String dn = "cn=Test User," + baseDN;
+    TestCaseUtils.addEntry("dn: " + dn, "objectClass: person", "cn: Test User", "sn: User", "description: 0");
+
+    String digits = "9".repeat(4096);
+    ModifyOperation add = processModify(dn, newRawModification(INCREMENT, "description", "+" + digits));
+    assertEquals(add.getResultCode(), ResultCode.SUCCESS);
+    ModifyOperation subtract = processModify(dn, newRawModification(INCREMENT, "description", "-" + digits));
+    assertEquals(subtract.getResultCode(), ResultCode.SUCCESS);
+
+    assertIncrementTooLong(processModify(dn, newRawModification(INCREMENT, "description", digits + "9")));
+    assertIncrementTooLong(processModify(dn, newRawModification(INCREMENT, "description", "-" + digits + "9")));
+    assertEquals(DirectoryServer.getEntry(DN.valueOf(dn)).getAttribute("description").get(0)
+        .iterator().next().toString(), "0");
+  }
+
+  @Test(dataProvider = "baseDNs")
+  public void testIncrementOversizedStoredValue(String baseDN) throws Exception
+  {
+    String dn = "cn=Test User," + baseDN;
+    TestCaseUtils.addEntry("dn: " + dn, "objectClass: person", "cn: Test User", "sn: User",
+        "description: " + "9".repeat(4097));
+
+    assertIncrementTooLong(processModify(dn, newRawModification(INCREMENT, "description", "1")));
+  }
+
+  @Test(dataProvider = "baseDNs")
+  public void testIncrementIntegerResultDigitLimit(String baseDN) throws Exception
+  {
+    for (String sign : List.of("", "-"))
+    {
+      String uid = sign.isEmpty() ? "positive" : "negative";
+      String dn = "uid=" + uid + "," + baseDN;
+      TestCaseUtils.addEntry("dn: " + dn, "objectClass: person", "objectClass: posixAccount",
+          "cn: Test User", "sn: User", "uid: " + uid, "uidNumber: 0", "gidNumber: 1", "homeDirectory: /home/" + uid);
+
+      String limit = sign + "9".repeat(4096);
+      ModifyOperation add = processModify(dn, newRawModification(INCREMENT, "uidNumber", limit));
+      assertEquals(add.getResultCode(), ResultCode.SUCCESS);
+      assertEquals(DirectoryServer.getEntry(DN.valueOf(dn)).parseAttribute("uidNumber").asString(), limit);
+
+      ModifyOperation carry = processModify(dn, newRawModification(INCREMENT, "uidNumber", sign + "1"));
+      assertIncrementTooLong(carry);
+      assertEquals(DirectoryServer.getEntry(DN.valueOf(dn)).parseAttribute("uidNumber").asString(), limit);
+    }
+  }
+
+  @Test(dataProvider = "baseDNs")
+  public void testIncrementStringResultBeyondIntegerLimit(String baseDN) throws Exception
+  {
+    String dn = "cn=Test User," + baseDN;
+    TestCaseUtils.addEntry("dn: " + dn, "objectClass: person", "cn: Test User", "sn: User",
+        "description: " + "9".repeat(4096));
+
+    ModifyOperation carry = processModify(dn, newRawModification(INCREMENT, "description", "1"));
+    assertEquals(carry.getResultCode(), ResultCode.SUCCESS);
+    assertEquals(DirectoryServer.getEntry(DN.valueOf(dn)).parseAttribute("description").asString(),
+        "1" + "0".repeat(4096));
+  }
+
+  private void assertIncrementTooLong(ModifyOperation operation)
+  {
+    assertEquals(operation.getResultCode(), ResultCode.INVALID_ATTRIBUTE_SYNTAX);
+    assertThat(operation.getErrorMessage().toString()).contains("4096")
+        .doesNotContain("9".repeat(32), "0".repeat(32));
+  }
 
   /**
    * Tests the ability to perform a modification that increments a single-valued

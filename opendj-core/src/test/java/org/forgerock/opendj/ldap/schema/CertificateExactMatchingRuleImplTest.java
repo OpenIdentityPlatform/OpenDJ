@@ -14,6 +14,7 @@
  * Copyright 2006-2008 Sun Microsystems, Inc.
  * Portions Copyright 2013-2014 Manuel Gaupp
  * Portions Copyright 2015 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.forgerock.opendj.ldap.schema;
 
@@ -24,6 +25,8 @@ import org.forgerock.opendj.ldap.DecodeException;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static com.forgerock.opendj.ldap.CoreMessages.ERR_MR_CERTIFICATE_MATCH_GSER_INVALID;
+import static com.forgerock.opendj.ldap.CoreMessages.WARN_ATTR_SYNTAX_INTEGER_TOO_LONG;
 import static org.testng.Assert.*;
 
 /**
@@ -170,6 +173,18 @@ public class CertificateExactMatchingRuleImplTest extends AbstractSchemaTestCase
 
         // normalize the provided assertion values
         rule.getAssertion(ByteString.valueOfUtf8(value));
+    }
+
+    @Test
+    public void certificateSerialNumberDigitLimit() throws DecodeException {
+        MatchingRule rule = getRule();
+        String assertion = "{serialNumber %s,issuer rdnSequence:\"c=DE\"}";
+        rule.getAssertion(ByteString.valueOfUtf8(String.format(assertion, "9".repeat(4096))));
+
+        ByteString oversized = ByteString.valueOfUtf8(String.format(assertion, "9".repeat(4097)));
+        DecodeException error = expectThrows(DecodeException.class, () -> rule.getAssertion(oversized));
+        assertEquals(error.getMessage(),
+                ERR_MR_CERTIFICATE_MATCH_GSER_INVALID.get(WARN_ATTR_SYNTAX_INTEGER_TOO_LONG.get(4096)).toString());
     }
 
     /**

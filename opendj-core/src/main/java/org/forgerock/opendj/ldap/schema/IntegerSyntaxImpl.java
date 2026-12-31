@@ -13,6 +13,7 @@
  *
  * Copyright 2009 Sun Microsystems, Inc.
  * Portions Copyright 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 package org.forgerock.opendj.ldap.schema;
@@ -26,13 +27,14 @@ import static org.forgerock.opendj.ldap.schema.SchemaConstants.OMR_INTEGER_OID;
 import static org.forgerock.opendj.ldap.schema.SchemaConstants.SMR_CASE_EXACT_OID;
 import static org.forgerock.opendj.ldap.schema.SchemaConstants.SYNTAX_INTEGER_NAME;
 
+import com.forgerock.opendj.util.IntegerLimits;
+
 import org.forgerock.i18n.LocalizableMessageBuilder;
 import org.forgerock.opendj.ldap.ByteSequence;
 
 /**
- * This class defines the integer attribute syntax, which holds an
- * arbitrarily-long integer value. Equality, ordering, and substring matching
- * will be allowed by default.
+ * The integer attribute syntax accepts up to {@value com.forgerock.opendj.util.IntegerLimits#MAX_DIGITS} decimal digits
+ * and an optional minus sign. Equality, ordering, and substring matching are allowed by default.
  */
 final class IntegerSyntaxImpl extends AbstractSyntaxImpl {
     @Override
@@ -63,6 +65,10 @@ final class IntegerSyntaxImpl extends AbstractSyntaxImpl {
     @Override
     public boolean valueIsAcceptable(final Schema schema, final ByteSequence value,
             final LocalizableMessageBuilder invalidReason) {
+        if (IntegerLimits.exceedsDigitLimit(value)) {
+            invalidReason.append(IntegerLimits.tooLongMessage());
+            return false;
+        }
         final String valueString = value.toString();
         final int length = valueString.length();
 

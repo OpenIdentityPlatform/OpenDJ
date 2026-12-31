@@ -13,6 +13,7 @@
  *
  * Copyright 2009 Sun Microsystems, Inc.
  * Portions copyright 2014-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.forgerock.opendj.ldap.schema;
 
@@ -21,9 +22,11 @@ import static org.forgerock.opendj.ldap.schema.IntegerOrderingMatchingRuleImpl.S
 import static org.forgerock.opendj.ldap.schema.IntegerOrderingMatchingRuleImpl.SIGN_MASK_POSITIVE;
 import static org.forgerock.opendj.ldap.schema.IntegerOrderingMatchingRuleImpl.encodeHeader;
 import static org.forgerock.opendj.ldap.schema.SchemaConstants.OMR_INTEGER_OID;
+import static org.testng.Assert.expectThrows;
 
 import org.forgerock.opendj.ldap.ByteString;
 import org.forgerock.opendj.ldap.ByteStringBuilder;
+import org.forgerock.opendj.ldap.DecodeException;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -42,6 +45,8 @@ public class IntegerOrderingMatchingRuleTest extends OrderingMatchingRuleTest {
             //{"01"},
             //{"00"},
             //{"-01"},
+            { "9".repeat(4097) },
+            { "-" + "9".repeat(4097) },
             { "1-2" },
             { "b2" },
             { "-" },
@@ -65,6 +70,7 @@ public class IntegerOrderingMatchingRuleTest extends OrderingMatchingRuleTest {
             {"-63", "0",  -1},
             {"63",  "0",   1},
             {"0",   "-63", 1},
+            { "-" + "9".repeat(4096), "9".repeat(4096), -1 },
             // Values which are greater than 64 bits.
             { "-987654321987654321987654321", "-987654321987654321987654322", 1 },
             {"987654321987654321987654321", "987654321987654321987654322", -1},
@@ -79,6 +85,15 @@ public class IntegerOrderingMatchingRuleTest extends OrderingMatchingRuleTest {
             {"-1", "987654321987654321987654322", -1},
             {"1", "987654321987654321987654322", -1},
         };
+    }
+
+    @Test
+    public void rejectOversizedOrderingAssertions() {
+        final MatchingRule rule = getRule();
+        final ByteString value = ByteString.valueOfUtf8("9".repeat(4097));
+        expectThrows(DecodeException.class, () -> rule.getAssertion(value));
+        expectThrows(DecodeException.class, () -> rule.getGreaterOrEqualAssertion(value));
+        expectThrows(DecodeException.class, () -> rule.getLessOrEqualAssertion(value));
     }
 
     @Override

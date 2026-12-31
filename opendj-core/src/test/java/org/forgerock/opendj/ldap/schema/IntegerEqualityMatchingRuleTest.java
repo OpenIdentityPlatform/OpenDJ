@@ -12,6 +12,7 @@
  * information: "Portions Copyright [year] [name of copyright owner]".
  *
  * Copyright 2014-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 package org.forgerock.opendj.ldap.schema;
 
@@ -34,6 +35,8 @@ public class IntegerEqualityMatchingRuleTest extends MatchingRuleTest {
             //{"01"},
             //{"00"},
             //{"-01"},
+            {"9".repeat(4097)},
+            {"-" + "9".repeat(4097)},
             {"1-2"},
             {"b2"},
             {"-"},
@@ -54,6 +57,7 @@ public class IntegerEqualityMatchingRuleTest extends MatchingRuleTest {
             {"-1",          "-1",           ConditionResult.TRUE},
             {"-9876543210", "-9876543210",  ConditionResult.TRUE},
             {"1",           "-1",           ConditionResult.FALSE},
+            {"9".repeat(4096), "+" + "9".repeat(4096), ConditionResult.TRUE},
             // Values which are greater than 64 bits.
             { "-987654321987654321987654321", "-987654321987654321987654322", ConditionResult.FALSE },
             {"987654321987654321987654321", "987654321987654321987654322", ConditionResult.FALSE },
