@@ -27,7 +27,12 @@ import static org.forgerock.opendj.ldap.schema.SchemaConstants.SYNTAX_NAME_AND_O
 import org.forgerock.i18n.LocalizableMessageBuilder;
 import org.forgerock.i18n.LocalizedIllegalArgumentException;
 import org.forgerock.opendj.ldap.ByteSequence;
+import org.forgerock.opendj.ldap.ByteString;
+import org.forgerock.opendj.ldap.ByteStringBuilder;
 import org.forgerock.opendj.ldap.DN;
+import org.forgerock.opendj.ldap.DecodeException;
+
+import com.forgerock.opendj.ldap.DNNormalization;
 
 /**
  * This class implements the name and optional UID attribute syntax, which holds
@@ -84,40 +89,47 @@ final class NameAndOptionalUIDSyntaxImpl extends AbstractSyntaxImpl {
     @Override
     public boolean valueIsAcceptable(final Schema schema, final ByteSequence value,
             final LocalizableMessageBuilder invalidReason) {
-        final String valueString = value.toString().trim();
-        final int valueLength = valueString.length();
-
-        // See if the value contains the "optional uid" portion. If we think
-        // it does, then mark its location.
-        final int sharpPos = optionalUidPosition(valueString);
-        final int dnEndPos = sharpPos > 0 ? sharpPos : valueLength;
-
-        // Take the DN portion of the string and try to normalize it.
         try {
-            DN.valueOf(valueString.substring(0, dnEndPos), schema);
-        } catch (final LocalizedIllegalArgumentException e) {
-            // We couldn't normalize the DN for some reason. The value cannot
-            // be acceptable.
-            invalidReason.append(ERR_ATTR_SYNTAX_NAMEANDUID_INVALID_DN.get(valueString, e
-                    .getMessageObject()));
+            normalize(schema, value, true);
+            return true;
+        } catch (final DecodeException e) {
+            invalidReason.append(e.getMessageObject());
             return false;
         }
+    }
 
-        // If there is an "optional uid", then normalize it and make sure it
-        // only contains valid binary digits.
-        if (sharpPos > 0) {
-            final int endPos = valueLength - 2;
-            for (int i = sharpPos + 2; i < endPos; i++) {
-                final char c = valueString.charAt(i);
-                if (c != '0' && c != '1') {
-                    invalidReason.append(ERR_ATTR_SYNTAX_NAMEANDUID_ILLEGAL_BINARY_DIGIT.get(
-                            valueString, String.valueOf(c), i));
-                    return false;
+    /** Syntax validation requires a bit string. The matching rule historically accepts other suffixes. */
+    static ByteString normalize(final Schema schema, final ByteSequence value, final boolean validateUid)
+            throws DecodeException {
+        return DNNormalization.normalize(value, () -> {
+            final String text = value.toString().trim();
+            final int uidStart = optionalUidPosition(text);
+            final String name = uidStart > 0 ? text.substring(0, uidStart) : text;
+            final ByteString dn;
+            try {
+                dn = DN.valueOf(name, schema).toNormalizedByteString();
+            } catch (final LocalizedIllegalArgumentException e) {
+                if (!validateUid) {
+                    throw e;
+                }
+                throw new LocalizedIllegalArgumentException(
+                        ERR_ATTR_SYNTAX_NAMEANDUID_INVALID_DN.get(text, e.getMessageObject()));
+            }
+            if (uidStart <= 0) {
+                return dn;
+            }
+            if (validateUid) {
+                for (int i = uidStart + 2; i < text.length() - 2; i++) {
+                    final char c = text.charAt(i);
+                    if (c != '0' && c != '1') {
+                        throw new LocalizedIllegalArgumentException(
+                                ERR_ATTR_SYNTAX_NAMEANDUID_ILLEGAL_BINARY_DIGIT.get(text, String.valueOf(c), i));
+                    }
                 }
             }
-        }
-
-        // If we've gotten here, then the value is acceptable.
-        return true;
+            final ByteString uid = ByteString.valueOfUtf8(text.substring(uidStart));
+            DNNormalization.reserveOutput(dn.length(), uid.length());
+            return new ByteStringBuilder(dn.length() + uid.length()).appendBytes(dn).appendBytes(uid).toByteString();
+        });
     }
 }

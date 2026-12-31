@@ -17,11 +17,14 @@ package org.opends.server.core;
 
 import static org.opends.messages.CoreMessages.ERR_REQUEST_DN_TOO_DEEP;
 import static org.opends.messages.CoreMessages.ERR_REQUEST_DN_TOO_LONG;
+import static org.opends.server.schema.SchemaConstants.EMR_DN_OID;
 
 import org.forgerock.i18n.LocalizableMessage;
 import org.forgerock.i18n.LocalizedIllegalArgumentException;
 import org.forgerock.opendj.ldap.ByteString;
 import org.forgerock.opendj.ldap.DN;
+import org.forgerock.opendj.ldap.DecodeException;
+import org.forgerock.opendj.ldap.schema.Schema;
 import org.opends.server.api.ClientConnection;
 
 /** Applies the server's DN limits to LDAP requests and computed ModifyDN destinations. */
@@ -79,20 +82,38 @@ public final class RequestDN
    * @param dn
    *          The destination DN of an external ModifyDN request.
    * @throws LimitExceededException
-   *           If the destination exceeds the length or depth limit.
+   *           If the destination exceeds the length, depth or normalization limit.
    */
   public static void checkModifyDNDestination(DN dn)
   {
     checkDepth(dn, MAX_AUTHENTICATED_RDNS);
-    checkLength(ByteString.valueOfUtf8(dn.toString()).length(), MAX_AUTHENTICATED_BYTES);
+    final ByteString rawDN = ByteString.valueOfUtf8(dn.toString());
+    checkLength(rawDN.length(), MAX_AUTHENTICATED_BYTES);
+    checkNormalization(rawDN, Schema.getDefaultSchema());
   }
 
   private static DN decode(ByteString rawDN, int maxBytes, int maxRdns)
   {
     checkLength(rawDN.length(), maxBytes);
-    final DN dn = DN.valueOf(rawDN);
+    final Schema schema = Schema.getDefaultSchema();
+    final DN dn = DN.valueOf(rawDN.toString(), schema);
     checkDepth(dn, maxRdns);
+    checkNormalization(rawDN, schema);
     return dn;
+  }
+
+  private static void checkNormalization(ByteString rawDN, Schema schema)
+  {
+    // Apply one budget to the whole name, including cached parents. The matching rule uses
+    // the server's non-strict schema, so custom and unknown attribute types remain valid.
+    try
+    {
+      schema.getMatchingRule(EMR_DN_OID).normalizeAttributeValue(rawDN);
+    }
+    catch (DecodeException e)
+    {
+      throw new LimitExceededException(e.getMessageObject());
+    }
   }
 
   private static void checkDepth(DN dn, int maxRdns)

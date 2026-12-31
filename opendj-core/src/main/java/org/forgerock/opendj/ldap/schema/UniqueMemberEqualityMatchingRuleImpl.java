@@ -19,11 +19,8 @@ package org.forgerock.opendj.ldap.schema;
 
 import static org.forgerock.opendj.ldap.schema.SchemaConstants.*;
 
-import org.forgerock.i18n.LocalizedIllegalArgumentException;
 import org.forgerock.opendj.ldap.ByteSequence;
 import org.forgerock.opendj.ldap.ByteString;
-import org.forgerock.opendj.ldap.ByteStringBuilder;
-import org.forgerock.opendj.ldap.DN;
 import org.forgerock.opendj.ldap.DecodeException;
 
 /**
@@ -40,18 +37,6 @@ final class UniqueMemberEqualityMatchingRuleImpl extends AbstractEqualityMatchin
 
     @Override
     public ByteString normalizeAttributeValue(final Schema schema, final ByteSequence value) throws DecodeException {
-        // Separate value into normalized DN and "optional uid" portion.
-        final String stringValue = value.toString().trim();
-        final int sharpPosition = NameAndOptionalUIDSyntaxImpl.optionalUidPosition(stringValue);
-        final int dnEndPosition = sharpPosition > 0 ? sharpPosition : stringValue.length();
-        final String optionalUid = sharpPosition > 0 ? stringValue.substring(sharpPosition) : "";
-        try {
-            DN dn = DN.valueOf(stringValue.substring(0, dnEndPosition), schema.asNonStrictSchema());
-            return new ByteStringBuilder()
-                .appendBytes(dn.toNormalizedByteString())
-                .appendUtf8(optionalUid).toByteString();
-        } catch (final LocalizedIllegalArgumentException e) {
-            throw DecodeException.error(e.getMessageObject());
-        }
+        return NameAndOptionalUIDSyntaxImpl.normalize(schema.asNonStrictSchema(), value, false);
     }
 }

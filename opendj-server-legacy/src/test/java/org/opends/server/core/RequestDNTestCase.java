@@ -16,18 +16,27 @@
 package org.opends.server.core;
 
 import static org.forgerock.opendj.ldap.requests.Requests.newCompareRequest;
+import static org.mockito.Mockito.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+import static org.opends.server.schema.SchemaConstants.SYNTAX_DIRECTORY_STRING_OID;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertThrows;
 
+import org.forgerock.opendj.ldap.ByteString;
 import org.forgerock.opendj.ldap.DN;
 import org.forgerock.opendj.ldap.ResultCode;
 import org.forgerock.opendj.ldap.SearchScope;
+import org.forgerock.opendj.ldap.schema.MatchingRuleImpl;
+import org.forgerock.opendj.ldap.schema.Schema;
 import org.opends.server.DirectoryServerTestCase;
 import org.opends.server.TestCaseUtils;
 import org.opends.server.protocols.internal.InternalClientConnection;
+import org.opends.server.schema.SchemaHandler;
 import org.opends.server.tools.RemoteConnection;
+import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -36,12 +45,79 @@ import org.testng.annotations.Test;
 public class RequestDNTestCase extends DirectoryServerTestCase
 {
   private static final String SUFFIX = "dc=example,dc=com";
+  private static final String AT_NORMALIZED_LIMIT = "testId=a,testId=b";
+  private static final String ABOVE_NORMALIZED_LIMIT = AT_NORMALIZED_LIMIT + "," + SUFFIX;
+  private Schema originalSchema;
 
   @BeforeClass
   public void setUp() throws Exception
   {
     TestCaseUtils.startServer();
     TestCaseUtils.clearBackend("userRoot", SUFFIX);
+
+    // Give each testId RDN a fixed encoded size of 512 KiB, including the separator and "testid=".
+    final MatchingRuleImpl rule = mock(MatchingRuleImpl.class);
+    when(rule.normalizeAttributeValue(any(), any())).thenReturn(ByteString.valueOfUtf8("a".repeat(512 * 1024 - 8)));
+    final SchemaHandler handler = DirectoryServer.getInstance().getServerContext().getSchemaHandler();
+    originalSchema = handler.getSchema();
+    handler.updateSchema(builder -> builder
+        .buildMatchingRule("1.3.6.1.4.1.32473.1").names("testIdMatch")
+        .syntaxOID(SYNTAX_DIRECTORY_STRING_OID).implementation(rule).addToSchema()
+        .buildAttributeType("1.3.6.1.4.1.32473.2").names("testId")
+        .syntax(SYNTAX_DIRECTORY_STRING_OID).equalityMatchingRule("testIdMatch").addToSchema());
+  }
+
+  @AfterClass(alwaysRun = true)
+  public void restoreSchema() throws Exception
+  {
+    if (originalSchema != null)
+    {
+      DirectoryServer.getInstance().getServerContext().getSchemaHandler().updateSchema(originalSchema);
+    }
+  }
+
+  @Test
+  public void requestDNUsesNonStrictServerSchema()
+  {
+    assertEquals(RequestDN.decodeBeforeAuthentication("unregisteredId=abc").toString(), "unregisteredId=abc");
+    assertEquals(RequestDN.decodeBeforeAuthentication(AT_NORMALIZED_LIMIT).toNormalizedByteString().length(), 1 << 20);
+  }
+
+  @Test
+  public void searchRejectsCombinedNormalizedSize() throws Exception
+  {
+    try (RemoteConnection connection = new RemoteConnection("127.0.0.1", TestCaseUtils.getServerLdapPort()))
+    {
+      assertSearchRejected(connection, ABOVE_NORMALIZED_LIMIT);
+      connection.bind("cn=Directory Manager", "password");
+      assertSearchRejected(connection, ABOVE_NORMALIZED_LIMIT);
+    }
+  }
+
+  private void assertSearchRejected(RemoteConnection connection, String baseDN) throws Exception
+  {
+    connection.search(baseDN, SearchScope.BASE_OBJECT, "(objectClass=*)");
+    assertEquals(connection.readMessage().getSearchResultDoneProtocolOp().getResultCode(),
+        ResultCode.INVALID_DN_SYNTAX.intValue());
+  }
+
+  @Test
+  public void bindRejectsCombinedNormalizedSize()
+  {
+    final BindOperation bind = InternalClientConnection.getRootConnection()
+        .processSimpleBind(ABOVE_NORMALIZED_LIMIT, "unused");
+    assertEquals(bind.getResultCode(), ResultCode.INVALID_CREDENTIALS);
+    assertNull(bind.getBindDN());
+  }
+
+  @Test
+  public void modifyDNDestinationChecksCombinedNormalizedSize()
+  {
+    RequestDN.checkModifyDNDestination(DN.valueOf(AT_NORMALIZED_LIMIT));
+    final DN rejected = DN.valueOf(ABOVE_NORMALIZED_LIMIT);
+    // A previously computed key must not exempt the destination from the limit.
+    rejected.toNormalizedByteString();
+    assertThrows(RequestDN.LimitExceededException.class, () -> RequestDN.checkModifyDNDestination(rejected));
   }
 
   @DataProvider
@@ -75,9 +151,7 @@ public class RequestDNTestCase extends DirectoryServerTestCase
       assertEquals(connection.readMessage().getSearchResultDoneProtocolOp().getResultCode(),
           ResultCode.NO_SUCH_OBJECT.intValue());
 
-      connection.search(rejectedDN, SearchScope.BASE_OBJECT, "(objectClass=*)");
-      assertEquals(connection.readMessage().getSearchResultDoneProtocolOp().getResultCode(),
-          ResultCode.INVALID_DN_SYNTAX.intValue());
+      assertSearchRejected(connection, rejectedDN);
     }
   }
 
@@ -104,9 +178,7 @@ public class RequestDNTestCase extends DirectoryServerTestCase
       assertEquals(connection.readMessage().getSearchResultDoneProtocolOp().getResultCode(),
           ResultCode.NO_SUCH_OBJECT.intValue());
 
-      connection.search(rejectedDN, SearchScope.BASE_OBJECT, "(objectClass=*)");
-      assertEquals(connection.readMessage().getSearchResultDoneProtocolOp().getResultCode(),
-          ResultCode.INVALID_DN_SYNTAX.intValue());
+      assertSearchRejected(connection, rejectedDN);
     }
   }
 

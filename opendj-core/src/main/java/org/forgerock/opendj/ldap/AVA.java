@@ -36,6 +36,7 @@ import org.forgerock.opendj.ldap.schema.MatchingRule;
 import org.forgerock.opendj.ldap.schema.Schema;
 import org.forgerock.opendj.ldap.schema.UnknownSchemaElementException;
 
+import com.forgerock.opendj.ldap.DNNormalization;
 import com.forgerock.opendj.util.StaticUtils;
 import com.forgerock.opendj.util.SubstringReader;
 
@@ -626,6 +627,11 @@ public final class AVA implements Comparable<AVA> {
     }
 
     private ByteString getOrderingNormalizedValue() {
+        // Both paths use the equality rule. Charge a temporary AVA only once even when
+        // sorting a multi-valued RDN also requests its ordering value.
+        if (DNNormalization.isActive()) {
+            return getEqualityNormalizedValue();
+        }
         final ByteString normalizedValue = orderingNormalizedAttributeValue;
 
         if (normalizedValue != null) {
@@ -660,12 +666,12 @@ public final class AVA implements Comparable<AVA> {
      * @see DN#toNormalizedByteString()
      */
     ByteStringBuilder toNormalizedByteString(final ByteStringBuilder builder) {
-        builder.appendUtf8(toLowerCase(attributeType.getNameOrOID()));
-        builder.appendUtf8("=");
+        // RDN writes one separator before each AVA. Attribute descriptions are ASCII.
+        final String name = toLowerCase(attributeType.getNameOrOID());
+        DNNormalization.reserveOutput(builder.length() - 1, name.length() + 2);
+        builder.appendUtf8(name).appendByte('=');
         final ByteString value = getEqualityNormalizedValue();
-        if (value.length() > 0) {
-            builder.appendBytes(escapeBytes(value));
-        }
+        appendEscapedBytes(builder, value);
         return builder;
     }
 
@@ -715,7 +721,7 @@ public final class AVA implements Comparable<AVA> {
     }
 
     /**
-     * Return a new byte string with bytes 0x00, 0x01 and 0x02 escaped.
+     * Append the value with bytes 0x00, 0x01 and 0x02 escaped.
      * <p>
      * These bytes are reserved to represent respectively the RDN separator,
      * the AVA separator and the escape byte in a normalized byte string.
@@ -731,21 +737,22 @@ public final class AVA implements Comparable<AVA> {
      * 0x02 sorts after the 0x00/0x01 separators, so structural separators always sort
      * before escaped content.
      * <p>
-     * The downside is that the number of reserved bytes roughly doubles per nesting level,
-     * so a value that recursively nests DN-syntax values N levels deep produces a
-     * normalized form of size ~2^N. This blow-up is inherent to any order-preserving,
-     * separator-escaped encoding that embeds itself, and it cannot be removed without
-     * breaking the ordering contract or the on-disk index key format. It is therefore
-     * mitigated by bounding the nesting depth and the normalized size in
-     * {@code DistinguishedNameEqualityMatchingRuleImpl} rather than by changing this
-     * encoding. Such deep self-nesting never occurs in legitimate data.
+     * Count the extra bytes before reserving space in the destination. Writing into
+     * the destination directly avoids allocating a second copy of the escaped value.
      */
-    private ByteString escapeBytes(final ByteString value) {
-        if (!needEscaping(value)) {
-            return value;
+    private void appendEscapedBytes(final ByteStringBuilder builder, final ByteString value) {
+        int escapes = 0;
+        for (int i = 0; i < value.length(); i++) {
+            if (isByteToEscape(value.byteAt(i))) {
+                escapes++;
+            }
         }
-
-        final ByteStringBuilder builder = new ByteStringBuilder();
+        DNNormalization.reserveOutput(builder.length(), value.length() + escapes);
+        if (escapes == 0) {
+            builder.appendBytes(value);
+            return;
+        }
+        builder.ensureAdditionalCapacity(value.length() + escapes);
         for (int i = 0; i < value.length(); i++) {
             final byte b = value.byteAt(i);
             if (isByteToEscape(b)) {
@@ -753,16 +760,6 @@ public final class AVA implements Comparable<AVA> {
             }
             builder.appendByte(b);
         }
-        return builder.toByteString();
-    }
-
-    private boolean needEscaping(final ByteString value) {
-        for (int i = 0; i < value.length(); i++) {
-            if (isByteToEscape(value.byteAt(i))) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private boolean isByteToEscape(final byte b) {

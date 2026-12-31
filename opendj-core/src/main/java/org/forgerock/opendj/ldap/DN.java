@@ -34,6 +34,7 @@ import org.forgerock.opendj.ldap.schema.UnknownSchemaElementException;
 import org.forgerock.util.Pair;
 import org.forgerock.util.Reject;
 
+import com.forgerock.opendj.ldap.DNNormalization;
 import com.forgerock.opendj.util.SubstringReader;
 
 import static com.forgerock.opendj.ldap.CoreMessages.*;
@@ -240,6 +241,12 @@ public final class DN implements Iterable<RDN>, Comparable<DN> {
             return ROOT_DN;
         }
 
+        // A cached suffix would skip its share of the normalization budget. Conversely,
+        // never publish temporary AVAs whose normalization depends on enclosing values.
+        if (DNNormalization.isActive()) {
+            return decode(new SubstringReader(dn), schema, null);
+        }
+
         // First check if DN is already cached.
         final Map<String, DN> cache = CACHE.get();
         final DN cachedDN = dn.length() <= DN_CACHE_MAX_KEY_LENGTH ? cache.get(dn) : null;
@@ -298,7 +305,7 @@ public final class DN implements Iterable<RDN>, Comparable<DN> {
                 throw new LocalizedIllegalArgumentException(ERR_ATTR_SYNTAX_DN_ATTR_NO_NAME.get(reader.getString()));
             }
             final int parentStart = reader.pos();
-            if (reader.remaining() <= DN_CACHE_MAX_KEY_LENGTH) {
+            if (cache != null && reader.remaining() <= DN_CACHE_MAX_KEY_LENGTH) {
                 final DN cachedParent = cache.get(dn.substring(parentStart));
                 if (cachedParent != null && cachedParent.schema == schema) {
                     parent = cachedParent;

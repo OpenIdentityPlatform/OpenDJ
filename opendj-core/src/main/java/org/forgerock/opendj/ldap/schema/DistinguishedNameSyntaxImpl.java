@@ -13,6 +13,7 @@
  *
  * Copyright 2009 Sun Microsystems, Inc.
  * Portions Copyright 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 package org.forgerock.opendj.ldap.schema;
@@ -22,9 +23,12 @@ import static org.forgerock.opendj.ldap.schema.SchemaConstants.SMR_CASE_IGNORE_O
 import static org.forgerock.opendj.ldap.schema.SchemaConstants.SYNTAX_DN_NAME;
 
 import org.forgerock.i18n.LocalizableMessageBuilder;
-import org.forgerock.i18n.LocalizedIllegalArgumentException;
 import org.forgerock.opendj.ldap.ByteSequence;
+import org.forgerock.opendj.ldap.ByteString;
 import org.forgerock.opendj.ldap.DN;
+import org.forgerock.opendj.ldap.DecodeException;
+
+import com.forgerock.opendj.ldap.DNNormalization;
 
 /**
  * This class defines the distinguished name attribute syntax, which is used for
@@ -52,12 +56,17 @@ final class DistinguishedNameSyntaxImpl extends AbstractSyntaxImpl {
         return true;
     }
 
+    static ByteString normalize(final Schema schema, final ByteSequence value) throws DecodeException {
+        return DNNormalization.normalize(value, () -> DN.valueOf(value.toString(), schema).toNormalizedByteString());
+    }
+
     @Override
     public boolean valueIsAcceptable(final Schema schema, final ByteSequence value,
             final LocalizableMessageBuilder invalidReason) {
         try {
-            DN.valueOf(value.toString(), schema);
-        } catch (final LocalizedIllegalArgumentException de) {
+            // A syntactically valid name must also have a usable equality index key.
+            normalize(schema, value);
+        } catch (final DecodeException de) {
             invalidReason.append(de.getMessageObject());
             return false;
         }
