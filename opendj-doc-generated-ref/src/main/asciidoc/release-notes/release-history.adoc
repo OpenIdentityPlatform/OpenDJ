@@ -11,7 +11,7 @@ the License file at legal/CDDLv1.0.txt. If applicable, add the following below t
 Header, with the fields enclosed by brackets [] replaced by your own identifying
 information: "Portions copyright [year] [name of copyright owner]".
 
-Copyright 2026 3A Systems, LLC.
+Copyright 2026-2027 3A Systems, LLC.
 ////
 
 :table-caption!:
@@ -33,9 +33,75 @@ ifdef::env-site[]
 anchor:release-history[]
 endif::[]
 
-The following sections reproduce the full descriptions of all 70 published link:https://github.com/OpenIdentityPlatform/OpenDJ/releases[GitHub releases], from 4.0.1 through 5.2.1. The snapshot was last updated on 10 December 2026. Release dates are the GitHub publication dates in UTC. The original release records also provide downloads and may be updated after this snapshot.
+The following sections reproduce the full descriptions of all 71 published link:https://github.com/OpenIdentityPlatform/OpenDJ/releases[GitHub releases], from 4.0.1 through 5.2.2. The snapshot was last updated on 1 January 2027. Release dates are the GitHub publication dates in UTC. The original release records also provide downloads and may be updated after this snapshot.
 
 Some early release descriptions contain only a commit range; those descriptions are retained as published.
+
+[#history-5-2-2]
+=== OpenDJ 5.2.2
+
+Published: 2027-01-01 (UTC). link:https://github.com/OpenIdentityPlatform/OpenDJ/releases/tag/5.2.2[Original release notes and downloads].
+
+==== Sponsors
+
+ifdef::backend-html5[]
+https://opencollective.com/OpenDJ/tiers[image:https://opencollective.com/OpenDJ/sponsors.svg?width=890[Sponsors]]
+endif::[]
+ifndef::backend-html5[]
+link:https://opencollective.com/OpenDJ/sponsors.svg?width=890[Sponsors]
+endif::[]
+
+==== What's Changed
+
+* GHSA-2j3v-gh4g-9gc6 can exhaust CPU resources while normalizing multi-valued relative distinguished names — Thanks https://github.com/alex-sc[@alex-sc] and https://github.com/maximthomas[@maximthomas] {release-heart}
+* GHSA-754v-mfj2-mc7j can allow delegated users to schedule recurring tasks without the required privileges — Thanks https://github.com/alex-sc[@alex-sc], https://github.com/GPLaider[@GPLaider], https://github.com/0xWaidwerk[@0xWaidwerk], and https://github.com/maximthomas[@maximthomas] {release-heart}
+* GHSA-56xh-xh8f-38qh LDAP pass-through authentication can accept a certificate for the wrong server — Thanks https://github.com/alex-sc[@alex-sc] and https://github.com/maximthomas[@maximthomas] {release-heart}
+* GHSA-8gjm-vcwh-9h29 can exhaust CPU resources while processing large integer values — Thanks https://github.com/fizzbeom[@fizzbeom] and https://github.com/maximthomas[@maximthomas] {release-heart}
+* GHSA-v758-h296-948w can allow OAuth 2.0 REST and proxied LDAP access while a password change is required — Thanks https://github.com/stilwel[@stilwel] and https://github.com/maximthomas[@maximthomas] {release-heart}
+* GHSA-7w3r-4cq8-h9hg can exhaust memory while processing nested distinguished names — Thanks https://github.com/Misha-N[@Misha-N], https://github.com/NotACop38[@NotACop38], and https://github.com/maximthomas[@maximthomas] {release-heart}
+* GHSA-7q29-8j34-vr2p LDAP Modify errors can disclose restricted directory data — Thanks https://github.com/Misha-N[@Misha-N] and https://github.com/maximthomas[@maximthomas] {release-heart}
+* GHSA-6g7f-vpf5-6frw can bypass administrative privilege checks during LDAP renames — Thanks https://github.com/Misha-N[@Misha-N], https://github.com/NotACop38[@NotACop38], https://github.com/gistrec[@gistrec], and https://github.com/maximthomas[@maximthomas] {release-heart}
+* GHSA-987m-r4rh-c8mq DSML gateway can access internal services when remote URI retrieval is enabled — Thanks https://github.com/errnex[@errnex] and https://github.com/maximthomas[@maximthomas] {release-heart}
+* GHSA-89pc-wx93-4qqf can move protected directory entries without checking their individual permissions — Thanks https://github.com/Misha-N[@Misha-N] and https://github.com/maximthomas[@maximthomas] {release-heart}
+* GHSA-rvfv-gp54-pv4m can exhaust server memory while processing LDAP rename requests — Thanks https://github.com/GPLaider[@GPLaider] and https://github.com/maximthomas[@maximthomas] {release-heart}
+* GHSA-9j54-xvf3-r73q can disclose restricted attributes through LDAP extensible matches — Thanks https://github.com/Misha-N[@Misha-N] and https://github.com/maximthomas[@maximthomas] {release-heart}
+* GHSA-vc5h-3r67-h5h4 allows unauthorized changes to LDAP entry metadata — Thanks https://github.com/Misha-N[@Misha-N] {release-heart}
+* Update AsciiDoc release notes for OpenDJ 5.2.1 by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1373
+* Preserve repository URL when inheriting SCM metadata by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1378
+* Retain tasks canceled before execution by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1376
+* Fix OpenDJ OSGi imports for OpenIDM by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1375
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1161[#1161]] Keep bc-fips off RDSEED in Docker convergence tests by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1379
+* Bump the github-actions group with 4 updates by link:https://github.com/dependabot[@dependabot&#91;bot&#93;] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1380
+* Fix a race in the replication TLS failure tracing test by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1381
+* Reject ISATAP transition addresses in the DSML gateway host filter by https://github.com/arpitjain099[@arpitjain099] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1385
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1386[#1386]] Register HTTP endpoint change listeners exactly once by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1387
+* Bump softprops/action-gh-release from 3.0.6 to 3.1.0 in the github-actions group by link:https://github.com/dependabot[@dependabot&#91;bot&#93;] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1391
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1389[#1389]] Restore remote JMX MBean discovery by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1395
+* Fix a cleanup race in the Windows service startup self-test by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1394
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1382[#1382]] [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1383[#1383]] Close retired OAuth2 clients and apply HTTP authorization changes at runtime by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1384
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1388[#1388]] Restore JMX connectivity after restarting the RMI registry by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1392
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1390[#1390]] Honor configured listen addresses in the SNMP connection handler by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1393
+* [link:https://github.com/OpenIdentityPlatform/OpenDJ/issues/1396[#1396]] Isolate SNMP handler MBeans by UDP port by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1398
+* Fix JMX fixed-port rebind race on Linux during configuration changes by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1397
+* Upgrade Commons to 3.2.5 by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1399
+* Stop the DSML test LDAP server from waiting for TCP EOF after Unbind by https://github.com/vharseko[@vharseko] in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1400
+
+==== New Contributors
+
+* https://github.com/arpitjain099[@arpitjain099] made their first contribution in https://github.com/OpenIdentityPlatform/OpenDJ/pull/1385
+
+*Full Changelog*: https://github.com/OpenIdentityPlatform/OpenDJ/compare/5.2.1\...5.2.2
+
+==== Backers
+
+Thank you to all our backers! https://opencollective.com/OpenDJ/tiers[Become a backer 🙏]
+
+ifdef::backend-html5[]
+https://opencollective.com/OpenDJ/tiers[image:https://opencollective.com/OpenDJ/backers.svg?width=890[Backers]]
+endif::[]
+ifndef::backend-html5[]
+link:https://opencollective.com/OpenDJ/backers.svg?width=890[Backers]
+endif::[]
 
 [#history-5-2-1]
 === OpenDJ 5.2.1

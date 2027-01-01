@@ -1,0 +1,85 @@
+////
+The contents of this file are subject to the terms of the Common Development and
+Distribution License (the License). You may not use this file except in compliance with the
+License.
+
+You can obtain a copy of the License at legal/CDDLv1.0.txt. See the License for the
+specific language governing permission and limitations under the License.
+
+When distributing Covered Software, include this CDDL Header Notice in each file and include
+the License file at legal/CDDLv1.0.txt. If applicable, add the following below the CDDL
+Header, with the fields enclosed by brackets [] replaced by your own identifying
+information: "Portions copyright [year] [name of copyright owner]".
+
+Copyright 2027 3A Systems, LLC.
+////
+
+:table-caption!:
+
+ifndef::env-site[]
+[#release-5-2-2]
+endif::[]
+== OpenDJ 5.2.2
+
+ifdef::env-site[]
+anchor:release-5-2-2[]
+endif::[]
+
+OpenDJ 5.2.2 was published on 1 January 2027. See the link:https://github.com/OpenIdentityPlatform/OpenDJ/releases/tag/5.2.2[release record and downloads] and the link:https://github.com/OpenIdentityPlatform/OpenDJ/compare/5.2.1\...5.2.2[comparison with 5.2.1].
+
+=== Selected Changes
+
+OpenDJ 5.2.2 addresses 13 security issues. See the link:https://github.com/OpenIdentityPlatform/OpenDJ/security/advisories[published OpenDJ security advisories].
+
+* LDAP access controls now protect restricted attributes in extensible matches and Modify error messages. The server checks write access even when a modification changes only entry metadata. Renames enforce administrative privileges, and subtree moves check permissions on every entry.
+* OpenDJ limits the resources used to normalize multi-valued RDNs, process nested DNs and large integers, and handle LDAP rename requests.
+* LDAP pass-through authentication verifies the remote server's identity over TLS. OpenDJ enforces mandatory password changes for OAuth 2.0 access to the embedded REST service and for proxied LDAP access.
+* The server checks the submitter's privileges and the list of allowed tasks when scheduling a recurring task.
+* The DSML gateway blocks additional internal destinations when remote URI retrieval is enabled.
+
+This release also restores remote JMX MBean discovery and connectivity after an RMI registry restart. It fixes a race when JMX reuses a fixed port on Linux. SNMP handlers now bind to the configured addresses and expose separate MBeans for each UDP port.
+
+HTTP authorization changes take effect at runtime. OpenDJ closes replaced OAuth 2.0 clients after pending lookups finish and registers each HTTP endpoint change listener only once.
+
+The task scheduler applies the configured retention period to tasks canceled before execution. Updated OSGi imports allow OpenIDM to load the OpenDJ bundles with Grizzly 4.
+
+See xref:release-history.adoc#history-5-2-2[the full 5.2.2 release notes] for individual fixes, contributors and pull requests.
+
+[#upgrade-5-2-2]
+=== Before You Upgrade to 5.2.2
+
+* *Pass-through authentication.* If `use-ssl` is enabled, check the certificate for every primary and secondary LDAP server. Use a DNS name covered by the certificate or an IP address in an IP subject alternative name. Name checks also apply with the `Blind` trust manager. See xref:../admin-guide/chap-pta.adoc#configure-pta[Setting Up Pass-Through Authentication].
+* *LDAP clients.* Test extensible match filters that omit the attribute type. They now require `search` access to all user and operational attributes in the entry, or `read` access for an assertion control. Name the intended attribute in the filter to limit the check to that type.
+* *Subtree moves.* Check that delegated administrators have `export` permission on the entry and all its descendants and `import` permission on the new parent. A missing permission prevents the entire move. See xref:../admin-guide/chap-privileges-acis.adoc#aci-required[ACI Required For LDAP Operations].
+* *Scheduled tasks.* Review existing recurring tasks and the privileges of the accounts that schedule them. OpenDJ checks the submitter's privileges when the task is scheduled. The upgrade does not repeat this check for existing schedules.
+* *SNMP monitoring.* Give each enabled handler a distinct UDP port. To listen on several addresses on one port, configure them on a single handler. For custom handlers, update JMX queries to include the `port` key. The built-in handler keeps its original names. See xref:../admin-guide/chap-monitoring.adoc#snmp-monitoring[SNMP-Based Monitoring].
+
+[#commons-3-2-5]
+=== Commons 3.2.5
+
+Both server ZIPs and the REST to LDAP WAR include Commons 3.2.5, up from 3.2.3 in OpenDJ 5.2.1.
+
+* link:https://github.com/OpenIdentityPlatform/commons/releases/tag/3.2.4[Commons 3.2.4] enables HTTPS host name verification by default and limits resource use when processing compressed HTTP bodies, JSON and multipart requests. OpenID Connect clients keep their current signing keys if a key refresh fails.
+* link:https://github.com/OpenIdentityPlatform/commons/releases/tag/3.2.5[Commons 3.2.5] also fixes denial of service in the JASPI authentication filter and account takeover in the self-service password reset module. These fixes apply to applications that use those Commons modules.
+
+=== Distributions
+
+[cols="1,2",options="header"]
+|===
+|Asset |Purpose
+|`opendj-5.2.2.zip` |Cross-platform directory server.
+|`opendj-5.2.2-slim.zip` |Slim server distribution without the Cassandra, Oracle, MySQL, SQL Server and PostgreSQL drivers.
+|`opendj_5.2.2-1_all.deb` |Debian package.
+|`opendj-5.2.2-1.noarch.rpm` |RPM package.
+|`opendj-5.2.2.msi` |Windows installer.
+|`org.openidentityplatform.opendj.opendj-ldap-toolkit.zip` |LDAP client toolkit.
+|`org.openidentityplatform.opendj.opendj-rest2ldap-servlet.war` |REST to LDAP gateway for deployment in a servlet container.
+|`org.openidentityplatform.opendj.opendj-dsml-servlet.war` |DSML gateway for deployment in a servlet container.
+|`OpenDJ.Doc.Generated.References-pdf.zip` |Documentation PDFs packaged with the release.
+|`Dockerfile.zip` |Docker image build files.
+|`opendj-openshift-template.yaml` |OpenShift deployment template.
+|===
+
+The project also publishes the link:https://hub.docker.com/r/openidentityplatform/opendj/[OpenDJ Docker image]. See xref:../install-guide/chap-install.adoc#install-docker[Running OpenDJ in Docker] for image variants, configuration and persistent data.
+
+Before installing or upgrading, read xref:requirements-and-upgrade.adoc#release-requirements[Requirements and Upgrade Considerations].
