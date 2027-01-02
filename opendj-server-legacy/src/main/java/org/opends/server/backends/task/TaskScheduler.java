@@ -829,9 +829,24 @@ public class TaskScheduler
           {
             Task t = iterator.next();
             TaskState state = shouldStart(t);
-
-            if (state == TaskState.RUNNING)
+            if (state != t.getTaskState())
             {
+              t.setTaskState(state);
+              writeState = true;
+            }
+
+            // A canceled iteration still needs threadDone() to schedule its successor.
+            // Mark it canceled before handing it to the worker so it skips execution.
+            boolean canceledIteration = state == TaskState.CANCELED_BEFORE_STARTING && t.isRecurring();
+            if (state == TaskState.WAITING_ON_START_TIME
+                || (canceledIteration && t.getScheduledStartTime() > TimeThread.getTime()))
+            {
+              long waitTime = t.getScheduledStartTime() - TimeThread.getTime();
+              sleepTime = Math.min(sleepTime, waitTime);
+            }
+            else if (state == TaskState.RUNNING || canceledIteration)
+            {
+              iterator.remove();
               TaskThread taskThread;
               if (idleThreads.isEmpty())
               {
@@ -846,44 +861,13 @@ public class TaskScheduler
               runningTasks.add(t);
               activeThreads.put(t.getTaskID(), taskThread);
               taskThread.setTask(t);
-
-              iterator.remove();
               writeState = true;
             }
-            else if (state == TaskState.WAITING_ON_START_TIME)
+            else if (state == TaskState.CANCELED_BEFORE_STARTING)
             {
-              // If we're waiting for the start time to arrive, then see if that
-              // will come before the next sleep time is up.
-              long waitTime = t.getScheduledStartTime() - TimeThread.getTime();
-              sleepTime = Math.min(sleepTime, waitTime);
-            }
-            // Recurring task iteration has to spawn the next one
-            // even if the current iteration has been canceled.
-            else if (state == TaskState.CANCELED_BEFORE_STARTING && t.isRecurring())
-            {
-              if (t.getScheduledStartTime() > TimeThread.getTime()) {
-                // If we're waiting for the start time to arrive,
-                // then see if that will come before the next sleep time is up.
-                long waitTime =
-                  t.getScheduledStartTime() - TimeThread.getTime();
-                sleepTime = Math.min(sleepTime, waitTime);
-              } else {
-                TaskThread taskThread;
-                if (idleThreads.isEmpty()) {
-                  taskThread = new TaskThread(this, nextThreadID++);
-                  taskThread.start();
-                } else {
-                  taskThread = idleThreads.removeFirst();
-                }
-                runningTasks.add(t);
-                activeThreads.put(t.getTaskID(), taskThread);
-                taskThread.setTask(t);
-              }
-            }
-
-            if (state != t.getTaskState())
-            {
-              t.setTaskState(state);
+              // The completion time changes the sort order in pendingTasks.
+              iterator.remove();
+              addCompletedTask(t);
               writeState = true;
             }
           }
@@ -990,8 +974,7 @@ public class TaskScheduler
             switch (action)
             {
               case CANCEL:
-                cancelTask(task.getTaskID());
-                return task.getTaskState();
+                return TaskState.CANCELED_BEFORE_STARTING;
               case DISABLE:
                 task.setTaskState(TaskState.DISABLED);
                 return task.getTaskState();
