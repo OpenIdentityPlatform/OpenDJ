@@ -13,7 +13,7 @@
  *
  * Copyright 2008-2010 Sun Microsystems, Inc.
  * Portions Copyright 2014-2016 ForgeRock AS.
- * Portions Copyright 2026 3A Systems, LLC.
+ * Portions Copyright 2026-2027 3A Systems, LLC.
  */
 package org.opends.server.backends.task;
 
@@ -21,11 +21,17 @@ import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.text.SimpleDateFormat;
+import java.time.LocalTime;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.GregorianCalendar;
+import java.util.List;
 import java.util.TimeZone;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 
 import org.forgerock.i18n.LocalizableMessage;
 import org.forgerock.opendj.ldap.ResultCode;
@@ -235,6 +241,320 @@ public class TaskBackendTestCase
     {
       deleteDirectory(directory);
     }
+  }
+
+  @DataProvider
+  public Object[][] recurringTaskCancellations()
+  {
+    return new Object[][] {
+        { "delete", false, 1 }, { "delete", true, 1 },
+        { "modify", false, 1 }, { "modify", true, 1 },
+        { "modify", false, 2 }
+    };
+  }
+
+  @Test(dataProvider = "recurringTaskCancellations")
+  public void retainRecurringTaskCancellationAcrossReload(String operation, boolean saveAgain, int count)
+      throws Exception
+  {
+    TaskBackend backend = (TaskBackend) getServerContext().getBackendConfigManager()
+        .findLocalBackendForEntry(DN.valueOf("cn=tasks"));
+    String id = "skip-" + UUID.randomUUID();
+    String schedule = dailySchedule();
+    Entry entry = addEntry(recurringTaskLDIF(id, schedule));
+    File directory = createTemporaryDirectory("recurring-cancellation");
+    try
+    {
+      RecurringTask definition = backend.getRecurringTask(entry.getName());
+      GregorianCalendar calendar = new GregorianCalendar();
+      Task next = definition.scheduleNextIteration(calendar);
+      List<String> canceled = new ArrayList<>();
+      for (int i = 0; i < count; i++)
+      {
+        assertPending(backend.getScheduledTask(next.getTaskEntryDN()));
+        String dn = "dn: " + next.getTaskEntryDN();
+        if ("delete".equals(operation))
+        {
+          assertEquals(applyModifications(true, dn, "changetype: delete"), 0);
+        }
+        else
+        {
+          assertEquals(applyModifications(true, dn, "changetype: modify", "replace: ds-task-state",
+              "ds-task-state: " + TaskState.CANCELED_BEFORE_STARTING), 0);
+        }
+        assertNull(backend.getScheduledTask(next.getTaskEntryDN()));
+        canceled.add(next.getTaskID());
+        calendar.setTimeInMillis(next.getScheduledStartTime());
+        next = definition.scheduleNextIteration(calendar);
+      }
+      assertPending(backend.getScheduledTask(next.getTaskEntryDN()));
+
+      if (saveAgain)
+      {
+        // An unrelated operation persists the live queue before the snapshot.
+        Entry other = addEntry(recurringTaskLDIF("other-" + UUID.randomUUID(), schedule));
+        deleteEntry(other);
+      }
+      File copy = new File(directory, "tasks.ldif");
+      Files.copy(new File(backend.getTaskBackingFile()).toPath(), copy.toPath());
+      TaskScheduler restored = loadScheduler(copy);
+      assertNotNull(restored.getRecurringTask(id));
+      for (String taskID : canceled)
+      {
+        assertNull(restored.getScheduledTask(taskID), taskID);
+      }
+      Task pending = restored.getScheduledTask(next.getTaskID());
+      assertPending(pending);
+      assertEquals(pending.getScheduledStartTime(), next.getScheduledStartTime());
+    }
+    finally
+    {
+      deleteEntry(entry);
+      deleteDirectory(directory);
+    }
+  }
+
+  @Test
+  public void cancelLaterIterationWithEarlierRunPending() throws Exception
+  {
+    File directory = createTemporaryDirectory("multiple-future-iterations");
+    File file = new File(directory, "tasks.ldif");
+    try
+    {
+      // Older schedulers could save two future runs of the same definition.
+      TaskScheduler scheduler = loadScheduler(file);
+      RecurringTask daily = scheduler.entryToRecurringTask(makeEntry(recurringTaskLDIF("daily", dailySchedule())));
+      scheduler.addRecurringTask(daily, true);
+      Task earlier = daily.scheduleNextIteration(new GregorianCalendar());
+      Task later = nextIteration(daily, earlier);
+      scheduler.scheduleTask(later, true);
+
+      TaskScheduler restored = loadScheduler(file);
+      for (int i = 0; i < 2; i++)
+      {
+        assertPending(restored.getScheduledTask(later.getTaskID()));
+        restored.removePendingTask(later.getTaskID());
+        Task successor = nextIteration(daily, later);
+        for (TaskScheduler queue : Arrays.asList(restored, loadScheduler(file)))
+        {
+          assertPending(queue.getScheduledTask(earlier.getTaskID()));
+          assertNull(queue.getScheduledTask(later.getTaskID()));
+          assertPending(queue.getScheduledTask(successor.getTaskID()));
+          assertEquals(queue.getScheduledTaskCount(), 2L);
+        }
+        later = successor;
+      }
+    }
+    finally
+    {
+      deleteDirectory(directory);
+    }
+  }
+
+  private static Task nextIteration(RecurringTask definition, Task previous) throws DirectoryException
+  {
+    GregorianCalendar calendar = new GregorianCalendar();
+    calendar.setTimeInMillis(previous.getScheduledStartTime());
+    return definition.scheduleNextIteration(calendar);
+  }
+
+  private Task saveOverdueIteration(TaskScheduler scheduler) throws Exception
+  {
+    RecurringTask daily = scheduler.entryToRecurringTask(makeEntry(recurringTaskLDIF("daily", dailySchedule())));
+    scheduler.addRecurringTask(daily, false);
+    GregorianCalendar past = new GregorianCalendar();
+    past.add(GregorianCalendar.DAY_OF_MONTH, -2);
+    Task overdue = daily.scheduleNextIteration(past);
+    scheduler.scheduleTask(overdue, true);
+    when(scheduler.getTaskBackend().getRetentionTime()).thenReturn(3600L);
+    return overdue;
+  }
+
+  @DataProvider
+  public Object[][] overdueIterationOutcomes()
+  {
+    return new Object[][] { { true }, { false } };
+  }
+
+  @Test(dataProvider = "overdueIterationOutcomes")
+  public void retainCancellationWhenOverdueIterationEnds(boolean runOverdue) throws Exception
+  {
+    File directory = createTemporaryDirectory("overdue-iteration");
+    File file = new File(directory, "tasks.ldif");
+    try
+    {
+      TaskScheduler scheduler = loadScheduler(file);
+      Task overdue = saveOverdueIteration(scheduler);
+      try (PausedTaskScheduler restored = new PausedTaskScheduler(scheduler.getTaskBackend()))
+      {
+        // Loading only an overdue iteration must also schedule the next future run.
+        RecurringTask definition = restored.getRecurringTask("daily");
+        Task next = definition.scheduleNextIteration(new GregorianCalendar());
+        Task successor = nextIteration(definition, next);
+        assertPending(restored.getScheduledTask(overdue.getTaskID()));
+        assertPending(restored.getScheduledTask(next.getTaskID()));
+
+        // A later run of another definition cannot serve as our successor.
+        RecurringTask other = restored.entryToRecurringTask(makeEntry(recurringTaskLDIF("other", dailySchedule())));
+        restored.addRecurringTask(other, false);
+        Task unrelated = nextIteration(other, next);
+        restored.scheduleTask(unrelated, true);
+        if (runOverdue)
+        {
+          restored.startAndAwaitWorker();
+          assertEquals(restored.getScheduledTask(overdue.getTaskID()).getTaskState(), TaskState.RUNNING);
+        }
+
+        restored.removePendingTask(next.getTaskID());
+        assertNull(restored.getScheduledTask(next.getTaskID()));
+        assertPending(restored.getScheduledTask(successor.getTaskID()));
+        if (runOverdue)
+        {
+          restored.finishIteration();
+        }
+        else
+        {
+          restored.removePendingTask(overdue.getTaskID());
+        }
+
+        for (TaskScheduler queue : Arrays.asList(restored, loadScheduler(file)))
+        {
+          assertNull(queue.getScheduledTask(next.getTaskID()), next.getTaskID());
+          assertPending(queue.getScheduledTask(successor.getTaskID()));
+          if (runOverdue)
+          {
+            assertEquals(queue.getScheduledTask(overdue.getTaskID()).getTaskState(), TaskState.COMPLETED_SUCCESSFULLY);
+          }
+          assertPending(queue.getScheduledTask(unrelated.getTaskID()));
+          assertEquals(queue.getScheduledTaskCount(), runOverdue ? 3L : 2L);
+        }
+      }
+    }
+    finally
+    {
+      deleteDirectory(directory);
+    }
+  }
+
+  @Test
+  public void retainPendingTasksWhenWorkerFinishesDuringShutdown() throws Exception
+  {
+    File directory = createTemporaryDirectory("task-shutdown");
+    File file = new File(directory, "tasks.ldif");
+    try
+    {
+      TaskScheduler scheduler = loadScheduler(file);
+      Task overdue = saveOverdueIteration(scheduler);
+      try (PausedTaskScheduler restored = new PausedTaskScheduler(scheduler.getTaskBackend()))
+      {
+        RecurringTask daily = restored.getRecurringTask("daily");
+        Task next = daily.scheduleNextIteration(new GregorianCalendar());
+        Task successor = nextIteration(daily, next);
+        restored.startAndAwaitWorker();
+        restored.removePendingTask(next.getTaskID());
+        assertPending(restored.getScheduledTask(successor.getTaskID()));
+
+        Entry oneTime = makeEntry("dn: ds-task-id=once,cn=Scheduled Tasks,cn=tasks",
+            "objectClass: top", "objectClass: ds-task", "ds-task-id: once",
+            "ds-task-class-name: " + DummyTask.class.getName(),
+            "ds-task-scheduled-start-time: 20990101000000Z");
+        restored.scheduleTask(restored.entryToScheduledTask(oneTime, null), true);
+        assertPending(restored.getScheduledTask("once"));
+        restored.finishDuringShutdown();
+
+        TaskScheduler reloaded = loadScheduler(file);
+        assertNull(reloaded.getScheduledTask(next.getTaskID()));
+        assertPending(reloaded.getScheduledTask(successor.getTaskID()));
+        assertPending(reloaded.getScheduledTask("once"));
+        assertEquals(reloaded.getScheduledTask(overdue.getTaskID()).getTaskState(), TaskState.COMPLETED_SUCCESSFULLY);
+        assertEquals(reloaded.getScheduledTaskCount(), 3L);
+      }
+    }
+    finally
+    {
+      deleteDirectory(directory);
+    }
+  }
+
+  /** Hold the worker just before it advances the schedule for the overdue run. */
+  private static final class PausedTaskScheduler extends TaskScheduler implements AutoCloseable
+  {
+    private final CountDownLatch running = new CountDownLatch(1);
+    private final CountDownLatch release = new CountDownLatch(1);
+    private final CountDownLatch finished = new CountDownLatch(1);
+
+    PausedTaskScheduler(TaskBackend backend) throws Exception
+    {
+      super(getServerContext(), backend);
+      DirectoryServer.deregisterAlertGenerator(this);
+    }
+
+    void startAndAwaitWorker() throws InterruptedException
+    {
+      start();
+      assertTrue(running.await(30, TimeUnit.SECONDS), "Overdue iteration did not start");
+    }
+
+    void finishIteration() throws InterruptedException
+    {
+      release.countDown();
+      assertTrue(finished.await(30, TimeUnit.SECONDS), "Overdue iteration did not finish");
+    }
+
+    void finishDuringShutdown() throws Exception
+    {
+      CountDownLatch stopped = new CountDownLatch(1);
+      FutureTask<Void> shutdown = new FutureTask<>(() -> {
+        stopScheduler();
+        stopped.countDown();
+        interruptRunningTasks(TaskState.STOPPED_BY_SHUTDOWN, LocalizableMessage.raw("Shutdown"), true);
+        return null;
+      });
+      new Thread(shutdown, "Task backend shutdown").start();
+      assertTrue(stopped.await(30, TimeUnit.SECONDS), "Scheduler did not stop dispatching tasks");
+      finishIteration();
+      shutdown.get(30, TimeUnit.SECONDS);
+    }
+
+    @Override
+    public boolean threadDone(TaskThread thread, Task task, TaskState state)
+    {
+      running.countDown();
+      try
+      {
+        release.await();
+      }
+      catch (InterruptedException e)
+      {
+        Thread.currentThread().interrupt();
+        return false;
+      }
+      boolean keepRunning = super.threadDone(thread, task, state);
+      finished.countDown();
+      return keepRunning;
+    }
+
+    @Override
+    public void close()
+    {
+      release.countDown();
+      if (isAlive())
+      {
+        stopScheduler();
+      }
+    }
+  }
+
+  private static String dailySchedule()
+  {
+    // Keep the first daily occurrence at least six hours away.
+    return LocalTime.now().getHour() < 12 ? "0 18 * * *" : "0 12 * * *";
+  }
+
+  private static void assertPending(Task task)
+  {
+    assertNotNull(task);
+    assertTrue(TaskState.isPending(task.getTaskState()));
   }
 
   private TaskScheduler loadScheduler(File file) throws Exception
@@ -892,8 +1212,15 @@ public class TaskBackendTestCase
     String taskDN = "ds-recurring-task-id=" +
       taskID + ",cn=Recurring Tasks,cn=tasks";
 
-    ResultCode rc = TestCaseUtils.addEntryOperation(
-      "dn: " + taskDN,
+    ResultCode rc = TestCaseUtils.addEntryOperation(recurringTaskLDIF(taskID, taskSchedule));
+    return rc == ResultCode.SUCCESS
+        && DirectoryServer.entryExists(DN.valueOf(taskDN));
+  }
+
+  private static String[] recurringTaskLDIF(String taskID, String taskSchedule)
+  {
+    return new String[] {
+      "dn: ds-recurring-task-id=" + taskID + ",cn=Recurring Tasks,cn=tasks",
       "objectClass: top",
       "objectClass: ds-task",
       "objectClass: ds-recurring-task",
@@ -902,9 +1229,7 @@ public class TaskBackendTestCase
       "ds-recurring-task-schedule: " + taskSchedule,
       "ds-task-id: " + taskID,
       "ds-task-class-name: org.opends.server.tasks.DummyTask",
-      DummyTask.TASK_SLEEP_TIME_ATTRIBUTE + ": 0");
-
-    return rc == ResultCode.SUCCESS
-        && DirectoryServer.entryExists(DN.valueOf(taskDN));
+      DummyTask.TASK_SLEEP_TIME_ATTRIBUTE + ": 0"
+    };
   }
 }
