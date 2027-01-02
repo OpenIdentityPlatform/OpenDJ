@@ -14,6 +14,7 @@
  * Copyright 2008 Sun Microsystems, Inc.
  * Portions Copyright 2013-2014 Manuel Gaupp
  * Portions Copyright 2014-2016 ForgeRock AS.
+ * Portions Copyright 2027 3A Systems, LLC.
  */
 package org.opends.server.types;
 
@@ -877,6 +878,16 @@ public class SearchFilterTests extends DirectoryServerTestCase {
           // so these filters are not equal
           {"(sn=smith)", "(sn=Smith)", false, false},
 
+          {"(sn:caseIgnoreMatch:=Smith)", "(sn:caseIgnoreMatch:=smith)", true, false},
+          {"(:caseIgnoreMatch:=Smith)", "(:caseIgnoreMatch:=smith)", true, false},
+          {"(sn:caseIgnoreOrderingMatch:=Jones)", "(sn:caseIgnoreOrderingMatch:=Smith)", false, false},
+          {"(telephoneNumber:telephoneNumberMatch:=12-34)",
+           "(telephoneNumber:telephoneNumberMatch:=1234)", true, false},
+          {"(telephoneNumber:telephoneNumberSubstringsMatch:=12\\2a)",
+           "(telephoneNumber:telephoneNumberSubstringsMatch:=\\2a12)", false, false},
+          {"(sn:=Smith)", "(sn:=smith)", false, false},
+          {"(sn:unknownRule:=Smith)", "(sn:unknownRule:=smith)", false, false},
+          {"(sn:integerMatch:=Smith)", "(sn:integerMatch:=smith)", false, false},
           {"(sn:caseExactMatch:=Smith)", "(sn:caseExactMatch:=Smith)", true, true},
 
           // This demonstrates bug 704.
@@ -990,6 +1001,11 @@ public class SearchFilterTests extends DirectoryServerTestCase {
       assertEquals(filter1.hashCode(), filter2.hashCode(),
                    "Hash codes differ for " + filter1 + " and " + filter2);
     }
+
+    List<SearchFilter> pair = asList(filter1, filter2);
+    int expectedSize = expectEquals ? 1 : 2;
+    assertEquals(SearchFilter.createANDFilter(pair).getFilterComponents().size(), expectedSize);
+    assertEquals(SearchFilter.createORFilter(pair).getFilterComponents().size(), expectedSize);
 
     // Test toString
     actualEquals = filter2.toString().equals(filter1.toString());
