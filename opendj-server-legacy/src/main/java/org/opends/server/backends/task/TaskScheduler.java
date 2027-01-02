@@ -13,7 +13,7 @@
  *
  * Copyright 2006-2010 Sun Microsystems, Inc.
  * Portions Copyright 2013-2016 ForgeRock AS.
- * Portions Copyright 2026 3A Systems, LLC.
+ * Portions Copyright 2026-2027 3A Systems, LLC.
  */
 package org.opends.server.backends.task;
 
@@ -25,13 +25,16 @@ import static org.opends.server.util.StaticUtils.*;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.GregorianCalendar;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
@@ -155,7 +158,22 @@ public class TaskScheduler
 
     initializeTasksFromBackingFile();
 
+    // A saved future iteration may skip one or more canceled occurrences.
+    // Overdue iterations still need a successor calculated from the current time.
+    long now = System.currentTimeMillis();
+    Set<String> definitionsWithFutureIterations = new HashSet<>();
+    for (Task task : pendingTasks)
+    {
+      if (task.isRecurring() && task.getScheduledStartTime() > now)
+      {
+        definitionsWithFutureIterations.add(task.getRecurringTaskID());
+      }
+    }
+
     for (RecurringTask recurringTask : recurringTasks.values()) {
+      if (definitionsWithFutureIterations.contains(recurringTask.getRecurringTaskID())) {
+        continue;
+      }
       Task task = null;
       try {
         task = recurringTask.scheduleNextIteration(new GregorianCalendar());
@@ -1020,6 +1038,7 @@ public class TaskScheduler
       taskRootEntry            = null;
       recurringTaskParentEntry = null;
       scheduledTaskParentEntry = null;
+      List<Task> deferredTasks = newArrayList();
 
       while (true)
       {
@@ -1100,9 +1119,13 @@ public class TaskScheduler
                   tasks.put(id, task);
                 }
               }
-              else
+              else if (tasks.keySet().containsAll(task.getDependencyIDs()))
               {
                 scheduleTask(task, false);
+              }
+              else
+              {
+                deferredTasks.add(task);
               }
             }
             catch (DirectoryException de)
@@ -1132,6 +1155,7 @@ public class TaskScheduler
       }
 
       ldifReader.close();
+      restoreDeferredTasks(deferredTasks);
     }
     catch (IOException ioe)
     {
@@ -1140,6 +1164,72 @@ public class TaskScheduler
       LocalizableMessage message = ERR_TASKSCHED_ERROR_READING_TASK_BACKING_FILE.get(
           backingFilePath, stackTraceToSingleLineString(ioe));
       throw new InitializationException(message, ioe);
+    }
+  }
+
+  // The LDIF writer emits tasks in map order. Once all entries have been read,
+  // restore forward references in dependency order without rescanning long chains.
+  private void restoreDeferredTasks(List<Task> deferredTasks)
+  {
+    Map<String, List<Task>> dependents = new HashMap<>();
+    Map<Task, Integer> unresolved = new LinkedHashMap<>();
+    ArrayDeque<Task> ready = new ArrayDeque<>();
+    for (Task task : deferredTasks)
+    {
+      int count = 0;
+      for (String id : task.getDependencyIDs())
+      {
+        if (!tasks.containsKey(id))
+        {
+          dependents.computeIfAbsent(id, k -> newArrayList()).add(task);
+          count++;
+        }
+      }
+      if (count == 0)
+      {
+        ready.add(task);
+      }
+      else
+      {
+        unresolved.put(task, count);
+      }
+    }
+
+    while (!ready.isEmpty())
+    {
+      Task task = ready.remove();
+      restoreTask(task);
+      List<Task> waiting = dependents.remove(task.getTaskID());
+      if (waiting != null)
+      {
+        for (Task dependent : waiting)
+        {
+          if (unresolved.merge(dependent, -1, Integer::sum) == 0)
+          {
+            unresolved.remove(dependent);
+            ready.add(dependent);
+          }
+        }
+      }
+    }
+
+    // Missing dependencies and cycles still go through the normal validation and logging.
+    for (Task task : unresolved.keySet())
+    {
+      restoreTask(task);
+    }
+  }
+
+  private void restoreTask(Task task)
+  {
+    try
+    {
+      scheduleTask(task, false);
+    }
+    catch (DirectoryException de)
+    {
+      logger.traceException(de);
+      logger.error(ERR_TASKSCHED_CANNOT_SCHEDULE_TASK_FROM_ENTRY, task.getTaskEntryDN(), de.getMessageObject());
     }
   }
 

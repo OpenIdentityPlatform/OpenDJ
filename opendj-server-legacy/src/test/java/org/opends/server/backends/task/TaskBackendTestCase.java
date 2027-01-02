@@ -13,7 +13,7 @@
  *
  * Copyright 2008-2010 Sun Microsystems, Inc.
  * Portions Copyright 2014-2016 ForgeRock AS.
- * Portions Copyright 2026 3A Systems, LLC.
+ * Portions Copyright 2026-2027 3A Systems, LLC.
  */
 package org.opends.server.backends.task;
 
@@ -61,6 +61,7 @@ import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.Mockito.*;
+import static org.opends.messages.BackendMessages.ERR_TASKSCHED_DEPENDENCY_MISSING;
 import static org.opends.server.TestCaseUtils.*;
 import static org.opends.server.config.ConfigConstants.ATTR_TASK_INITIALIZE_DOMAIN_DN;
 import static org.opends.server.util.ServerConstants.*;
@@ -258,6 +259,114 @@ public class TaskBackendTestCase
     assertEquals(entry.parseAttribute("ds-recurring-task-id").asString(), "nightly");
     assertEquals(entry.parseAttribute("ds-recurring-task-schedule").asString(), "0 12 * * *");
     assertEquals(entry.parseAttribute(DummyTask.TASK_SLEEP_TIME_ATTRIBUTE).asString(), "123");
+  }
+
+  @DataProvider
+  public Object[][] taskEntryOrders()
+  {
+    return new Object[][] { { true }, { false } };
+  }
+
+  @Test(dataProvider = "taskEntryOrders")
+  public void restoreRecurringSuccessorWithDependency(boolean successorFirst) throws Exception
+  {
+    File directory = createTemporaryDirectory("recurring-dependency");
+    File file = new File(directory, "tasks.ldif");
+    try
+    {
+      TaskScheduler scheduler = loadScheduler(file);
+      GregorianCalendar calendar = new GregorianCalendar();
+      String schedule = calendar.get(GregorianCalendar.HOUR_OF_DAY) < 12 ? "0 18 * * *" : "0 12 * * *";
+      Entry entry = makeEntry(
+          "dn: ds-recurring-task-id=daily,cn=Recurring Tasks,cn=tasks",
+          "objectClass: top",
+          "objectClass: ds-task",
+          "objectClass: ds-recurring-task",
+          "ds-recurring-task-id: daily",
+          "ds-recurring-task-schedule: " + schedule,
+          "ds-task-id: daily",
+          "ds-task-class-name: " + DummyTask.class.getName(),
+          "ds-task-dependency-id: dep");
+      RecurringTask daily = scheduler.entryToRecurringTask(entry);
+      Task canceled = daily.scheduleNextIteration(calendar);
+      calendar.setTimeInMillis(canceled.getScheduledStartTime());
+      Task successor = daily.scheduleNextIteration(calendar);
+
+      // Save only the successor, as after canceling the first occurrence.
+      String saved = successor.getTaskEntry().toLDIFString();
+      String dep = taskLDIF("dep", "ds-task-scheduled-start-time: 20990101000000Z");
+      Files.write(file.toPath(), Arrays.asList(entry.toLDIFString(),
+          successorFirst ? saved : dep, successorFirst ? dep : saved), StandardOpenOption.APPEND);
+
+      TaskScheduler restored = loadScheduler(file);
+      assertNotNull(restored.getRecurringTask("daily"));
+      assertTrue(TaskState.isPending(restored.getScheduledTask("dep").getTaskState()));
+      Task pending = restored.getScheduledTask(successor.getTaskID());
+      assertNotNull(pending, successor.getTaskID());
+      assertTrue(TaskState.isPending(pending.getTaskState()));
+      assertEquals(pending.getScheduledStartTime(), successor.getScheduledStartTime());
+      assertNull(restored.getScheduledTask(canceled.getTaskID()), canceled.getTaskID());
+      assertEquals(restored.getScheduledTaskCount(), 2L);
+    }
+    finally
+    {
+      deleteDirectory(directory);
+    }
+  }
+
+  @Test
+  public void restoreOneTimeTasksWithForwardDependencies() throws Exception
+  {
+    File file = new File(createTempFile(
+        taskLDIF("last", "ds-task-dependency-id: middle", "ds-task-dependency-id: other"),
+        taskLDIF("other", "ds-task-dependency-id: middle", "ds-task-dependency-id: done"),
+        taskLDIF("middle", "ds-task-dependency-id: first"),
+        taskLDIF("first"),
+        taskLDIF("done", "ds-task-state: completed_successfully")));
+    TaskScheduler restored = loadScheduler(file);
+    for (String id : Arrays.asList("first", "middle", "other", "last"))
+    {
+      Task task = restored.getScheduledTask(id);
+      assertNotNull(task, id);
+      assertTrue(TaskState.isPending(task.getTaskState()), id);
+    }
+    assertEquals(restored.getScheduledTask("done").getTaskState(), TaskState.COMPLETED_SUCCESSFULLY);
+  }
+
+  @Test
+  public void keepFirstValidTaskOnDuplicateID() throws Exception
+  {
+    File file = new File(createTempFile(
+        taskLDIF("first"),
+        taskLDIF("second", "ds-task-dependency-id: first"),
+        taskLDIF("second", "ds-task-state: completed_successfully")));
+    TaskScheduler restored = loadScheduler(file);
+    assertTrue(TaskState.isPending(restored.getScheduledTask("second").getTaskState()));
+  }
+
+  @Test
+  public void rejectUnresolvedDependenciesOnReload() throws Exception
+  {
+    File file = new File(createTempFile(
+        taskLDIF("blocked", "ds-task-dependency-id: missing"),
+        taskLDIF("dependent", "ds-task-dependency-id: blocked"),
+        taskLDIF("a", "ds-task-dependency-id: b"),
+        taskLDIF("b", "ds-task-dependency-id: a"),
+        taskLDIF("independent")));
+    ERROR_TEXT_WRITER.clear();
+    TaskScheduler restored = loadScheduler(file);
+    assertNotNull(restored.getScheduledTask("independent"));
+    assertEquals(restored.getScheduledTaskCount(), 1L);
+    String missing = ERR_TASKSCHED_DEPENDENCY_MISSING.get("blocked", "missing").toString();
+    assertTrue(ERROR_TEXT_WRITER.getMessages().stream().anyMatch(line -> line.contains(missing)), missing);
+  }
+
+  private static String taskLDIF(String id, String... attributes)
+  {
+    return makeLdif("dn: ds-task-id=" + id + ",cn=Scheduled Tasks,cn=tasks",
+        "objectClass: top", "objectClass: ds-task",
+        "ds-task-id: " + id, "ds-task-class-name: " + DummyTask.class.getName(),
+        String.join(EOL, attributes));
   }
 
   @Test
