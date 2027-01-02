@@ -614,8 +614,8 @@ public class TaskScheduler
 
 
   /**
-   * Check if a given task is a recurring task iteration and re-schedule it.
-   * @param  completedTask  The task for which processing has been completed.
+   * Schedule a successor if needed. The caller holds the scheduler lock.
+   * @param  completedTask  The completed or removed iteration.
    * @param  calendar  The calendar date and time to schedule from.
    */
   protected void scheduleNextRecurringTaskIteration(Task completedTask,
@@ -624,6 +624,17 @@ public class TaskScheduler
     String recurringTaskID = completedTask.getRecurringTaskID();
     if (recurringTaskID != null)
     {
+      // An overdue iteration can finish or be removed after a cancellation
+      // has already advanced this definition past the next start time.
+      long now = System.currentTimeMillis();
+      for (Task pending : pendingTasks)
+      {
+        if (pending.getScheduledStartTime() > now && recurringTaskID.equals(pending.getRecurringTaskID()))
+        {
+          return;
+        }
+      }
+
       RecurringTask recurringTask = recurringTasks.get(recurringTaskID);
       if (recurringTask != null)
       {

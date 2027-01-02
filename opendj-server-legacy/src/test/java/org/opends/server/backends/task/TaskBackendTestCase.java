@@ -29,6 +29,8 @@ import java.util.GregorianCalendar;
 import java.util.List;
 import java.util.TimeZone;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import org.forgerock.i18n.LocalizableMessage;
 import org.forgerock.opendj.ldap.ResultCode;
@@ -311,8 +313,14 @@ public class TaskBackendTestCase
     }
   }
 
-  @Test
-  public void scheduleNextIterationWhenOnlyAnOverdueIterationWasSaved() throws Exception
+  @DataProvider
+  public Object[][] overdueIterationOutcomes()
+  {
+    return new Object[][] { { true }, { false } };
+  }
+
+  @Test(dataProvider = "overdueIterationOutcomes")
+  public void retainCancellationWhenOverdueIterationEnds(boolean runOverdue) throws Exception
   {
     File directory = createTemporaryDirectory("overdue-iteration");
     File file = new File(directory, "tasks.ldif");
@@ -327,14 +335,103 @@ public class TaskBackendTestCase
       Task overdue = definition.scheduleNextIteration(past);
       scheduler.scheduleTask(overdue, true);
 
-      TaskScheduler restored = loadScheduler(file);
-      assertPending(restored.getScheduledTask(overdue.getTaskID()));
-      Task next = definition.scheduleNextIteration(new GregorianCalendar());
-      assertPending(restored.getScheduledTask(next.getTaskID()));
+      when(scheduler.getTaskBackend().getRetentionTime()).thenReturn(3600L);
+      try (PausedTaskScheduler restored = new PausedTaskScheduler(scheduler.getTaskBackend()))
+      {
+        // Loading only an overdue iteration must also schedule the next future run.
+        GregorianCalendar calendar = new GregorianCalendar();
+        Task next = definition.scheduleNextIteration(calendar);
+        calendar.setTimeInMillis(next.getScheduledStartTime());
+        Task successor = definition.scheduleNextIteration(calendar);
+        assertPending(restored.getScheduledTask(overdue.getTaskID()));
+        assertPending(restored.getScheduledTask(next.getTaskID()));
+        if (runOverdue)
+        {
+          restored.startAndAwaitWorker();
+          assertEquals(restored.getScheduledTask(overdue.getTaskID()).getTaskState(), TaskState.RUNNING);
+        }
+
+        restored.removePendingTask(next.getTaskID());
+        assertNull(restored.getScheduledTask(next.getTaskID()));
+        assertPending(restored.getScheduledTask(successor.getTaskID()));
+        if (runOverdue)
+        {
+          restored.finishIteration();
+        }
+        else
+        {
+          restored.removePendingTask(overdue.getTaskID());
+        }
+
+        for (TaskScheduler queue : Arrays.asList(restored, loadScheduler(file)))
+        {
+          assertNull(queue.getScheduledTask(next.getTaskID()), next.getTaskID());
+          assertPending(queue.getScheduledTask(successor.getTaskID()));
+          if (runOverdue)
+          {
+            assertEquals(queue.getScheduledTask(overdue.getTaskID()).getTaskState(), TaskState.COMPLETED_SUCCESSFULLY);
+          }
+          assertEquals(queue.getScheduledTaskCount(), runOverdue ? 2L : 1L);
+        }
+      }
     }
     finally
     {
       deleteDirectory(directory);
+    }
+  }
+
+  /** Hold the worker just before it advances the schedule for the overdue run. */
+  private static final class PausedTaskScheduler extends TaskScheduler implements AutoCloseable
+  {
+    private final CountDownLatch running = new CountDownLatch(1);
+    private final CountDownLatch release = new CountDownLatch(1);
+    private final CountDownLatch finished = new CountDownLatch(1);
+
+    PausedTaskScheduler(TaskBackend backend) throws Exception
+    {
+      super(getServerContext(), backend);
+      DirectoryServer.deregisterAlertGenerator(this);
+    }
+
+    void startAndAwaitWorker() throws InterruptedException
+    {
+      start();
+      assertTrue(running.await(30, TimeUnit.SECONDS), "Overdue iteration did not start");
+    }
+
+    void finishIteration() throws InterruptedException
+    {
+      release.countDown();
+      assertTrue(finished.await(30, TimeUnit.SECONDS), "Overdue iteration did not finish");
+    }
+
+    @Override
+    public boolean threadDone(TaskThread thread, Task task, TaskState state)
+    {
+      running.countDown();
+      try
+      {
+        release.await();
+      }
+      catch (InterruptedException e)
+      {
+        Thread.currentThread().interrupt();
+        return false;
+      }
+      boolean keepRunning = super.threadDone(thread, task, state);
+      finished.countDown();
+      return keepRunning;
+    }
+
+    @Override
+    public void close()
+    {
+      release.countDown();
+      if (isAlive())
+      {
+        stopScheduler();
+      }
     }
   }
 
