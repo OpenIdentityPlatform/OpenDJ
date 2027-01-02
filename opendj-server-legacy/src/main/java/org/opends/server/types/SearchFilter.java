@@ -14,10 +14,12 @@
  * Copyright 2006-2009 Sun Microsystems, Inc.
  * Portions Copyright 2014-2016 ForgeRock AS.
  * Portions Copyright 2013-2014 Manuel Gaupp
+ * Portions Copyright 2027 3A Systems, LLC.
  */
 package org.opends.server.types;
 
 import static org.opends.messages.CoreMessages.*;
+import static org.opends.server.schema.SchemaConstants.SYNTAX_SUBSTRING_ASSERTION_OID;
 import static org.opends.server.util.CollectionUtils.*;
 import static org.opends.server.util.ServerConstants.*;
 import static org.opends.server.util.StaticUtils.*;
@@ -47,6 +49,7 @@ import org.forgerock.opendj.ldap.schema.MatchingRuleUse;
 import org.forgerock.opendj.ldap.schema.Schema;
 import org.forgerock.opendj.ldap.schema.UnknownSchemaElementException;
 import org.opends.server.core.DirectoryServer;
+import org.opends.server.schema.SchemaHandler;
 
 /**
  * This class defines a data structure for storing and interacting
@@ -89,6 +92,8 @@ public final class SearchFilter
 
   /** The matching rule ID for this search filter. */
   private final String matchingRuleID;
+  /** Keep equality and hashing stable if the schema changes while this filter is in a set. */
+  private final ByteString extensibleComparisonValue;
 
   private SearchFilter(FilterType filterType,
                       Collection<SearchFilter> filterComponents,
@@ -162,6 +167,7 @@ public final class SearchFilter
     this.subFinalElement   = subFinalElement;
     this.matchingRuleID    = matchingRuleID;
     this.dnAttributes      = dnAttributes;
+    this.extensibleComparisonValue = filterType == FilterType.EXTENSIBLE_MATCH ? normalizeExtensibleValue() : null;
   }
 
 
@@ -3494,38 +3500,39 @@ public final class SearchFilter
       }
     }
 
-    if (assertionValue == null)
+    if (assertionValue == null || f.assertionValue == null)
     {
-      if (f.assertionValue != null)
-      {
-        return false;
-      }
-    }
-    else
-    {
-      if (matchingRuleID == null)
-      {
-        if (! assertionValue.equals(f.assertionValue))
-        {
-          return false;
-        }
-      }
-      else
-      {
-        try
-        {
-          MatchingRule mrule = getSchema().getMatchingRule(matchingRuleID);
-          Assertion assertion = mrule.getAssertion(f.assertionValue);
-          return assertion.matches(mrule.normalizeAttributeValue(assertionValue)).toBoolean();
-        }
-        catch (DecodeException | UnknownSchemaElementException e)
-        {
-          return false;
-        }
-      }
+      return assertionValue == f.assertionValue;
     }
 
-    return true;
+    // Compare the two values symmetrically. For an ordering rule, matches() tests "less than".
+    return extensibleComparisonValue != null && extensibleComparisonValue.equals(f.extensibleComparisonValue);
+  }
+
+  /** Returns the value used for equality and hashing, or null if normalization fails. */
+  private ByteString normalizeExtensibleValue()
+  {
+    if (matchingRuleID == null || assertionValue == null)
+    {
+      return assertionValue;
+    }
+
+    try
+    {
+      SchemaHandler handler = DirectoryServer.getInstance().getServerContext().getSchemaHandler();
+      Schema schema = handler != null ? handler.getSchema() : Schema.getDefaultSchema();
+      MatchingRule rule = schema.getMatchingRule(matchingRuleID);
+      // Attribute normalization can strip wildcards from substring assertions such as telephone numbers.
+      if (SYNTAX_SUBSTRING_ASSERTION_OID.equals(rule.getSyntax().getOID()))
+      {
+        return assertionValue;
+      }
+      return rule.normalizeAttributeValue(assertionValue);
+    }
+    catch (DecodeException | UnknownSchemaElementException e)
+    {
+      return null;
+    }
   }
 
   /**
@@ -3592,7 +3599,7 @@ public final class SearchFilter
 
     if (assertionValue != null)
     {
-      hashCode += assertionValue.hashCode();
+      hashCode += (extensibleComparisonValue != null ? extensibleComparisonValue : assertionValue).hashCode();
     }
     return hashCode;
   }
