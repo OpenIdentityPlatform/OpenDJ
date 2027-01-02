@@ -13,7 +13,7 @@
  *
  * Copyright 2006-2010 Sun Microsystems, Inc.
  * Portions Copyright 2013-2016 ForgeRock AS.
- * Portions Copyright 2026 3A Systems, LLC.
+ * Portions Copyright 2026-2027 3A Systems, LLC.
  */
 package org.opends.server.backends.task;
 
@@ -1243,7 +1243,7 @@ public class TaskScheduler
       // Iterate through all the scheduled tasks and write them to LDIF.
       for (Task task : tasks.values())
       {
-        writer.writeEntry(task.getTaskEntry());
+        writer.writeEntry(task.snapshotTaskEntry());
       }
 
 

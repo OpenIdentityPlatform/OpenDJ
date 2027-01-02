@@ -13,7 +13,7 @@
  *
  * Copyright 2008-2010 Sun Microsystems, Inc.
  * Portions Copyright 2014-2016 ForgeRock AS.
- * Portions Copyright 2026 3A Systems, LLC.
+ * Portions Copyright 2026-2027 3A Systems, LLC.
  */
 package org.opends.server.backends.task;
 
@@ -26,6 +26,8 @@ import java.util.Date;
 import java.util.GregorianCalendar;
 import java.util.TimeZone;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import org.forgerock.i18n.LocalizableMessage;
 import org.forgerock.opendj.ldap.ResultCode;
@@ -51,6 +53,7 @@ import org.opends.server.tasks.RestoreTask;
 import org.opends.server.tasks.SetGenerationIdTask;
 import org.opends.server.tasks.ShutdownTask;
 import org.opends.server.tasks.TasksTestCase;
+import org.opends.server.types.Attribute;
 import org.opends.server.types.DirectoryException;
 import org.opends.server.types.Entry;
 import org.opends.server.types.Privilege;
@@ -60,6 +63,7 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.Mockito.*;
 import static org.opends.server.TestCaseUtils.*;
 import static org.opends.server.config.ConfigConstants.ATTR_TASK_INITIALIZE_DOMAIN_DN;
@@ -258,6 +262,68 @@ public class TaskBackendTestCase
     assertEquals(entry.parseAttribute("ds-recurring-task-id").asString(), "nightly");
     assertEquals(entry.parseAttribute("ds-recurring-task-schedule").asString(), "0 12 * * *");
     assertEquals(entry.parseAttribute(DummyTask.TASK_SLEEP_TIME_ATTRIBUTE).asString(), "123");
+  }
+
+  @Test
+  public void saveQueueWhileTaskStarts() throws Exception
+  {
+    File directory = createTemporaryDirectory("task-start");
+    File file = new File(directory, "tasks.ldif");
+    try
+    {
+      TaskScheduler scheduler = loadScheduler(file);
+      Entry entry = makeEntry(
+          "dn: ds-task-id=starting,cn=Scheduled Tasks,cn=tasks",
+          "objectClass: top",
+          "objectClass: ds-task",
+          "ds-task-id: starting",
+          "ds-task-class-name: " + DummyTask.class.getName());
+      Task task = scheduler.entryToScheduledTask(entry, null);
+      scheduler.scheduleTask(task, false);
+
+      // Dispatch directly so threadDone() won't rotate the file a third time on completion.
+      TaskThread worker = new TaskThread(scheduler, 1);
+      worker.setTask(task);
+      CountDownLatch workerSaving = new CountDownLatch(1);
+      when(scheduler.getTaskBackend().getTaskBackingFile()).thenAnswer(invocation -> {
+        if (Thread.currentThread() == worker)
+        {
+          // The worker has added the start time and is about to take the scheduler lock.
+          workerSaving.countDown();
+        }
+        return file.getAbsolutePath();
+      });
+
+      // Pause LDIF export on the first user attribute, with the map iterator still in use.
+      Attribute first = entry.getUserAttributes().values().iterator().next().get(0);
+      Attribute paused = mock(Attribute.class, delegatesTo(first));
+      doAnswer(invocation -> {
+        if (Thread.currentThread() != worker)
+        {
+          worker.start();
+          assertTrue(workerSaving.await(10, TimeUnit.SECONDS), "Worker did not reach its save");
+        }
+        return first.iterator();
+      }).when(paused).iterator();
+      entry.putAttribute(first.getAttributeDescription().getAttributeType(), Arrays.asList(paused));
+
+      scheduler.writeState();
+      worker.join(TimeUnit.SECONDS.toMillis(10));
+      assertFalse(worker.isAlive(), "Worker did not finish");
+      assertEquals(task.getTaskState(), TaskState.COMPLETED_SUCCESSFULLY);
+
+      // The worker's save rotates the scheduler's save to .save. Check both independently.
+      Task before = loadScheduler(new File(directory, "tasks.ldif.save")).getScheduledTask("starting");
+      assertNotNull(before, "The scheduler did not save the task");
+      assertEquals(before.getActualStartTime(), -1L);
+      Task after = loadScheduler(file).getScheduledTask("starting");
+      assertNotNull(after);
+      assertTrue(after.getActualStartTime() > 0);
+    }
+    finally
+    {
+      deleteDirectory(directory);
+    }
   }
 
   @Test

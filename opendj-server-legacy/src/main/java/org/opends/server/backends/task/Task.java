@@ -13,7 +13,7 @@
  *
  * Copyright 2006-2009 Sun Microsystems, Inc.
  * Portions Copyright 2014-2016 ForgeRock AS.
- * Portions Copyright 2026 3A Systems, LLC.
+ * Portions Copyright 2026-2027 3A Systems, LLC.
  */
 package org.opends.server.backends.task;
 
@@ -72,6 +72,9 @@ public abstract class Task implements Comparable<Task>
   private DN taskEntryDN;
   /** The entry that actually defines this task. */
   private Entry taskEntry;
+  // Workers can update the entry under its DN lock while the scheduler holds only
+  // the scheduler lock. Protect mutations and snapshots without nesting those locks.
+  private final Object taskEntryLock = new Object();
 
   /** The action to take if one of the dependencies for this task does not complete successfully. */
   private FailedDependencyAction failedDependencyAction;
@@ -399,6 +402,15 @@ public abstract class Task implements Comparable<Task>
     return taskEntry;
   }
 
+  /** Copy the stored attributes so LDIF export can run outside the entry lock. */
+  final Entry snapshotTaskEntry()
+  {
+    synchronized (taskEntryLock)
+    {
+      return taskEntry.duplicate(false);
+    }
+  }
+
   /**
    * Retrieves the operation used to create this task in the server.  Note that
    * this will only be available when the task is first added to the scheduler,
@@ -514,7 +526,10 @@ public abstract class Task implements Comparable<Task>
   private void putAttribute(String attrName, String attrValue)
   {
     Attribute attr = Attributes.create(attrName, attrValue);
-    taskEntry.putAttribute(attr.getAttributeDescription().getAttributeType(), newArrayList(attr));
+    synchronized (taskEntryLock)
+    {
+      taskEntry.putAttribute(attr.getAttributeDescription().getAttributeType(), newArrayList(attr));
+    }
   }
 
   /**
@@ -583,12 +598,12 @@ public abstract class Task implements Comparable<Task>
     }
     try
     {
-      Entry taskEntry = getTaskEntry();
-
       List<Modification> modifications = newArrayList(
           new Modification(ModificationType.REPLACE, Attributes.create(name, value)));
-
-      taskEntry.applyModifications(modifications);
+      synchronized (taskEntryLock)
+      {
+        taskEntry.applyModifications(modifications);
+      }
     }
     finally
     {
@@ -825,10 +840,13 @@ public abstract class Task implements Comparable<Task>
       logMessages.add(messageString);
 
       final AttributeType type = serverContext.getSchema().getAttributeType(ATTR_TASK_LOG_MESSAGES);
-      final Attribute attr = taskEntry.getAttribute(AttributeDescription.create(type));
-      final AttributeBuilder builder = attr != null ? new AttributeBuilder(attr) : new AttributeBuilder(type);
-      builder.add(messageString);
-      taskEntry.putAttribute(type, builder.toAttributeList());
+      synchronized (taskEntryLock)
+      {
+        final Attribute attr = taskEntry.getAttribute(AttributeDescription.create(type));
+        final AttributeBuilder builder = attr != null ? new AttributeBuilder(attr) : new AttributeBuilder(type);
+        builder.add(messageString);
+        taskEntry.putAttribute(type, builder.toAttributeList());
+      }
     }
     finally
     {
