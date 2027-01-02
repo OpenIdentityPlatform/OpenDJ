@@ -49,10 +49,10 @@ See xref:release-history.adoc#history-5-2-2[the full 5.2.2 release notes] for in
 === Before You Upgrade to 5.2.2
 
 * *Pass-through authentication.* If `use-ssl` is enabled, check the certificate for every primary and secondary LDAP server. Use a DNS name covered by the certificate or an IP address in an IP subject alternative name. Name checks also apply with the `Blind` trust manager. See xref:../admin-guide/chap-pta.adoc#configure-pta[Setting Up Pass-Through Authentication].
-* *LDAP clients.* Test extensible match filters that omit the attribute type. They now require `search` access to all user and operational attributes in the entry, or `read` access for an assertion control. Name the intended attribute in the filter to limit the check to that type.
+* *LDAP clients.* Test extensible match filters that omit the attribute type. They now require `search` access to all user and operational attributes in the entry, or `read` access for an assertion control. If the filter includes `:dn`, the same permission check also applies to the attribute types in the entry's DN. Name the intended attribute in the filter to limit the check to that type.
 * *Subtree moves.* Check that delegated administrators have `export` permission on the entry and all its descendants and `import` permission on the new parent. A missing permission prevents the entire move. See xref:../admin-guide/chap-privileges-acis.adoc#aci-required[ACI Required For LDAP Operations].
 * *Scheduled tasks.* Review existing recurring tasks and the privileges of the accounts that schedule them. OpenDJ checks the submitter's privileges when the task is scheduled. The upgrade does not repeat this check for existing schedules.
-* *SNMP monitoring.* Give each enabled handler a distinct UDP port. To listen on several addresses on one port, configure them on a single handler. For custom handlers, update JMX queries to include the `port` key. The built-in handler keeps its original names. See xref:../admin-guide/chap-monitoring.adoc#snmp-monitoring[SNMP-Based Monitoring].
+* *SNMP monitoring.* Give each enabled handler a distinct UDP port. To listen on several addresses on one port, configure them on a single handler. For custom handlers, include the UDP port in LDAP monitor DNs and the `port` key in JMX queries. The built-in handler keeps its original names. See xref:../admin-guide/chap-monitoring.adoc#snmp-monitoring[SNMP-Based Monitoring].
 
 [#commons-3-2-5]
 === Commons 3.2.5
