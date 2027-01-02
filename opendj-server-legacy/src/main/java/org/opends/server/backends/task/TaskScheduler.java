@@ -13,7 +13,7 @@
  *
  * Copyright 2006-2010 Sun Microsystems, Inc.
  * Portions Copyright 2013-2016 ForgeRock AS.
- * Portions Copyright 2026 3A Systems, LLC.
+ * Portions Copyright 2026-2027 3A Systems, LLC.
  */
 package org.opends.server.backends.task;
 
@@ -27,11 +27,13 @@ import java.io.File;
 import java.io.IOException;
 import java.util.GregorianCalendar;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
@@ -155,7 +157,22 @@ public class TaskScheduler
 
     initializeTasksFromBackingFile();
 
+    // A saved future iteration may skip one or more canceled occurrences.
+    // Overdue iterations still need a successor calculated from the current time.
+    long now = System.currentTimeMillis();
+    Set<String> definitionsWithFutureIterations = new HashSet<>();
+    for (Task task : pendingTasks)
+    {
+      if (task.isRecurring() && task.getScheduledStartTime() > now)
+      {
+        definitionsWithFutureIterations.add(task.getRecurringTaskID());
+      }
+    }
+
     for (RecurringTask recurringTask : recurringTasks.values()) {
+      if (definitionsWithFutureIterations.contains(recurringTask.getRecurringTaskID())) {
+        continue;
+      }
       Task task = null;
       try {
         task = recurringTask.scheduleNextIteration(new GregorianCalendar());
@@ -230,19 +247,23 @@ public class TaskScheduler
               new GregorianCalendar());
       if (task != null)
       {
-        // If there is an existing task with the same id
-        // and it is in completed state, take its place.
-        Task t = tasks.get(task.getTaskID());
-        if (t != null && TaskState.isDone(t.getTaskState()))
-        {
-          removeCompletedTask(t.getTaskID());
-        }
-
-        scheduleTask(task, false);
+        scheduleIteration(task);
       }
     }
 
     recurringTasks.put(id, recurringTask);
+  }
+
+  // The caller holds the scheduler lock and persists the whole change, including any replacement.
+  private void scheduleIteration(Task iteration) throws DirectoryException
+  {
+    String id = iteration.getTaskID();
+    Task existing = tasks.get(id);
+    if (existing != null && TaskState.isDone(existing.getTaskState()) && completedTasks.remove(existing))
+    {
+      tasks.remove(id);
+    }
+    scheduleTask(iteration, false);
   }
 
   /**
@@ -437,7 +458,8 @@ public class TaskScheduler
 
   /**
    * Removes the specified pending task.  It will be completely removed rather
-   * than moving it to the set of completed tasks.
+   * than moving it to the set of completed tasks. For a recurring task, its
+   * next iteration is scheduled before persisting the removal.
    *
    * @param  taskID  The task ID of the pending task to remove.
    *
@@ -464,6 +486,12 @@ public class TaskScheduler
       {
         tasks.remove(taskID);
         pendingTasks.remove(t);
+        if (t.isRecurring())
+        {
+          GregorianCalendar calendar = new GregorianCalendar();
+          calendar.setTimeInMillis(Math.max(t.getScheduledStartTime(), calendar.getTimeInMillis()));
+          scheduleNextRecurringTaskIteration(t, calendar);
+        }
         writeState();
         return t;
       }
@@ -609,15 +637,7 @@ public class TaskScheduler
         {
           try
           {
-            // If there is an existing task with the same id
-            // and it is in completed state, take its place.
-            Task t = tasks.get(newIteration.getTaskID());
-            if (t != null && TaskState.isDone(t.getTaskState()))
-            {
-              removeCompletedTask(t.getTaskID());
-            }
-
-            scheduleTask(newIteration, false);
+            scheduleIteration(newIteration);
           }
           catch (DirectoryException de)
           {

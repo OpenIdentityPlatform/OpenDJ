@@ -13,7 +13,7 @@
  *
  * Copyright 2006-2009 Sun Microsystems, Inc.
  * Portions Copyright 2011-2016 ForgeRock AS.
- * Portions Copyright 2026 3A Systems, LLC.
+ * Portions Copyright 2026-2027 3A Systems, LLC.
  */
 package org.opends.server.backends.task;
 
@@ -27,7 +27,6 @@ import java.io.FileFilter;
 import java.net.InetAddress;
 import java.nio.file.Path;
 import java.util.Collections;
-import java.util.GregorianCalendar;
 import java.util.Iterator;
 import java.util.List;
 import java.util.ListIterator;
@@ -495,20 +494,7 @@ public class TaskBackend
       TaskState state = t.getTaskState();
       if (TaskState.isPending(state))
       {
-        if (t.isRecurring()) {
-          taskScheduler.removePendingTask(t.getTaskID());
-          long scheduledStartTime = t.getScheduledStartTime();
-          long currentSystemTime = System.currentTimeMillis();
-          if (scheduledStartTime < currentSystemTime) {
-            scheduledStartTime = currentSystemTime;
-          }
-          GregorianCalendar calendar = new GregorianCalendar();
-          calendar.setTimeInMillis(scheduledStartTime);
-          taskScheduler.scheduleNextRecurringTaskIteration(t,
-                  calendar);
-        } else {
-          taskScheduler.removePendingTask(t.getTaskID());
-        }
+        taskScheduler.removePendingTask(t.getTaskID());
       }
       else if (TaskState.isDone(t.getTaskState()))
       {
@@ -620,15 +606,6 @@ public class TaskBackend
               TaskState.CANCELED_BEFORE_STARTING)
             {
               taskScheduler.removePendingTask(t.getTaskID());
-              long scheduledStartTime = t.getScheduledStartTime();
-              long currentSystemTime = System.currentTimeMillis();
-              if (scheduledStartTime < currentSystemTime) {
-                scheduledStartTime = currentSystemTime;
-              }
-              GregorianCalendar calendar = new GregorianCalendar();
-              calendar.setTimeInMillis(scheduledStartTime);
-              taskScheduler.scheduleNextRecurringTaskIteration(
-                      newTask, calendar);
             }
             else if (newTask.getTaskState() ==
               TaskState.STOPPED_BY_ADMINISTRATOR)

@@ -13,7 +13,7 @@
  *
  * Copyright 2008-2010 Sun Microsystems, Inc.
  * Portions Copyright 2014-2016 ForgeRock AS.
- * Portions Copyright 2026 3A Systems, LLC.
+ * Portions Copyright 2026-2027 3A Systems, LLC.
  */
 package org.opends.server.backends.task;
 
@@ -21,9 +21,12 @@ import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.text.SimpleDateFormat;
+import java.time.LocalTime;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.GregorianCalendar;
+import java.util.List;
 import java.util.TimeZone;
 import java.util.UUID;
 
@@ -235,6 +238,116 @@ public class TaskBackendTestCase
     {
       deleteDirectory(directory);
     }
+  }
+
+  @DataProvider
+  public Object[][] recurringTaskCancellations()
+  {
+    return new Object[][] {
+        { "delete", false, 1 }, { "delete", true, 1 },
+        { "modify", false, 1 }, { "modify", true, 1 },
+        { "modify", false, 2 }
+    };
+  }
+
+  @Test(dataProvider = "recurringTaskCancellations")
+  public void retainRecurringTaskCancellationAcrossReload(String operation, boolean saveAgain, int count)
+      throws Exception
+  {
+    TaskBackend backend = (TaskBackend) getServerContext().getBackendConfigManager()
+        .findLocalBackendForEntry(DN.valueOf("cn=tasks"));
+    String id = "skip-" + UUID.randomUUID();
+    String schedule = dailySchedule();
+    Entry entry = addEntry(recurringTaskLDIF(id, schedule));
+    File directory = createTemporaryDirectory("recurring-cancellation");
+    try
+    {
+      RecurringTask definition = backend.getRecurringTask(entry.getName());
+      GregorianCalendar calendar = new GregorianCalendar();
+      Task next = definition.scheduleNextIteration(calendar);
+      List<String> canceled = new ArrayList<>();
+      for (int i = 0; i < count; i++)
+      {
+        assertPending(backend.getScheduledTask(next.getTaskEntryDN()));
+        String dn = "dn: " + next.getTaskEntryDN();
+        if ("delete".equals(operation))
+        {
+          assertEquals(applyModifications(true, dn, "changetype: delete"), 0);
+        }
+        else
+        {
+          assertEquals(applyModifications(true, dn, "changetype: modify", "replace: ds-task-state",
+              "ds-task-state: " + TaskState.CANCELED_BEFORE_STARTING), 0);
+        }
+        assertNull(backend.getScheduledTask(next.getTaskEntryDN()));
+        canceled.add(next.getTaskID());
+        calendar.setTimeInMillis(next.getScheduledStartTime());
+        next = definition.scheduleNextIteration(calendar);
+      }
+      assertPending(backend.getScheduledTask(next.getTaskEntryDN()));
+
+      if (saveAgain)
+      {
+        // An unrelated operation persists the live queue before the snapshot.
+        Entry other = addEntry(recurringTaskLDIF("other-" + UUID.randomUUID(), schedule));
+        deleteEntry(other);
+      }
+      File copy = new File(directory, "tasks.ldif");
+      Files.copy(new File(backend.getTaskBackingFile()).toPath(), copy.toPath());
+      TaskScheduler restored = loadScheduler(copy);
+      assertNotNull(restored.getRecurringTask(id));
+      for (String taskID : canceled)
+      {
+        assertNull(restored.getScheduledTask(taskID), taskID);
+      }
+      Task pending = restored.getScheduledTask(next.getTaskID());
+      assertPending(pending);
+      assertEquals(pending.getScheduledStartTime(), next.getScheduledStartTime());
+    }
+    finally
+    {
+      deleteEntry(entry);
+      deleteDirectory(directory);
+    }
+  }
+
+  @Test
+  public void scheduleNextIterationWhenOnlyAnOverdueIterationWasSaved() throws Exception
+  {
+    File directory = createTemporaryDirectory("overdue-iteration");
+    File file = new File(directory, "tasks.ldif");
+    try
+    {
+      TaskScheduler scheduler = loadScheduler(file);
+      Entry entry = makeEntry(recurringTaskLDIF("daily", dailySchedule()));
+      RecurringTask definition = scheduler.entryToRecurringTask(entry);
+      scheduler.addRecurringTask(definition, false);
+      GregorianCalendar past = new GregorianCalendar();
+      past.add(GregorianCalendar.DAY_OF_MONTH, -2);
+      Task overdue = definition.scheduleNextIteration(past);
+      scheduler.scheduleTask(overdue, true);
+
+      TaskScheduler restored = loadScheduler(file);
+      assertPending(restored.getScheduledTask(overdue.getTaskID()));
+      Task next = definition.scheduleNextIteration(new GregorianCalendar());
+      assertPending(restored.getScheduledTask(next.getTaskID()));
+    }
+    finally
+    {
+      deleteDirectory(directory);
+    }
+  }
+
+  private static String dailySchedule()
+  {
+    // Keep the first daily occurrence at least six hours away.
+    return LocalTime.now().getHour() < 12 ? "0 18 * * *" : "0 12 * * *";
+  }
+
+  private static void assertPending(Task task)
+  {
+    assertNotNull(task);
+    assertTrue(TaskState.isPending(task.getTaskState()));
   }
 
   private TaskScheduler loadScheduler(File file) throws Exception
@@ -892,8 +1005,15 @@ public class TaskBackendTestCase
     String taskDN = "ds-recurring-task-id=" +
       taskID + ",cn=Recurring Tasks,cn=tasks";
 
-    ResultCode rc = TestCaseUtils.addEntryOperation(
-      "dn: " + taskDN,
+    ResultCode rc = TestCaseUtils.addEntryOperation(recurringTaskLDIF(taskID, taskSchedule));
+    return rc == ResultCode.SUCCESS
+        && DirectoryServer.entryExists(DN.valueOf(taskDN));
+  }
+
+  private static String[] recurringTaskLDIF(String taskID, String taskSchedule)
+  {
+    return new String[] {
+      "dn: ds-recurring-task-id=" + taskID + ",cn=Recurring Tasks,cn=tasks",
       "objectClass: top",
       "objectClass: ds-task",
       "objectClass: ds-recurring-task",
@@ -902,9 +1022,7 @@ public class TaskBackendTestCase
       "ds-recurring-task-schedule: " + taskSchedule,
       "ds-task-id: " + taskID,
       "ds-task-class-name: org.opends.server.tasks.DummyTask",
-      DummyTask.TASK_SLEEP_TIME_ATTRIBUTE + ": 0");
-
-    return rc == ResultCode.SUCCESS
-        && DirectoryServer.entryExists(DN.valueOf(taskDN));
+      DummyTask.TASK_SLEEP_TIME_ATTRIBUTE + ": 0"
+    };
   }
 }
