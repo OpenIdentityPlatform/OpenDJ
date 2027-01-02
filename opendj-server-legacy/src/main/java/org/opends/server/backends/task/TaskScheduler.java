@@ -92,9 +92,9 @@ public class TaskScheduler
 
 
   /** Indicates whether the scheduler is currently running. */
-  private boolean isRunning;
+  private volatile boolean isRunning;
   /** Indicates whether a request has been received to stop the scheduler. */
-  private boolean stopRequested;
+  private volatile boolean stopRequested;
 
   /** The entry that serves as the immediate parent for recurring tasks. */
   private Entry recurringTaskParentEntry;
@@ -121,9 +121,6 @@ public class TaskScheduler
 
   /** The task backend with which this scheduler is associated. */
   private TaskBackend taskBackend;
-
-  /** The thread being used to actually run the scheduler. */
-  private Thread schedulerThread;
 
   /** The set of recently-completed tasks that need to be retained. */
   private final TreeSet<Task> completedTasks = new TreeSet<>();
@@ -595,7 +592,7 @@ public class TaskScheduler
               new GregorianCalendar());
       writeState();
 
-      if (isRunning)
+      if (isRunning && !stopRequested)
       {
         idleThreads.add(taskThread);
         return true;
@@ -624,12 +621,12 @@ public class TaskScheduler
     String recurringTaskID = completedTask.getRecurringTaskID();
     if (recurringTaskID != null)
     {
-      // An overdue iteration can finish or be removed after a cancellation
-      // has already advanced this definition past the next start time.
-      long now = System.currentTimeMillis();
+      // An older run may finish after a cancellation has advanced the schedule.
+      // An earlier pending run cannot replace the successor of a canceled future run.
+      long scheduleFrom = Math.max(System.currentTimeMillis(), calendar.getTimeInMillis());
       for (Task pending : pendingTasks)
       {
-        if (pending.getScheduledStartTime() > now && recurringTaskID.equals(pending.getRecurringTaskID()))
+        if (pending.getScheduledStartTime() > scheduleFrom && recurringTaskID.equals(pending.getRecurringTaskID()))
         {
           return;
         }
@@ -717,34 +714,43 @@ public class TaskScheduler
   public void stopScheduler()
   {
     stopRequested = true;
+    interrupt();
+    awaitTermination(this);
 
+    // Active workers still need the full queue when threadDone() saves their results.
+    schedulerLock.lock();
     try
     {
-      schedulerThread.interrupt();
+      for (TaskThread thread : idleThreads)
+      {
+        LocalizableMessage message = INFO_TASKBE_INTERRUPTED_BY_SHUTDOWN.get();
+        thread.interruptTask(TaskState.STOPPED_BY_SHUTDOWN, message, true);
+      }
     }
-    catch (Exception e)
+    finally
     {
-      logger.traceException(e);
+      schedulerLock.unlock();
     }
+  }
 
-    try
+  // Finish the shutdown before handing the backing file to a new scheduler.
+  private static void awaitTermination(Thread thread)
+  {
+    boolean interrupted = false;
+    while (thread.isAlive())
     {
-      schedulerThread.join();
+      try
+      {
+        thread.join();
+      }
+      catch (InterruptedException e)
+      {
+        interrupted = true;
+      }
     }
-    catch (Exception e)
+    if (interrupted)
     {
-      logger.traceException(e);
-    }
-
-    pendingTasks.clear();
-    runningTasks.clear();
-    completedTasks.clear();
-    tasks.clear();
-
-    for (TaskThread thread : idleThreads)
-    {
-      LocalizableMessage message = INFO_TASKBE_INTERRUPTED_BY_SHUTDOWN.get();
-      thread.interruptTask(TaskState.STOPPED_BY_SHUTDOWN, message, true);
+      Thread.currentThread().interrupt();
     }
   }
 
@@ -800,14 +806,24 @@ public class TaskScheduler
     {
       for (TaskThread t : threadList)
       {
-        try
+        awaitTermination(t);
+      }
+
+      schedulerLock.lock();
+      try
+      {
+        // The last worker has saved the queue. Never clear a live scheduler.
+        if (stopRequested && !isAlive() && activeThreads.isEmpty())
         {
-          t.join();
+          pendingTasks.clear();
+          runningTasks.clear();
+          completedTasks.clear();
+          tasks.clear();
         }
-        catch (Exception e)
-        {
-          logger.traceException(e);
-        }
+      }
+      finally
+      {
+        schedulerLock.unlock();
       }
     }
   }
@@ -821,8 +837,7 @@ public class TaskScheduler
   @Override
   public void run()
   {
-    isRunning       = true;
-    schedulerThread = currentThread();
+    isRunning = true;
 
     try
     {
@@ -838,7 +853,7 @@ public class TaskScheduler
           // If there are any pending tasks that need to be started, then do so
           // now.
           Iterator<Task> iterator = pendingTasks.iterator();
-          while (iterator.hasNext())
+          while (!stopRequested && iterator.hasNext())
           {
             Task t = iterator.next();
             TaskState state = shouldStart(t);
@@ -974,7 +989,7 @@ public class TaskScheduler
       return state;
     }
 
-    if (! isRunning)
+    if (!isRunning || stopRequested)
     {
       return TaskState.UNSCHEDULED;
     }
